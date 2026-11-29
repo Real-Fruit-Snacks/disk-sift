@@ -4,18 +4,23 @@
   const meta = document.querySelector('meta[name="color-scheme"]');
   const themeColor = document.querySelector('meta[name="theme-color"]');
   const themeBtn = document.getElementById("theme-btn");
-  const toastEl = document.getElementById("site-toast");
+  const toastRegion = document.getElementById("site-toasts");
   const liveEl = document.getElementById("site-live");
 
-  const announce = (msg) => {
+  const notify = (msg, tone = "is-ok") => {
     if (liveEl) liveEl.textContent = msg;
-    if (!toastEl) return;
-    toastEl.textContent = msg;
-    try { toastEl.showPopover(); } catch {}
-    clearTimeout(announce._t);
-    announce._t = setTimeout(() => {
-      try { toastEl.hidePopover(); } catch {}
-    }, 2200);
+    if (!toastRegion) return;
+    toastRegion.innerHTML = "";
+    const item = document.createElement("div");
+    item.className = `rfs-toast ${tone}`;
+    item.textContent = msg;
+    toastRegion.appendChild(item);
+    try { toastRegion.showPopover(); } catch {}
+    clearTimeout(notify._t);
+    notify._t = setTimeout(() => {
+      try { toastRegion.hidePopover(); } catch {}
+      toastRegion.innerHTML = "";
+    }, 2400);
   };
 
   if (themeBtn && meta) {
@@ -55,20 +60,26 @@
 
   const modeData = {
     standard: {
+      svgScan1: "NtQueryDirectoryFile",
+      svgScan2: "28 threads · ~19 s warm",
+      svgRank2: "PCA / Steam / UserAssist",
       scanner: "NtQueryDirectoryFile + relative NtOpenFile",
       scannerNote: "Parallel rayon pool (one thread per logical CPU). About 19 s warm / 55 s cold on 2.14M files. Never follows junctions or hydrates OneDrive files.",
       links: "Counted per directory entry",
-      linksNote: "Hard-linked OS folders such as WinSxS read larger than physical disk usage until elevated.",
+      linksNote: "Hard-linked OS folders such as C:\\Windows\\WinSxS read larger than physical disk usage until elevated.",
       usage: "Processes, Windows PCA, Steam, UserAssist",
-      usageNote: "Matches active apps, Windows 11 PCA launch logs, Steam manifests/localconfig, and Explorer UserAssist across desktop and Store apps.",
+      usageNote: "Matches running processes, Windows 11 PCA launch logs, Steam manifests and localconfig.vdf, and Explorer UserAssist across desktop and Store apps.",
       cleanup: "User temp, caches, build folders, Recycle Bin, uninstallers",
-      cleanupNote: "System-owned caches such as C:\\Windows\\Temp and SoftwareDistribution\\Download stay read-only until elevated.",
+      cleanupNote: "System-owned caches (C:\\Windows\\Temp and SoftwareDistribution\\Download) stay read-only until elevated.",
     },
     admin: {
+      svgScan1: "Direct NTFS $MFT",
+      svgScan2: "2 MiB chunks · deduplicated",
+      svgRank2: "PCA / Steam / Prefetch",
       scanner: "Direct NTFS $MFT sequential reader (2 MiB chunks)",
       scannerNote: "Reads the Master File Table straight from the volume handle in seconds, falling back to folder walk with SeBackupPrivilege if needed.",
       links: "Deduplicated by MFT file record",
-      linksNote: "Each file record is counted once, so C:\\Windows\\WinSxS reflects actual allocated bytes.",
+      linksNote: "Each file record is counted once, so C:\\Windows\\WinSxS reflects actual allocated bytes on disk.",
       usage: "All standard signals + Windows Prefetch",
       usageNote: "Adds %windir%\\Prefetch\\*.pf modified times so background or CLI-launched apps also report last-used dates.",
       cleanup: "Everything in standard mode + Windows temp & update cache",
@@ -76,15 +87,45 @@
     },
   };
 
-  const modeButtons = document.querySelectorAll("[data-mode-btn]");
-  const setMode = (mode) => {
-    const d = modeData[mode];
+  const wireSegmented = (group, onChange) => {
+    if (!group) return;
+    const btns = Array.from(group.querySelectorAll('button[role="radio"]'));
+    const activate = (idx) => {
+      group.style.setProperty("--rfs-seg-idx", String(idx));
+      btns.forEach((b, i) => {
+        b.setAttribute("aria-checked", String(i === idx));
+        b.tabIndex = i === idx ? 0 : -1;
+      });
+      onChange(btns[idx], idx);
+    };
+    btns.forEach((btn, idx) => {
+      btn.addEventListener("click", () => activate(idx));
+      btn.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+          e.preventDefault();
+          const next = (idx + 1) % btns.length;
+          activate(next);
+          btns[next].focus();
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const prev = (idx - 1 + btns.length) % btns.length;
+          activate(prev);
+          btns[prev].focus();
+        }
+      });
+    });
+  };
+
+  wireSegmented(document.getElementById("mode-seg"), (btn) => {
+    const d = modeData[btn.dataset.mode];
     if (!d) return;
-    modeButtons.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.modeBtn === mode)));
     const set = (id, text) => {
       const el = document.getElementById(id);
       if (el) el.textContent = text;
     };
+    set("svg-scan-1", d.svgScan1);
+    set("svg-scan-2", d.svgScan2);
+    set("svg-rank-2", d.svgRank2);
     set("m-scanner", d.scanner);
     set("m-scanner-note", d.scannerNote);
     set("m-links", d.links);
@@ -93,35 +134,32 @@
     set("m-usage-note", d.usageNote);
     set("m-cleanup", d.cleanup);
     set("m-cleanup-note", d.cleanupNote);
-  };
-  modeButtons.forEach((btn) => {
-    btn.addEventListener("click", () => setMode(btn.dataset.modeBtn));
   });
 
-  const riskButtons = document.querySelectorAll("[data-risk-filter]");
   const ruleRows = document.querySelectorAll("#rules-body tr");
-  riskButtons.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const want = btn.dataset.riskFilter;
-      riskButtons.forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
-      ruleRows.forEach((tr) => {
-        const show = want === "all" || tr.dataset.risk === want;
-        tr.hidden = !show;
-      });
+  wireSegmented(document.getElementById("risk-seg"), (btn) => {
+    const want = btn.dataset.risk;
+    ruleRows.forEach((tr) => {
+      tr.hidden = !(want === "all" || tr.dataset.risk === want);
     });
   });
 
   document.querySelectorAll("[data-copy]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const text = btn.dataset.copy || "";
+      const label = btn.querySelector(".copy-label");
       try {
         await navigator.clipboard.writeText(text);
-        const orig = btn.textContent;
-        btn.textContent = "Copied";
-        announce("[ok] Copied command to clipboard");
-        setTimeout(() => { btn.textContent = orig; }, 1600);
+        btn.setAttribute("data-copied", "true");
+        if (label) label.textContent = "Copied";
+        notify("[ok] Copied command to clipboard", "is-ok");
+        clearTimeout(btn._t);
+        btn._t = setTimeout(() => {
+          btn.removeAttribute("data-copied");
+          if (label) label.textContent = "Copy";
+        }, 1800);
       } catch {
-        announce("[!] Clipboard unavailable");
+        notify("[!] Clipboard unavailable", "is-warn");
       }
     });
   });
