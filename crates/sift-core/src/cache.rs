@@ -1,0 +1,326 @@
+//! Scan snapshot cache and dismissed-suggestion storage.
+//!
+//! Files live under `%LOCALAPPDATA%\tools.rfs.disk-sift\`:
+//! - `scans\<key>.sift` — compact binary dump of a [`ScanResult`]
+//! - `scans\latest.txt` — root path of the most recent saved scan
+//! - `ignored.json` — suggestion IDs dismissed by the user
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+
+use crate::scan::{ScanMethod, ScanResult};
+use crate::tree::{Node, Tree};
+
+const MAGIC: &[u8; 8] = b"SIFT0001";
+const VERSION: u32 = 1;
+
+pub fn data_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("tools.rfs.disk-sift"))
+}
+
+fn scan_key(root: &str) -> String {
+    let norm = crate::scan::normalize_root(root);
+    if norm.len() == 3 && norm.as_bytes()[1] == b':' && norm.as_bytes()[2] == b'\\' {
+        return format!("drive-{}", norm.as_bytes()[0].to_ascii_lowercase() as char);
+    }
+    // FNV-1a 64-bit hash for arbitrary subfolder scans.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in norm.to_ascii_lowercase().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("dir-{h:016x}")
+}
+
+fn write_u8(w: &mut impl Write, v: u8) -> std::io::Result<()> {
+    w.write_all(&[v])
+}
+fn write_u16(w: &mut impl Write, v: u16) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn write_u32(w: &mut impl Write, v: u32) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn write_u64(w: &mut impl Write, v: u64) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn write_i64(w: &mut impl Write, v: i64) -> std::io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+fn read_u8(r: &mut impl Read) -> std::io::Result<u8> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    Ok(b[0])
+}
+fn read_u16(r: &mut impl Read) -> std::io::Result<u16> {
+    let mut b = [0u8; 2];
+    r.read_exact(&mut b)?;
+    Ok(u16::from_le_bytes(b))
+}
+fn read_u32(r: &mut impl Read) -> std::io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+fn read_u64(r: &mut impl Read) -> std::io::Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+fn read_i64(r: &mut impl Read) -> std::io::Result<i64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(i64::from_le_bytes(b))
+}
+
+/// Writes `result` to `path` atomically.
+pub fn write_scan(path: &Path, result: &ScanResult, saved_at: i64) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("sift.tmp");
+    {
+        let file = File::create(&tmp)?;
+        let mut w = BufWriter::with_capacity(256 * 1024, file);
+        w.write_all(MAGIC)?;
+        write_u32(&mut w, VERSION)?;
+        write_i64(&mut w, saved_at)?;
+        write_u64(&mut w, result.elapsed_ms)?;
+        write_u64(&mut w, result.files)?;
+        write_u64(&mut w, result.dirs)?;
+        write_u64(&mut w, result.denied)?;
+        write_u32(&mut w, result.threads as u32)?;
+        write_u8(
+            &mut w,
+            if result.method == ScanMethod::Mft {
+                1
+            } else {
+                0
+            },
+        )?;
+        write_u8(&mut w, u8::from(result.cancelled))?;
+        let root_b = result.root.as_bytes();
+        write_u32(&mut w, root_b.len() as u32)?;
+        w.write_all(root_b)?;
+        write_u32(&mut w, result.tree.nodes.len() as u32)?;
+
+        for n in &result.tree.nodes {
+            write_u32(&mut w, n.parent)?;
+            write_u32(&mut w, n.first_child)?;
+            write_u32(&mut w, n.child_count)?;
+            write_u64(&mut w, n.size)?;
+            write_u64(&mut w, n.alloc)?;
+            write_u64(&mut w, n.modified)?;
+            write_u32(&mut w, n.files)?;
+            write_u8(&mut w, n.flags)?;
+            let nb = n.name.as_bytes();
+            let nlen = nb.len().min(u16::MAX as usize);
+            write_u16(&mut w, nlen as u16)?;
+            w.write_all(&nb[..nlen])?;
+        }
+        w.flush()?;
+    }
+    let _ = fs::remove_file(path);
+    fs::rename(&tmp, path)
+}
+
+/// Reads a saved scan snapshot back into `(ScanResult, saved_at_unix)`.
+pub fn read_scan(path: &Path) -> std::io::Result<(ScanResult, i64)> {
+    let file = File::open(path)?;
+    let mut r = BufReader::with_capacity(256 * 1024, file);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid scan cache header",
+        ));
+    }
+    let ver = read_u32(&mut r)?;
+    if ver != VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unsupported scan cache version",
+        ));
+    }
+    let saved_at = read_i64(&mut r)?;
+    let elapsed_ms = read_u64(&mut r)?;
+    let files = read_u64(&mut r)?;
+    let dirs = read_u64(&mut r)?;
+    let denied = read_u64(&mut r)?;
+    let threads = read_u32(&mut r)? as usize;
+    let method = if read_u8(&mut r)? == 1 {
+        ScanMethod::Mft
+    } else {
+        ScanMethod::Walk
+    };
+    let cancelled = read_u8(&mut r)? != 0;
+    let root_len = read_u32(&mut r)? as usize;
+    if root_len > 4096 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "root path too long",
+        ));
+    }
+    let mut root_b = vec![0u8; root_len];
+    r.read_exact(&mut root_b)?;
+    let root = String::from_utf8_lossy(&root_b).into_owned();
+
+    let count = read_u32(&mut r)? as usize;
+    let mut nodes = Vec::with_capacity(count);
+    let mut name_buf = Vec::with_capacity(256);
+    for _ in 0..count {
+        let parent = read_u32(&mut r)?;
+        let first_child = read_u32(&mut r)?;
+        let child_count = read_u32(&mut r)?;
+        let size = read_u64(&mut r)?;
+        let alloc = read_u64(&mut r)?;
+        let modified = read_u64(&mut r)?;
+        let n_files = read_u32(&mut r)?;
+        let flags = read_u8(&mut r)?;
+        let nlen = read_u16(&mut r)? as usize;
+        name_buf.resize(nlen, 0);
+        r.read_exact(&mut name_buf)?;
+        let name: Box<str> = String::from_utf8_lossy(&name_buf).into();
+        nodes.push(Node {
+            name,
+            parent,
+            first_child,
+            child_count,
+            size,
+            alloc,
+            modified,
+            accessed: 0,
+            files: n_files,
+            flags,
+        });
+    }
+
+    Ok((
+        ScanResult {
+            root,
+            tree: Tree { nodes },
+            elapsed_ms,
+            files,
+            dirs,
+            denied,
+            cancelled,
+            threads,
+            method,
+        },
+        saved_at,
+    ))
+}
+
+/// Saves `result` under `%LOCALAPPDATA%\tools.rfs.disk-sift\scans\` and marks
+/// it as the latest scan.
+pub fn save_latest(result: &ScanResult) -> std::io::Result<i64> {
+    let Some(base) = data_dir() else {
+        return Ok(0);
+    };
+    let scans = base.join("scans");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let key = scan_key(&result.root);
+    write_scan(&scans.join(format!("{key}.sift")), result, now)?;
+    fs::write(scans.join("latest.txt"), &result.root)?;
+    Ok(now)
+}
+
+/// Loads the most recently saved scan, if one exists and is readable.
+pub fn load_latest() -> Option<(ScanResult, i64)> {
+    let scans = data_dir()?.join("scans");
+    let root = fs::read_to_string(scans.join("latest.txt")).ok()?;
+    let key = scan_key(root.trim());
+    read_scan(&scans.join(format!("{key}.sift"))).ok()
+}
+
+/// Loads dismissed suggestion IDs from `ignored.json`.
+pub fn load_ignored() -> HashSet<String> {
+    let Some(path) = data_dir().map(|d| d.join("ignored.json")) else {
+        return HashSet::new();
+    };
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// Persists dismissed suggestion IDs to `ignored.json`.
+pub fn save_ignored(ids: &HashSet<String>) -> std::io::Result<()> {
+    let Some(base) = data_dir() else {
+        return Ok(());
+    };
+    fs::create_dir_all(&base)?;
+    let mut sorted: Vec<&String> = ids.iter().collect();
+    sorted.sort();
+    let json = serde_json::to_string_pretty(&sorted)?;
+    fs::write(base.join("ignored.json"), json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::{FLAG_DIR, NO_PARENT};
+
+    #[test]
+    fn scan_cache_round_trips() {
+        let tree = Tree {
+            nodes: vec![
+                Node {
+                    name: r"C:\".into(),
+                    parent: NO_PARENT,
+                    first_child: 1,
+                    child_count: 1,
+                    size: 1234,
+                    alloc: 4096,
+                    modified: 100,
+                    accessed: 0,
+                    files: 1,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "hello.bin".into(),
+                    parent: 0,
+                    first_child: 0,
+                    child_count: 0,
+                    size: 1234,
+                    alloc: 4096,
+                    modified: 100,
+                    accessed: 0,
+                    files: 0,
+                    flags: 0,
+                },
+            ],
+        };
+        let res = ScanResult {
+            root: r"C:\".into(),
+            tree,
+            elapsed_ms: 420,
+            files: 1,
+            dirs: 1,
+            denied: 0,
+            cancelled: false,
+            threads: 8,
+            method: ScanMethod::Mft,
+        };
+        let path =
+            std::env::temp_dir().join(format!("sift-cache-test-{}.sift", std::process::id()));
+        write_scan(&path, &res, 1_700_000_000).unwrap();
+        let (loaded, saved_at) = read_scan(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(saved_at, 1_700_000_000);
+        assert_eq!(loaded.root, r"C:\");
+        assert_eq!(loaded.method, ScanMethod::Mft);
+        assert_eq!(loaded.tree.nodes.len(), 2);
+        assert_eq!(&*loaded.tree.get(1).name, "hello.bin");
+        assert_eq!(loaded.tree.get(0).alloc, 4096);
+    }
+}

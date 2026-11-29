@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = ["crates/sift-core", "crates/sift-cli", "app"]
+
+[workspace.package]
+version = "0.1.0"
+authors = ["Real-Fruit-Snacks"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/Real-Fruit-Snacks/disk-sift"
+
+[workspace.dependencies]
+sift-core = { path = "crates/sift-core" }
+rayon = "1.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+] }
+
+# Dependencies stay optimized in dev builds so a debug scan is still usable.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

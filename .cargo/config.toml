@@ -1,0 +1,4 @@
+# Windows (MSVC): link the C runtime statically so disk-sift runs without an
+# installed Visual C++ Redistributable (VCRUNTIME140.dll).
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

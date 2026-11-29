@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#050507">
+  <script src="assets/theme-boot.js"></script>
+  <title>disk-sift — Find large files and unused apps on Windows drives</title>
+  <meta name="description" content="Find large files and unused apps on Windows drives. Parallel Rust scanner with optional admin MFT mode, duplicate detection, real last-used dates, and explicit confirmation before every removal.">
+  <link rel="canonical" href="https://real-fruit-snacks.github.io/disk-sift/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://real-fruit-snacks.github.io/disk-sift/">
+  <meta property="og:title" content="disk-sift — Find large files and unused apps on Windows drives">
+  <meta property="og:description" content="Local-first Windows drive scanner, duplicate finder, and app inventory in Rust. Runs without admin rights by default; nothing is deleted without asking.">
+  <meta property="og:image" content="https://real-fruit-snacks.github.io/disk-sift/assets/social-dark.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="disk-sift: a Windows drive goes in, ranked removal suggestions come out">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="favicon.ico" sizes="32x32">
+  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="preload" href="assets/fonts/big-shoulders-stencil-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/albert-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/azeret-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/fonts.css">
+  <link rel="stylesheet" href="assets/rfs.css">
+  <link rel="stylesheet" href="assets/rfs-components.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="rfs-shell">
+  <a class="rfs-skip" href="#top">Skip to content</a>
+
+  <header class="rfs-shell-header hdr">
+    <div class="wrap hdr-inner">
+      <a class="brand" href="#top">
+        <img src="assets/icon.svg" alt="" width="28" height="28">
+        <span>disk-sift</span>
+      </a>
+      <nav class="nav" aria-label="On this page">
+        <a class="nav-link" href="#pipeline">Pipeline</a>
+        <a class="nav-link" href="#rules">Rules</a>
+        <a class="nav-link" href="#safety">Safety</a>
+        <a class="nav-link" href="#install">Build &amp; CLI</a>
+        <a class="nav-link" href="https://github.com/Real-Fruit-Snacks/disk-sift">GitHub</a>
+        <button id="theme-btn" class="theme-toggle" type="button" aria-pressed="false" aria-label="Switch between LX 263 Dark and LX 512 Light">
+          <span class="sw" aria-hidden="true"></span>
+          <span class="t-dark">LX 263 Dark</span>
+          <span class="t-light">LX 512 Light</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <div class="rfs-scroll-region" id="page-scroll" tabindex="0" role="region" aria-label="Main content">
+    <main class="wrap" id="top">
+
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="row">
+          <span class="rfs-badge b-steel"><span class="k">[rust]</span> Windows 10 &amp; 11 x64</span>
+          <span class="rfs-badge b-ok"><span class="k">[ok]</span> local-first · zero telemetry</span>
+          <span class="rfs-badge b-beacon"><span class="k">[safe]</span> admin optional</span>
+        </div>
+        <h1 id="hero-title">DISK-SIFT</h1>
+        <p class="lede">Find large files, duplicate copies, caches, stale build output, and unused desktop or Microsoft Store apps on Windows drives. Runs as a standard user by default, switches to direct NTFS <code>$MFT</code> scanning when elevated, and never removes a file without asking.</p>
+        <div class="row">
+          <a class="rfs-btn rfs-btn-horizon" href="https://github.com/Real-Fruit-Snacks/disk-sift/releases">Releases</a>
+          <a class="rfs-btn rfs-btn-outline" href="https://github.com/Real-Fruit-Snacks/disk-sift">Source on GitHub</a>
+          <a class="rfs-btn rfs-btn-ghost" href="#install">Build &amp; CLI</a>
+        </div>
+        <img class="cover cover-dark" src="assets/cover-dark.svg" alt="disk-sift: a Windows drive goes in, ranked removal suggestions come out">
+        <img class="cover cover-light" src="assets/cover-light.svg" alt="disk-sift: a Windows drive goes in, ranked removal suggestions come out">
+      </section>
+
+      <section class="stack-lg" id="pipeline" aria-labelledby="pipeline-title">
+        <div class="filter-bar">
+          <div class="stack" style="gap:0.35rem">
+            <h2 id="pipeline-title">How a scan runs</h2>
+            <p class="lede">Every scan reads metadata only—never hydrating OneDrive placeholders or following junctions—and caches the snapshot locally for instant reopen.</p>
+          </div>
+          <div class="filter-tabs" role="group" aria-label="Privilege mode">
+            <button class="filter-tab" type="button" data-mode-btn="standard" aria-pressed="true">Standard user</button>
+            <button class="filter-tab" type="button" data-mode-btn="admin" aria-pressed="false">Administrator</button>
+          </div>
+        </div>
+
+        <svg class="pipeline-svg" viewBox="0 0 920 132" role="img" aria-label="Pipeline: Drive enters Scanner, builds flat Tree and App signals, ranks Suggestions, prompts Confirm dialog, and runs Protected Action">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1.5 L 8.5 5 L 0 8.5 Z" fill="var(--rfs-line-strong)"/>
+            </marker>
+          </defs>
+          <g fill="var(--rfs-raised)" stroke="var(--rfs-line-strong)" stroke-width="1.2">
+            <rect x="16" y="24" width="140" height="84" rx="6"/>
+            <rect x="196" y="24" width="160" height="84" rx="6"/>
+            <rect x="396" y="24" width="160" height="84" rx="6"/>
+            <rect x="596" y="24" width="144" height="84" rx="6"/>
+            <rect x="780" y="24" width="124" height="84" rx="6"/>
+          </g>
+          <g stroke="var(--rfs-line-strong)" stroke-width="1.6" marker-end="url(#arr)">
+            <line x1="156" y1="66" x2="192" y2="66"/>
+            <line x1="356" y1="66" x2="392" y2="66"/>
+            <line x1="556" y1="66" x2="592" y2="66"/>
+            <line x1="740" y1="66" x2="776" y2="66"/>
+          </g>
+          <g font-family="var(--rfs-font-mono)" font-size="11" font-weight="600">
+            <text x="30" y="48" fill="var(--rfs-steel-ink)">[in] DRIVE</text>
+            <text x="210" y="48" fill="var(--rfs-steel-ink)">[scan] METADATA</text>
+            <text x="410" y="48" fill="var(--rfs-beacon-ink)">[rank] RULES + APPS</text>
+            <text x="610" y="48" fill="var(--rfs-warn)">[!] CONFIRM</text>
+            <text x="794" y="48" fill="var(--rfs-ok)">[ok] ACTION</text>
+          </g>
+          <g font-family="var(--rfs-font-sans)" font-size="12" fill="var(--rfs-text)">
+            <text x="30" y="72">Fixed NTFS drive</text>
+            <text x="30" y="90" fill="var(--rfs-mute)">or single folder</text>
+
+            <text x="210" y="72">NtQueryDirectoryFile</text>
+            <text x="210" y="90" fill="var(--rfs-mute)">or direct $MFT (admin)</text>
+
+            <text x="410" y="72">Flat tree + SHA-256</text>
+            <text x="410" y="90" fill="var(--rfs-mute)">PCA / Steam / UserAssist</text>
+
+            <text x="610" y="72">Names exact path</text>
+            <text x="610" y="90" fill="var(--rfs-mute)">Cancel focused</text>
+
+            <text x="794" y="72">Recycle / empty</text>
+            <text x="794" y="90" fill="var(--rfs-mute)">Protected guard</text>
+          </g>
+        </svg>
+
+        <div class="mode-grid">
+          <div class="rfs-card mode-card">
+            <span class="rfs-badge b-steel"><span class="k">[scan]</span> Engine</span>
+            <div class="val" id="m-scanner">NtQueryDirectoryFile + relative NtOpenFile</div>
+            <p class="note" id="m-scanner-note">Parallel rayon pool (one thread per logical CPU). About 19 s warm / 55 s cold on 2.14M files. Never follows junctions or hydrates OneDrive files.</p>
+          </div>
+          <div class="rfs-card mode-card">
+            <span class="rfs-badge b-steel"><span class="k">[disk]</span> Hard links</span>
+            <div class="val" id="m-links">Counted per directory entry</div>
+            <p class="note" id="m-links-note">Hard-linked OS folders such as WinSxS read larger than physical disk usage until elevated.</p>
+          </div>
+          <div class="rfs-card mode-card">
+            <span class="rfs-badge b-beacon"><span class="k">[apps]</span> Last-used signals</span>
+            <div class="val" id="m-usage">Processes, Windows PCA, Steam, UserAssist</div>
+            <p class="note" id="m-usage-note">Matches active apps, Windows 11 PCA launch logs, Steam manifests/localconfig, and Explorer UserAssist across desktop and Store apps.</p>
+          </div>
+          <div class="rfs-card mode-card">
+            <span class="rfs-badge b-ok"><span class="k">[act]</span> Cleanup reach</span>
+            <div class="val" id="m-cleanup">User temp, caches, build folders, Recycle Bin, uninstallers</div>
+            <p class="note" id="m-cleanup-note">System-owned caches such as C:\Windows\Temp and SoftwareDistribution\Download stay read-only until elevated.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="stack" id="rules" aria-labelledby="rules-title">
+        <div class="filter-bar">
+          <div class="stack" style="gap:0.35rem">
+            <h2 id="rules-title">Suggestion rules</h2>
+            <p class="lede">Ranked safe → review → info, largest first. Nested suggestions are deduplicated and any item can be dismissed across sessions.</p>
+          </div>
+          <div class="filter-tabs" role="group" aria-label="Filter rules by risk">
+            <button class="filter-tab" type="button" data-risk-filter="all" aria-pressed="true">All</button>
+            <button class="filter-tab" type="button" data-risk-filter="safe" aria-pressed="false">Safe</button>
+            <button class="filter-tab" type="button" data-risk-filter="review" aria-pressed="false">Review</button>
+            <button class="filter-tab" type="button" data-risk-filter="info" aria-pressed="false">Info</button>
+          </div>
+        </div>
+
+        <div class="rfs-table-wrap">
+          <table class="rules-table">
+            <thead>
+              <tr>
+                <th>Category</th>
+                <th>Targets</th>
+                <th>Minimum</th>
+                <th>Risk</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="rules-body">
+              <tr data-risk="safe">
+                <td>Temporary &amp; dumps</td>
+                <td><code>%TEMP%</code>, <code>C:\Windows\Temp</code>, <code>Minidump</code>, <code>CrashDumps</code>, WER</td>
+                <td class="mono">10–50 MB</td>
+                <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
+                <td>Empty folder</td>
+              </tr>
+              <tr data-risk="safe">
+                <td>Windows Update</td>
+                <td><code>C:\Windows\SoftwareDistribution\Download</code> (admin)</td>
+                <td class="mono">100 MB</td>
+                <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
+                <td>Empty folder</td>
+              </tr>
+              <tr data-risk="safe">
+                <td>Shader &amp; browser caches</td>
+                <td>D3DSCache, NVIDIA/AMD shader caches, Chrome/Edge/Brave/Vivaldi caches, Playwright</td>
+                <td class="mono">200–300 MB</td>
+                <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
+                <td>Empty folder</td>
+              </tr>
+              <tr data-risk="safe">
+                <td>Package caches</td>
+                <td>npm, pip, Yarn, pnpm, Go, Cargo (cache + unpacked src), uv, Gradle, NuGet</td>
+                <td class="mono">200 MB–1 GB</td>
+                <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
+                <td>Empty folder</td>
+              </tr>
+              <tr data-risk="safe">
+                <td>Stale build output</td>
+                <td><code>node_modules</code>, Cargo <code>target</code>, <code>.next</code>, <code>obj</code>, Gradle <code>build</code> untouched 14+ days</td>
+                <td class="mono">100 MB</td>
+                <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
+                <td>Recycle</td>
+              </tr>
+              <tr data-risk="safe">
+                <td>Recycle Bin</td>
+                <td>Recycle Bin across all fixed drives</td>
+                <td class="mono">100 MB</td>
+                <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
+                <td>Empty Recycle Bin</td>
+              </tr>
+              <tr data-risk="review">
+                <td>Active builds &amp; venvs</td>
+                <td>Recently modified build folders and Python <code>.venv</code> / <code>venv</code></td>
+                <td class="mono">100 MB</td>
+                <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
+                <td>Recycle</td>
+              </tr>
+              <tr data-risk="review">
+                <td>Emulators &amp; disk images</td>
+                <td>Android SDK system images / AVDs, old <code>.iso .img .vhd .vmdk .qcow2 .wim</code> (30+ days)</td>
+                <td class="mono">500 MB–1 GB</td>
+                <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
+                <td>Recycle</td>
+              </tr>
+              <tr data-risk="review">
+                <td>Old downloads &amp; large files</td>
+                <td>Installers / archives in Downloads (30+ days), large videos and other files (180+ days)</td>
+                <td class="mono">100 MB–2 GB</td>
+                <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
+                <td>Recycle</td>
+              </tr>
+              <tr data-risk="review">
+                <td>Unused apps</td>
+                <td>Desktop and Store apps unused 120+ days, or no record and installed 180+ days ago (1 GB+)</td>
+                <td class="mono">300 MB</td>
+                <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
+                <td>Uninstall + prompt</td>
+              </tr>
+              <tr data-risk="info">
+                <td>Virtual disks &amp; OS files</td>
+                <td>WSL / Hyper-V <code>.vhdx</code> compaction hints, <code>hiberfil.sys</code>, <code>Windows.old</code></td>
+                <td class="mono">4 GB+ / OS</td>
+                <td><span class="rfs-badge b-steel"><span class="k">[i]</span> info</span></td>
+                <td>Guidance only</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="two-col" id="safety" aria-labelledby="safety-title">
+        <div class="rfs-card stack">
+          <h2 id="safety-title">Explicit actions</h2>
+          <dl class="spec-list">
+            <div>
+              <dt>Empty folder</dt>
+              <dd>Deletes contents inside verified cache/temp directories and keeps the directory. Locked or in-use files are skipped and reported.</dd>
+            </div>
+            <div>
+              <dt>Move to Recycle Bin</dt>
+              <dd>Uses <code>SHFileOperationW</code> with <code>FOF_ALLOWUNDO</code> and <code>FOF_WANTNUKEWARNING</code> so Windows warns if an item exceeds the bin limit.</dd>
+            </div>
+            <div>
+              <dt>Uninstall &amp; leftover prompt</dt>
+              <dd>Runs each desktop app’s own registered uninstaller (converting <code>MsiExec /I</code> to <code>/X</code>) or <code>Remove-AppxPackage</code> for Store apps. When the uninstaller finishes, disk-sift lists remaining <code>AppData</code> / <code>ProgramData</code> folders and asks whether to keep them or recycle selected ones.</dd>
+            </div>
+            <div>
+              <dt>Duplicate finder</dt>
+              <dd>On-demand 2-stage parallel SHA-256 (exact size, first/last 64 KiB, then full hash) skipping Windows, Program Files, git, and build trees.</dd>
+            </div>
+          </dl>
+        </div>
+
+        <div class="rfs-card stack">
+          <h2>Protected paths in Rust</h2>
+          <p class="lede" style="font-size:0.92rem">Every disk-changing entry point lives in one module (<code>crates/sift-core/src/actions.rs</code>) and calls <code>protected_reason()</code> before touching anything, regardless of UI input.</p>
+          <ul class="plain-list">
+            <li><strong>Drive roots</strong> (<code>C:\</code>, <code>D:\</code>) and volume metadata (<code>$Recycle.Bin</code>, <code>System Volume Information</code>, <code>Recovery</code>).</li>
+            <li><strong>Windows</strong> (<code>C:\Windows</code>) except the three explicit cleanup folders (<code>Temp</code>, <code>SoftwareDistribution\Download</code>, <code>Minidump</code>).</li>
+            <li><strong>Program installs</strong> (<code>Program Files</code>, <code>Program Files (x86)</code>, <code>ProgramData\Microsoft</code>).</li>
+            <li><strong>Top-level user folders</strong> (<code>Users</code>, user profile root, <code>AppData</code>, <code>Documents</code>, <code>Desktop</code>, <code>Downloads</code>, <code>Pictures</code>, <code>Music</code>, <code>Videos</code>, <code>OneDrive</code>).</li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="stack-lg" id="install" aria-labelledby="install-title">
+        <div class="stack" style="gap:0.35rem">
+          <h2 id="install-title">Build &amp; CLI</h2>
+          <p class="lede">No Node.js or frontend build step. Release builds link the MSVC runtime statically (zero external DLL dependencies) and require only Windows 10/11 x64 with WebView2.</p>
+        </div>
+
+        <div class="two-col">
+          <div class="rfs-code-card">
+            <div class="rfs-code-head">
+              <span class="rfs-badge b-steel"><span class="k">[powershell]</span> Build from source</span>
+              <button class="copy-btn" type="button" data-copy="git clone https://github.com/Real-Fruit-Snacks/disk-sift.git&#10;cd disk-sift&#10;cargo build --release">Copy</button>
+            </div>
+            <pre class="rfs-code-block"><code><span class="rfs-tok-fn">git</span> <span class="rfs-tok-kw">clone</span> <span class="rfs-tok-str">https://github.com/Real-Fruit-Snacks/disk-sift.git</span>
+<span class="rfs-tok-fn">cd</span> disk-sift
+<span class="rfs-tok-fn">cargo</span> <span class="rfs-tok-kw">build</span> <span class="rfs-tok-str">--release</span>
+<span class="rfs-tok-com"># Desktop app:</span>
+<span class="rfs-tok-fn">.\target\release\disk-sift.exe</span></code></pre>
+          </div>
+
+          <div class="rfs-code-card">
+            <div class="rfs-code-head">
+              <span class="rfs-badge b-ok"><span class="k">[cli]</span> Read-only terminal output</span>
+              <button class="copy-btn" type="button" data-copy=".\target\release\disk-sift-cli.exe suggest C:">Copy</button>
+            </div>
+            <pre class="rfs-code-block"><code><span class="rfs-tok-fn">disk-sift-cli</span> <span class="rfs-tok-kw">scan</span> C:
+<span class="rfs-tok-add">[ok]</span> scanned C:\ in 19.06 s: 2139646 files, 629463 folders
+<span class="rfs-tok-com">[!]  132 folders could not be read without admin rights</span>
+
+<span class="rfs-tok-fn">disk-sift-cli</span> <span class="rfs-tok-kw">suggest</span> C: <span class="rfs-tok-str">--json</span>
+<span class="rfs-tok-fn">disk-sift-cli</span> <span class="rfs-tok-kw">dupes</span> C:\Users <span class="rfs-tok-str">--min-mb 25</span>
+<span class="rfs-tok-fn">disk-sift-cli</span> <span class="rfs-tok-kw">apps</span></code></pre>
+          </div>
+        </div>
+
+        <dl class="spec-list">
+          <div><dt><code>disk-sift-cli scan &lt;root&gt; [--top N] [--threads N] [--json]</code></dt><dd>Scans a fixed drive or folder and prints the largest folders and files by allocated bytes on disk.</dd></div>
+          <div><dt><code>disk-sift-cli suggest &lt;root&gt; [--json]</code></dt><dd>Runs the full suggestion rule set and app inventory without changing anything on disk.</dd></div>
+          <div><dt><code>disk-sift-cli dupes &lt;root&gt; [--min-mb N] [--json]</code></dt><dd>Finds exact-content duplicate files with 2-stage SHA-256 and groups them by wasted space.</dd></div>
+          <div><dt><code>disk-sift-cli apps [--json]</code> · <code>disk-sift-cli drives [--json]</code></dt><dd>Lists installed desktop and Store apps with last-used timestamps, or lists fixed local drives with free space. Respects <code>NO_COLOR</code>; exit codes <code>0</code> ok, <code>1</code> runtime error, <code>2</code> usage error.</dd></div>
+        </dl>
+      </section>
+
+      <section class="two-col" aria-label="Tested on and known limits">
+        <div class="stack">
+          <h2>Tested on</h2>
+          <ul class="plain-list">
+            <li><strong>Windows 11 x64</strong>, Rust stable: daily workstation with 2.1M+ file NTFS SSD (both standard user and administrator modes).</li>
+            <li><strong>Windows Server (GitHub Actions)</strong>: <code>cargo fmt</code>, <code>cargo clippy -D warnings</code>, unit test suite, and locked release build on every push.</li>
+            <li><strong>Not supported:</strong> Linux and macOS (scanner uses Windows NT directory and NTFS volume APIs directly).</li>
+          </ul>
+        </div>
+        <div class="stack">
+          <h2>Known limits</h2>
+          <ul class="plain-list">
+            <li>Without admin rights, hard links are counted per directory entry (making <code>C:\Windows\WinSxS</code> appear larger); running as administrator switches to direct <code>$MFT</code> reading and deduplicates them.</li>
+            <li>NTFS directory entries can lag slightly for files that are currently open and growing until closed.</li>
+            <li>CLI tools and background runtimes that never open a window may show no launch record without admin; elevated mode adds Prefetch.</li>
+            <li>Removable, optical, and network drives are omitted from the drive picker (use <strong>Folder</strong> to scan a specific path).</li>
+          </ul>
+        </div>
+      </section>
+
+      <footer>
+        <p><strong>disk-sift 0.1.0</strong> · MIT License · an <a href="https://real-fruit-snacks.github.io/" style="color:var(--rfs-text)">RFS</a> tool</p>
+        <div class="foot-links">
+          <a href="https://github.com/Real-Fruit-Snacks/disk-sift">Source</a>
+          <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/USAGE.md">Usage</a>
+          <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/ARCHITECTURE.md">Architecture</a>
+          <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/DEVELOPMENT.md">Development</a>
+          <a href="https://github.com/Real-Fruit-Snacks/disk-sift/releases">Releases</a>
+          <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/CHANGELOG.md">Changelog</a>
+          <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/SECURITY.md">Security</a>
+        </div>
+      </footer>
+
+    </main>
+  </div>
+
+  <div id="site-toast" class="rfs-toast is-ok" popover="manual" role="status" aria-live="polite"></div>
+  <p id="site-live" class="visually-hidden" role="status" aria-live="polite"></p>
+  <script src="site.js"></script>
+</body>
+</html>

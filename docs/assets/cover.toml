@@ -1,0 +1,26 @@
+# Cover + social preview for disk-sift.
+# Render (from the folder holding both clones):
+#   python rfs-brand/tools/make-cover.py disk-sift/docs/assets/cover.toml
+
+name        = "disk-sift"
+description = "Find large files and unused apps on Windows drives"
+
+[panel]
+kind   = "flow"
+status = ["ok 2139646 files scanned in 19.1 s, no admin"]
+
+[panel.input]
+label = "Drive"
+note  = "fixed NTFS drive"
+value = "C:\\"
+tone  = "steel-ink"
+
+[panel.tool]
+label = "disk-sift"
+note  = "28 threads"
+
+[panel.output]
+label = "Suggestions"
+note  = "ranked by risk"
+chips = ["caches", "old files", "apps"]
+tone  = "mint"

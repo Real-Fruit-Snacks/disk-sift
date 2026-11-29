@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="disk-sift">
+  <defs>
+    <linearGradient id="cyc-h" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#133954"/>
+      <stop offset="44%" stop-color="#1F547A"/>
+      <stop offset="76%" stop-color="#CC5016"/>
+      <stop offset="100%" stop-color="#F06E2B"/>
+    </linearGradient>
+    <linearGradient id="cyc-f" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="74%" stop-color="#FFFFFF" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="1"/>
+    </linearGradient>
+    <mask id="cyc-m" maskContentUnits="objectBoundingBox">
+      <rect width="1" height="1" fill="url(#cyc-f)"/>
+    </mask>
+    <linearGradient id="rule-d" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#74B8E8"/>
+      <stop offset="52%" stop-color="#3B85B8"/>
+      <stop offset="100%" stop-color="#F06E2B"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#050507"/>
+  <rect width="64" height="64" rx="14" fill="url(#cyc-h)" opacity="0.74" mask="url(#cyc-m)"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="13.25" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
+  <g fill="rgba(116,184,232,0.12)" stroke="#F4F5F8" stroke-width="2.6" stroke-linejoin="miter">
+    <rect x="12.3" y="14.0" width="17.2" height="28.5"/>
+    <rect x="33.5" y="30.0" width="14.5" height="12.5"/>
+  </g>
+  <rect x="33.0" y="13.5" width="15.0" height="12.5" fill="none" stroke="#74B8E8" stroke-width="1.6" stroke-linecap="square" stroke-linejoin="miter" stroke-dasharray="3.0 3.0" opacity="0.72"/>
+  <rect x="37.5" y="10.0" width="15.5" height="13.0" fill="#F06E2B"/>
+  <rect x="11.0" y="50.5" width="42.0" height="3.6" rx="1.80" fill="url(#rule-d)"/>
+</svg>

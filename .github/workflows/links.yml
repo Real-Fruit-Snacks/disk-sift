@@ -1,0 +1,30 @@
+name: Links
+
+on:
+  push:
+    branches: [main]
+    paths: ['README.md', 'CHANGELOG.md', 'docs/**.md', 'docs/**.html', '.github/workflows/links.yml']
+  schedule:
+    - cron: '19 6 3 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lychee:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: lycheeverse/lychee-action@v2
+        with:
+          args: >-
+            --no-progress --max-retries 4 --retry-wait-time 10 --timeout 30
+            --accept 200,206,429
+            --exclude '^https://github\.com/Real-Fruit-Snacks/disk-sift/(issues/new|security/advisories/new)'
+            --remap '^https://github\.com/Real-Fruit-Snacks/disk-sift/blob/main/(.*)$ file://${{ github.workspace }}/$1'
+            README.md CHANGELOG.md 'docs/*.md' 'docs/*.html'
+          fail: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

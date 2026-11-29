@@ -1,0 +1,17 @@
+[package]
+name = "sift-core"
+description = "Scanner, app inventory and removal suggestions for disk-sift"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+winreg.workspace = true
+windows-sys.workspace = true

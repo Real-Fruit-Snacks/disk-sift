@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify version matches tag
+        run: |
+          $ver = "v" + ((Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value)
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $ver) {
+            Write-Error "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $ver"
+            exit 1
+          }
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build release binaries
+        run: cargo build --release --locked
+
+      - name: Package release archive
+        run: |
+          $ver = $env:VERSION
+          $stage = "release/disk-sift-$ver-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target/release/disk-sift.exe, target/release/disk-sift-cli.exe, README.md, LICENSE, CHANGELOG.md $stage
+          $zip = "release/disk-sift-$ver-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  disk-sift-$ver-x86_64-pc-windows-msvc.zip" | Set-Content release/SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: disk-sift-windows-x64
+          path: |
+            release/*.zip
+            release/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create $env:VERSION release/*.zip release/SHA256SUMS.txt --title $env:VERSION --generate-notes

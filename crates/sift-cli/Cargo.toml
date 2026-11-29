@@ -1,0 +1,20 @@
+[package]
+name = "sift-cli"
+description = "Command-line front end for disk-sift"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "disk-sift-cli"
+path = "src/main.rs"
+
+[dependencies]
+sift-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows-sys.workspace = true
+clap = { version = "4.6", features = ["derive"] }
