@@ -877,20 +877,10 @@ fn persist_cache_async(handle: &tauri::AppHandle) {
         if state.scanning.load(Ordering::Relaxed) {
             return;
         }
-        let saved_ts = {
-            let scan = state.scan.read().unwrap();
-            match scan.as_ref() {
-                Some(data) if !data.result.cancelled && !data.result.tree.nodes.is_empty() => {
-                    cache::save_latest(&data.result).ok()
-                }
-                _ => None,
-            }
-        };
-        if let Some(ts) = saved_ts {
-            if !state.scanning.load(Ordering::Relaxed) {
-                if let Some(data) = state.scan.write().unwrap().as_mut() {
-                    data.saved_at = Some(ts);
-                }
+        let scan = state.scan.read().unwrap();
+        if let Some(data) = scan.as_ref() {
+            if !data.result.cancelled && !data.result.tree.nodes.is_empty() {
+                let _ = cache::save_latest(&data.result);
             }
         }
     });
