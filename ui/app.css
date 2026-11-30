@@ -85,6 +85,9 @@ body { margin: 0; background: var(--rfs-bg); color: var(--rfs-text); }
   font-size: 0.84rem;
   border-radius: 0 var(--rfs-radius-sm) var(--rfs-radius-sm) 0;
 }
+.scan-group .rfs-btn-horizon:not(:disabled):hover {
+  transform: none;
+}
 .hdr-ghost, .hdr-stop {
   min-block-size: 2.25rem;
   padding: 0.35rem 0.75rem;
