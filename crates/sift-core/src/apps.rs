@@ -227,7 +227,7 @@ fn infer_install_location(name: &str, icon: Option<&str>) -> Option<String> {
         }
     }
     let target = norm_ident(base_app_name(name));
-    if target.len() < 4 {
+    if target.len() < 4 || is_generic_vendor(&target) {
         return None;
     }
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -767,17 +767,14 @@ fn package_family_name(full_name: &str) -> Option<String> {
     Some(format!("{name}_{pub_id}"))
 }
 
-/// Finds associated folders in `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%`,
-/// `%USERPROFILE%\.<app>`, Store `Packages\<PFN>`, and (when
-/// `include_install_dir` is true, i.e. after uninstall) any remaining files in
-/// `install_location`. Never deletes anything.
-pub fn find_leftovers(
+/// Collects candidate leftover folders without measuring sizes on disk.
+/// Call `fill_leftover_sizes_from_tree` and `measure_leftovers` to populate byte counts.
+pub fn find_leftover_candidates(
     app_name: &str,
     install_location: Option<&str>,
     package_full_name: Option<&str>,
-    tree: Option<&Tree>,
     include_install_dir: bool,
-) -> Vec<Leftover> {
+) -> Vec<(Leftover, bool)> {
     let target = norm_ident(base_app_name(app_name));
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -795,15 +792,15 @@ pub fn find_leftovers(
         if !can_recycle && !allow_protected {
             return;
         }
-        let bytes = tree
-            .and_then(|t| t.find(&full).map(|idx| t.get(idx).alloc))
-            .unwrap_or_else(|| dir_size_limited(p, 5_000));
-        out.push(Leftover {
-            path: full,
-            bytes,
-            location,
-            can_recycle,
-        });
+        out.push((
+            Leftover {
+                path: full,
+                bytes: 0,
+                location,
+                can_recycle,
+            },
+            false,
+        ));
     };
 
     // 1. Remaining install folder after uninstall (only if non-empty).
@@ -831,7 +828,6 @@ pub fn find_leftovers(
     }
 
     if target.len() < 4 || is_generic_vendor(&target) {
-        out.sort_by_key(|l| std::cmp::Reverse(l.bytes));
         return out;
     }
 
@@ -881,8 +877,55 @@ pub fn find_leftovers(
             push_dir(full, label, false);
         }
     }
+    out
+}
+
+/// Fills candidate sizes in-memory from a scanned `Tree` without touching disk.
+pub fn fill_leftover_sizes_from_tree(items: &mut [(Leftover, bool)], tree: &Tree) {
+    for (item, measured) in items {
+        if let Some(idx) = tree.find(&item.path) {
+            item.bytes = tree.get(idx).alloc;
+            *measured = true;
+        }
+    }
+}
+
+/// Measures any candidates not found in the scan tree and returns sorted leftovers.
+pub fn measure_leftovers(items: Vec<(Leftover, bool)>) -> Vec<Leftover> {
+    let mut out: Vec<Leftover> = items
+        .into_iter()
+        .map(|(mut item, measured)| {
+            if !measured {
+                item.bytes = dir_size_limited(Path::new(&item.path), 5_000);
+            }
+            item
+        })
+        .collect();
     out.sort_by_key(|l| std::cmp::Reverse(l.bytes));
     out
+}
+
+/// Finds associated folders in `%APPDATA%`, `%LOCALAPPDATA%`, `%PROGRAMDATA%`,
+/// `%USERPROFILE%\.<app>`, Store `Packages\<PFN>`, and (when
+/// `include_install_dir` is true, i.e. after uninstall) any remaining files in
+/// `install_location`. Never deletes anything.
+pub fn find_leftovers(
+    app_name: &str,
+    install_location: Option<&str>,
+    package_full_name: Option<&str>,
+    tree: Option<&Tree>,
+    include_install_dir: bool,
+) -> Vec<Leftover> {
+    let mut items = find_leftover_candidates(
+        app_name,
+        install_location,
+        package_full_name,
+        include_install_dir,
+    );
+    if let Some(t) = tree {
+        fill_leftover_sizes_from_tree(&mut items, t);
+    }
+    measure_leftovers(items)
 }
 
 fn dir_size_limited(root: &Path, limit: usize) -> u64 {

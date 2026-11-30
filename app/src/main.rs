@@ -617,6 +617,28 @@ fn record_allowed_leftovers(state: &AppState, leftovers: &[Leftover]) {
     }
 }
 
+fn find_leftovers_without_lock(
+    state: &AppState,
+    app_name: &str,
+    install_location: Option<&str>,
+    package_full_name: Option<&str>,
+    include_install_dir: bool,
+) -> Vec<Leftover> {
+    let mut candidates = apps::find_leftover_candidates(
+        app_name,
+        install_location,
+        package_full_name,
+        include_install_dir,
+    );
+    {
+        let scan = state.scan.read().unwrap();
+        if let Some(data) = scan.as_ref() {
+            apps::fill_leftover_sizes_from_tree(&mut candidates, &data.result.tree);
+        }
+    }
+    apps::measure_leftovers(candidates)
+}
+
 #[tauri::command]
 async fn app_leftovers(app: tauri::AppHandle, app_id: String) -> Result<Vec<Leftover>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -628,16 +650,13 @@ async fn app_leftovers(app: tauri::AppHandle, app_id: String) -> Result<Vec<Left
                 .cloned()
                 .ok_or("app not found")?
         };
-        let leftovers = {
-            let scan = state.scan.read().unwrap();
-            apps::find_leftovers(
-                &found.name,
-                found.install_location.as_deref(),
-                found.package_full_name.as_deref(),
-                scan.as_ref().map(|d| &d.result.tree),
-                false,
-            )
-        };
+        let leftovers = find_leftovers_without_lock(
+            &state,
+            &found.name,
+            found.install_location.as_deref(),
+            found.package_full_name.as_deref(),
+            false,
+        );
         record_allowed_leftovers(&state, &leftovers);
         Ok(leftovers)
     })
@@ -740,26 +759,39 @@ fn cancel_duplicates(state: State<'_, AppState>) {
     }
 }
 
-fn detach(tree: &mut Tree, idx: u32, freed: u64, removed_files: u32) {
+fn detach(tree: &mut Tree, idx: u32, sub_alloc: u64, sub_size: u64, removed_files: u32) {
     let mut p = tree.get(idx).parent;
     let mut depth = 0usize;
     while p != sift_core::tree::NO_PARENT && depth < tree.nodes.len() {
         let n = &mut tree.nodes[p as usize];
-        n.alloc = n.alloc.saturating_sub(freed);
-        n.size = n.size.saturating_sub(freed);
+        n.alloc = n.alloc.saturating_sub(sub_alloc);
+        n.size = n.size.saturating_sub(sub_size);
         n.files = n.files.saturating_sub(removed_files);
         p = n.parent;
         depth += 1;
     }
 }
 
+fn mark_descendants_deleted(tree: &mut Tree, root_idx: u32) {
+    let mut stack: Vec<u32> = tree.child_indices(root_idx).collect();
+    while let Some(cur) = stack.pop() {
+        let children: Vec<u32> = tree.child_indices(cur).collect();
+        stack.extend(children);
+        let n = &mut tree.nodes[cur as usize];
+        n.alloc = 0;
+        n.size = 0;
+        n.child_count = 0;
+        n.files = 0;
+        n.flags |= FLAG_DELETED;
+    }
+}
+
 fn apply_to_tree(data: &mut ScanData, path: &str, outcome: &Outcome, whole: bool) {
     let tree = &mut data.result.tree;
     let Some(idx) = tree.find(path) else { return };
-    let freed = outcome.freed;
-    let removed_files = {
+    let (old_alloc, old_size, removed_files) = {
         let n = tree.get(idx);
-        if whole {
+        let rf = if whole {
             if n.is_dir() {
                 n.files
             } else {
@@ -769,10 +801,19 @@ fn apply_to_tree(data: &mut ScanData, path: &str, outcome: &Outcome, whole: bool
             n.files
         } else {
             0
-        }
+        };
+        (n.alloc, n.size, rf)
     };
-    detach(tree, idx, freed, removed_files);
+    let (sub_alloc, sub_size) = if whole || outcome.skipped == 0 {
+        (old_alloc, old_size)
+    } else {
+        (outcome.freed.min(old_alloc), outcome.freed.min(old_size))
+    };
+    detach(tree, idx, sub_alloc, sub_size, removed_files);
     data.result.files = data.result.files.saturating_sub(removed_files as u64);
+    if whole || outcome.skipped == 0 {
+        mark_descendants_deleted(tree, idx);
+    }
     let n = &mut tree.nodes[idx as usize];
     if whole {
         n.alloc = 0;
@@ -780,13 +821,14 @@ fn apply_to_tree(data: &mut ScanData, path: &str, outcome: &Outcome, whole: bool
         n.child_count = 0;
         n.files = 0;
         n.flags |= FLAG_DELETED;
+    } else if outcome.skipped == 0 {
+        n.alloc = 0;
+        n.size = 0;
+        n.child_count = 0;
+        n.files = 0;
     } else {
-        n.alloc = n.alloc.saturating_sub(freed);
-        n.size = n.size.saturating_sub(freed);
-        if outcome.skipped == 0 {
-            n.child_count = 0;
-            n.files = 0;
-        }
+        n.alloc = n.alloc.saturating_sub(sub_alloc);
+        n.size = n.size.saturating_sub(sub_size);
     }
 }
 
@@ -835,10 +877,20 @@ fn persist_cache_async(handle: &tauri::AppHandle) {
         if state.scanning.load(Ordering::Relaxed) {
             return;
         }
-        let scan = state.scan.read().unwrap();
-        if let Some(data) = scan.as_ref() {
-            if !data.result.cancelled && data.result.files > 0 {
-                let _ = cache::save_latest(&data.result);
+        let saved_ts = {
+            let scan = state.scan.read().unwrap();
+            match scan.as_ref() {
+                Some(data) if !data.result.cancelled && !data.result.tree.nodes.is_empty() => {
+                    cache::save_latest(&data.result).ok()
+                }
+                _ => None,
+            }
+        };
+        if let Some(ts) = saved_ts {
+            if !state.scanning.load(Ordering::Relaxed) {
+                if let Some(data) = state.scan.write().unwrap().as_mut() {
+                    data.saved_at = Some(ts);
+                }
             }
         }
     });
@@ -880,16 +932,13 @@ fn finish_uninstall(handle: &tauri::AppHandle, removed: &App, fast_exit: bool) {
         }
     }
 
-    let leftovers = {
-        let scan = state.scan.read().unwrap();
-        apps::find_leftovers(
-            &removed.name,
-            removed.install_location.as_deref(),
-            removed.package_full_name.as_deref(),
-            scan.as_ref().map(|d| &d.result.tree),
-            !still_installed,
-        )
-    };
+    let leftovers = find_leftovers_without_lock(
+        &state,
+        &removed.name,
+        removed.install_location.as_deref(),
+        removed.package_full_name.as_deref(),
+        !still_installed,
+    );
     record_allowed_leftovers(&state, &leftovers);
     let _ = handle.emit(
         "uninstall-finished",
@@ -1278,21 +1327,23 @@ mod tests {
     }
 
     #[test]
-    fn apply_to_tree_decrements_files_and_marks_deleted() {
+    fn apply_to_tree_decrements_files_and_marks_descendants_deleted() {
         let state = sample_state();
         let mut scan = state.scan.write().unwrap();
         let data = scan.as_mut().unwrap();
         let out = Outcome {
             ok: true,
-            freed: 2000,
+            freed: 0, // Even if live freed differs, whole deletion subtracts scanned alloc/size
             skipped: 0,
             message: String::new(),
         };
-        apply_to_tree(data, r"C:\cache\a.bin", &out, true);
+        apply_to_tree(data, r"C:\cache", &out, true);
+        assert!(data.result.tree.get(1).is_deleted());
         assert!(data.result.tree.get(2).is_deleted());
-        assert_eq!(data.result.tree.get(1).files, 0);
+        assert_eq!(data.result.tree.get(2).alloc, 0);
         assert_eq!(data.result.tree.get(0).files, 0);
         assert_eq!(data.result.tree.get(0).alloc, 0);
         assert_eq!(data.result.files, 0);
+        assert!(data.result.tree.top_files(10).is_empty());
     }
 }

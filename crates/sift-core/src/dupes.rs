@@ -102,11 +102,26 @@ fn file_identity(f: &File) -> Option<FileId> {
     if ok == 0 {
         return None;
     }
+    if info.nNumberOfLinks <= 1 || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0) {
+        return None;
+    }
     Some((
         info.dwVolumeSerialNumber,
         info.nFileIndexHigh,
         info.nFileIndexLow,
     ))
+}
+
+fn read_chunk(f: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = f.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
 }
 
 fn partial_hash(path: &str, expected_size: u64) -> Option<(Option<FileId>, [u8; 32])> {
@@ -118,15 +133,28 @@ fn partial_hash(path: &str, expected_size: u64) -> Option<(Option<FileId>, [u8; 
     let fid = file_identity(&f);
     let mut h = Sha256::new();
     let mut buf = vec![0u8; SAMPLE_BYTES];
-    let n = f.read(&mut buf).ok()?;
+    let n = read_chunk(&mut f, &mut buf).ok()?;
     h.update(&buf[..n]);
+    let mut total = n as u64;
     if expected_size > (SAMPLE_BYTES * 2) as u64 {
+        if n < SAMPLE_BYTES {
+            return None;
+        }
         f.seek(SeekFrom::End(-(SAMPLE_BYTES as i64))).ok()?;
-        let n2 = f.read(&mut buf).ok()?;
+        let n2 = read_chunk(&mut f, &mut buf).ok()?;
+        if n2 < SAMPLE_BYTES {
+            return None;
+        }
         h.update(&buf[..n2]);
     } else if expected_size > SAMPLE_BYTES as u64 {
-        let n2 = f.read(&mut buf).ok()?;
+        let n2 = read_chunk(&mut f, &mut buf).ok()?;
         h.update(&buf[..n2]);
+        total += n2 as u64;
+        if total != expected_size {
+            return None;
+        }
+    } else if total != expected_size {
+        return None;
     }
     Some((fid, h.finalize().into()))
 }

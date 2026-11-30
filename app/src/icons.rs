@@ -16,6 +16,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
 };
+use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DrawIconEx, PrivateExtractIconsW, DI_MASK, DI_NORMAL, HICON,
 };
@@ -23,6 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const ICON_PX: i32 = 32;
 const MAX_PNG_BYTES: u64 = 256 * 1024;
 const MAX_PNG_DIM: u32 = 1024;
+const DRIVE_FIXED: u32 = 3;
 const ATTR_OFFLINE: u32 = 0x0000_1000;
 const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
@@ -219,21 +221,36 @@ fn encode_png_data_url(rgba: &[u8], size: u32) -> Option<String> {
     Some(format!("data:image/png;base64,{b64}"))
 }
 
-fn is_local_non_cloud_file(raw: &str) -> bool {
-    if raw.is_empty() || raw.contains('\0') || raw.starts_with(r"\\") || raw.starts_with("//") {
-        return false;
+fn normalize_fixed_local_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
     }
-    let path = Path::new(raw);
+    let norm = trimmed.replace('/', "\\");
+    let b = norm.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return None;
+    }
+    let root = format!("{}:\\", (b[0] as char).to_ascii_uppercase());
+    let root_w = wide(&root);
+    if unsafe { GetDriveTypeW(root_w.as_ptr()) } != DRIVE_FIXED {
+        return None;
+    }
+    Some(norm)
+}
+
+fn is_local_non_cloud_file(raw: &str) -> bool {
+    let Some(norm) = normalize_fixed_local_path(raw) else {
+        return false;
+    };
+    let path = Path::new(&norm);
     let Ok(sym) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if sym.file_attributes() & CLOUD_ATTRS != 0 {
+    if sym.file_type().is_symlink() || sym.file_attributes() & CLOUD_ATTRS != 0 {
         return false;
     }
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    meta.is_file() && (meta.file_attributes() & CLOUD_ATTRS == 0)
+    sym.is_file()
 }
 
 fn valid_png_dimensions(bytes: &[u8]) -> bool {
@@ -294,10 +311,8 @@ pub fn extract_from_path(raw_path: &str, index: i32) -> Option<String> {
 /// Fallback when `DisplayIcon` is absent: look in the top level of
 /// `install_location` for a non-helper `.exe` or `.ico`.
 fn fallback_candidate(dir: &str) -> Option<PathBuf> {
-    if dir.starts_with(r"\\") || dir.starts_with("//") || dir.contains('\0') {
-        return None;
-    }
-    let rd = std::fs::read_dir(dir).ok()?;
+    let norm_dir = normalize_fixed_local_path(dir)?;
+    let rd = std::fs::read_dir(&norm_dir).ok()?;
     let mut ico: Option<PathBuf> = None;
     let mut helper: Option<PathBuf> = None;
     for entry in rd.flatten() {
@@ -365,7 +380,10 @@ mod tests {
     #[test]
     fn rejects_unc_and_oversized_png_headers() {
         assert!(!is_local_non_cloud_file(r"\\attacker\share\icon.png"));
+        assert!(!is_local_non_cloud_file(r"\/attacker\share\icon.ico"));
+        assert!(!is_local_non_cloud_file(r"/\attacker/share/icon.ico"));
         assert!(extract_from_path(r"\\attacker\share\icon.ico", 0).is_none());
+        assert!(extract_from_path(r"\/attacker\share\icon.ico", 0).is_none());
 
         let mut ok_png = Vec::new();
         ok_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");

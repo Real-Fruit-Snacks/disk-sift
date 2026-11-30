@@ -108,6 +108,29 @@ pub fn normalize_root(root: &str) -> String {
             r = abs.to_string_lossy().replace('/', "\\");
         }
     }
+    // Collapse any `.` / `..` segments lexically so `\\?\` handles never fail.
+    if r.len() >= 3
+        && r.as_bytes()[0].is_ascii_alphabetic()
+        && r.as_bytes()[1] == b':'
+        && r.as_bytes()[2] == b'\\'
+    {
+        let drive = (r.as_bytes()[0] as char).to_ascii_uppercase();
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in r[3..].split('\\') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+        r = if parts.is_empty() {
+            format!("{drive}:\\")
+        } else {
+            format!("{drive}:\\{}", parts.join("\\"))
+        };
+    }
     if r.len() > 3 {
         while r.ends_with('\\') {
             r.pop();
@@ -380,6 +403,8 @@ mod tests {
         assert_eq!(normalize_root("c:"), "C:\\");
         assert_eq!(normalize_root("C:/"), "C:\\");
         assert_eq!(normalize_root("C:\\Users\\"), "C:\\Users");
+        assert_eq!(normalize_root(r"C:\Users\a\..\b\."), r"C:\Users\b");
+        assert!(!normalize_root("..").contains(r"\.."));
     }
 
     #[test]

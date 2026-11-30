@@ -4,29 +4,30 @@
 //! locations before touching the filesystem, whatever the UI asked for.
 
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetCompressedFileSizeW, GetFinalPathNameByHandleW, GetShortPathNameW,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, INVALID_FILE_SIZE, OPEN_EXISTING, VOLUME_NAME_DOS,
+    CreateFileW, GetCompressedFileSizeW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    INVALID_FILE_SIZE, OPEN_EXISTING, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    COINIT_DISABLE_OLE1DDE,
 };
 use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 use windows_sys::Win32::UI::Shell::{
-    SHEmptyRecycleBinW, SHFileOperationW, SHQueryRecycleBinW, ShellExecuteExW, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING, FO_DELETE, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
-    SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW,
-    SHQUERYRBINFO,
+    SHEmptyRecycleBinW, SHQueryRecycleBinW, ShellExecuteExW, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+    FOF_SILENT, FOF_WANTNUKEWARNING, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 #[link(name = "shell32")]
 extern "system" {
@@ -38,14 +39,23 @@ extern "system" {
         apidl: *const *const std::ffi::c_void,
         dw_flags: u32,
     ) -> i32;
+    fn SHCreateItemFromParsingName(
+        psz_path: *const u16,
+        pbc: *mut std::ffi::c_void,
+        riid: *const GUID,
+        ppv: *mut *mut std::ffi::c_void,
+    ) -> i32;
 }
 
-use crate::ntdir::{
-    ATTR_DIRECTORY, ATTR_OFFLINE, ATTR_RECALL_ON_DATA_ACCESS, ATTR_RECALL_ON_OPEN,
-    ATTR_REPARSE_POINT,
-};
+use crate::ntdir::{ATTR_DIRECTORY, ATTR_OFFLINE, ATTR_RECALL_ON_DATA_ACCESS, ATTR_RECALL_ON_OPEN};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
+const FOFX_ADDUNDORECORD: u32 = 0x2000_0000;
+
+const CLSID_FILE_OPERATION: GUID = GUID::from_u128(0x3ad05575_8857_4850_9277_11b85bdb8e09);
+const IID_IFILE_OPERATION: GUID = GUID::from_u128(0x947aab5f_0a5c_4c13_b4d6_4bf7836fc9f8);
+const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Outcome {
@@ -62,8 +72,28 @@ fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-fn wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
-    s.encode_wide().chain(std::iter::once(0)).collect()
+fn wide_os_extended(s: &std::ffi::OsStr) -> Vec<u16> {
+    let raw: Vec<u16> = s.encode_wide().collect();
+    let has_prefix = raw.len() >= 4
+        && raw[0] == b'\\' as u16
+        && raw[1] == b'\\' as u16
+        && (raw[2] == b'?' as u16 || raw[2] == b'.' as u16)
+        && raw[3] == b'\\' as u16;
+    if has_prefix || (raw.len() >= 2 && raw[0] == b'\\' as u16 && raw[1] == b'\\' as u16) {
+        let mut out = raw;
+        out.push(0);
+        return out;
+    }
+    let mut out = Vec::with_capacity(raw.len() + 5);
+    out.extend([b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+    out.extend(raw);
+    out.push(0);
+    out
+}
+
+fn is_link_or_junction(meta: &std::fs::Metadata) -> bool {
+    let ft = meta.file_type();
+    ft.is_symlink_dir() || ft.is_symlink_file()
 }
 
 fn eq_ci(a: &str, b: &str) -> bool {
@@ -89,7 +119,10 @@ fn normalize_lexical(path: &str) -> Result<String, String> {
     }
     let s = path.replace('/', "\\");
     let s = if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest
+            .get(..4)
+            .is_some_and(|h| h.eq_ignore_ascii_case(r"UNC\"))
+        {
             return Err("a network UNC path".into());
         }
         rest
@@ -112,6 +145,9 @@ fn normalize_lexical(path: &str) -> Result<String, String> {
         if raw_seg == ".." {
             return Err("not a plain local path".into());
         }
+        if raw_seg.contains([':', '*', '?', '"', '<', '>', '|']) {
+            return Err("not a plain local path".into());
+        }
         let cleaned = raw_seg.trim_end_matches(['.', ' ']);
         if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
             return Err("not a plain local path".into());
@@ -128,7 +164,7 @@ fn normalize_lexical(path: &str) -> Result<String, String> {
 /// Resolves the final DOS path via Win32 `GetFinalPathNameByHandleW`.
 /// Returns `None` if the path does not exist or cannot be opened.
 fn final_dos_path(path: &str, open_reparse_point: bool) -> Option<String> {
-    let w = wide(path);
+    let w = crate::ntdir::wide_path(path);
     let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
     if open_reparse_point {
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
@@ -349,14 +385,22 @@ pub fn protected_reason(path: &str) -> Option<String> {
     if let Some(why) = check_protected_normalized(&lex) {
         return Some(why);
     }
-    if let Some(raw_final) = final_dos_path(&lex, true) {
-        let norm = match normalize_lexical(&raw_final) {
-            Ok(v) => v,
-            Err(why) => return Some(why),
-        };
-        if let Some(why) = check_protected_normalized(&norm) {
-            return Some(why);
+    let ext = format!(r"\\?\{lex}");
+    let exists = std::fs::symlink_metadata(&ext).is_ok();
+    match final_dos_path(&lex, true) {
+        Some(raw_final) => {
+            let norm = match normalize_lexical(&raw_final) {
+                Ok(v) => v,
+                Err(why) => return Some(why),
+            };
+            if let Some(why) = check_protected_normalized(&norm) {
+                return Some(why);
+            }
         }
+        None if exists => {
+            return Some("a path whose canonical target could not be verified".into());
+        }
+        None => {}
     }
     if let Some(target_final) = final_dos_path(&lex, false) {
         let norm = match normalize_lexical(&target_final) {
@@ -371,7 +415,7 @@ pub fn protected_reason(path: &str) -> Option<String> {
 }
 
 fn allocated_file_size(path: &Path, fallback: u64) -> u64 {
-    let w = wide_os(path.as_os_str());
+    let w = wide_os_extended(path.as_os_str());
     let mut high = 0u32;
     let low = unsafe { GetCompressedFileSizeW(w.as_ptr(), &mut high) };
     if low == INVALID_FILE_SIZE && std::io::Error::last_os_error().raw_os_error() != Some(0) {
@@ -384,10 +428,10 @@ fn tree_size(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
-    let attrs = meta.file_attributes();
-    if attrs & ATTR_REPARSE_POINT != 0 {
+    if is_link_or_junction(&meta) {
         return 0;
     }
+    let attrs = meta.file_attributes();
     if attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0 {
         return 0;
     }
@@ -403,16 +447,118 @@ fn tree_size(path: &Path) -> u64 {
     total
 }
 
-fn short_path_for_shell(path: &str) -> Option<String> {
-    let ext = format!(r"\\?\{path}");
-    let w = wide(&ext);
-    let mut buf = vec![0u16; 320];
-    let n = unsafe { GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 || n >= buf.len() {
-        return None;
+struct ComObj(*mut std::ffi::c_void);
+impl Drop for ComObj {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let vtbl = *(self.0 as *const *const *const std::ffi::c_void);
+                let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+                    std::mem::transmute(*vtbl.add(2));
+                release(self.0);
+            }
+        }
     }
-    let s = String::from_utf16_lossy(&buf[..n]);
-    Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+}
+
+/// Moves a file or folder to the Recycle Bin using COM `IFileOperation` so
+/// paths longer than 260 characters work without 8.3 names and without
+/// cross-process foreground window parenting.
+fn recycle_via_file_operation(lex: &str) -> Result<(), i32> {
+    unsafe {
+        let hr_init = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let should_uninit = hr_init == 0 || hr_init == 1;
+        let res = (|| -> Result<(), i32> {
+            let mut op_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(
+                &CLSID_FILE_OPERATION,
+                std::ptr::null_mut(),
+                CLSCTX_ALL,
+                &IID_IFILE_OPERATION,
+                &mut op_ptr,
+            );
+            if hr < 0 || op_ptr.is_null() {
+                return Err(hr);
+            }
+            let op = ComObj(op_ptr);
+            let vtbl = *(op.0 as *const *const *const std::ffi::c_void);
+
+            let set_flags: unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> i32 =
+                std::mem::transmute(*vtbl.add(5));
+            let flags = FOFX_ADDUNDORECORD
+                | FOFX_RECYCLEONDELETE
+                | FOF_SILENT
+                | FOF_NOCONFIRMATION
+                | FOF_NOERRORUI
+                | FOF_WANTNUKEWARNING;
+            let hr = set_flags(op.0, flags);
+            if hr < 0 {
+                return Err(hr);
+            }
+
+            let mut item_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let primary = if lex.encode_utf16().count() >= 256 {
+                crate::ntdir::wide_path(lex)
+            } else {
+                wide(lex)
+            };
+            let mut hr = SHCreateItemFromParsingName(
+                primary.as_ptr(),
+                std::ptr::null_mut(),
+                &IID_ISHELL_ITEM,
+                &mut item_ptr,
+            );
+            if hr < 0 && lex.encode_utf16().count() >= 256 {
+                let fallback = wide(lex);
+                hr = SHCreateItemFromParsingName(
+                    fallback.as_ptr(),
+                    std::ptr::null_mut(),
+                    &IID_ISHELL_ITEM,
+                    &mut item_ptr,
+                );
+            }
+            if hr < 0 || item_ptr.is_null() {
+                return Err(hr);
+            }
+            let item = ComObj(item_ptr);
+
+            let delete_item: unsafe extern "system" fn(
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+                *mut std::ffi::c_void,
+            ) -> i32 = std::mem::transmute(*vtbl.add(18));
+            let hr = delete_item(op.0, item.0, std::ptr::null_mut());
+            if hr < 0 {
+                return Err(hr);
+            }
+
+            let perform: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32 =
+                std::mem::transmute(*vtbl.add(21));
+            let hr = perform(op.0);
+            if hr < 0 {
+                return Err(hr);
+            }
+
+            let get_aborted: unsafe extern "system" fn(*mut std::ffi::c_void, *mut i32) -> i32 =
+                std::mem::transmute(*vtbl.add(22));
+            let mut aborted: i32 = 0;
+            let hr = get_aborted(op.0, &mut aborted);
+            if hr < 0 {
+                return Err(hr);
+            }
+            if aborted != 0 {
+                return Err(0x80004004u32 as i32); // E_ABORT
+            }
+            Ok(())
+        })();
+        if should_uninit {
+            CoUninitialize();
+        }
+        res
+    }
 }
 
 /// Moves a file or folder to the Recycle Bin. Windows warns first if the item
@@ -433,38 +579,17 @@ pub fn recycle(path: &str) -> Outcome {
             }
         }
     };
-    if std::fs::symlink_metadata(&lex).is_err() {
+    let ext = format!(r"\\?\{lex}");
+    if std::fs::symlink_metadata(&ext).is_err() {
         return Outcome {
             message: format!("{lex} no longer exists"),
             ..Default::default()
         };
     }
-    let shell_path = if lex.encode_utf16().count() >= 256 {
-        match short_path_for_shell(&lex) {
-            Some(s) if s.encode_utf16().count() < 260 => s,
-            _ => {
-                return Outcome {
-                    message: format!("path is too long for the Windows Recycle Bin: {lex}"),
-                    ..Default::default()
-                }
-            }
-        }
-    } else {
-        lex.clone()
-    };
-    let size = tree_size(Path::new(&lex));
-    // SHFileOperation takes a double-NUL-terminated list.
-    let mut from = wide(&shell_path);
-    from.push(0);
-    let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
-    op.hwnd = unsafe { GetForegroundWindow() };
-    op.wFunc = FO_DELETE;
-    op.pFrom = from.as_ptr();
-    op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING) as u16;
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    if rc != 0 || op.fAnyOperationsAborted != 0 {
+    let size = tree_size(Path::new(&ext));
+    if let Err(hr) = recycle_via_file_operation(&lex) {
         return Outcome {
-            message: format!("Windows did not recycle {lex} (code {rc:#x}). It may be in use or need admin rights."),
+            message: format!("Windows did not recycle {lex} (code {hr:#x}). It may be in use or need admin rights."),
             ..Default::default()
         };
     }
@@ -494,19 +619,20 @@ pub fn clear_contents(path: &str) -> Outcome {
             }
         }
     };
-    let Ok(root_meta) = std::fs::symlink_metadata(&lex) else {
+    let ext = format!(r"\\?\{lex}");
+    let Ok(root_meta) = std::fs::symlink_metadata(&ext) else {
         return Outcome {
             message: format!("could not open {lex}"),
             ..Default::default()
         };
     };
-    if root_meta.file_attributes() & ATTR_REPARSE_POINT != 0 {
+    if is_link_or_junction(&root_meta) {
         return Outcome {
             message: format!("refused: {lex} is a link or junction"),
             ..Default::default()
         };
     }
-    let Ok(rd) = std::fs::read_dir(&lex) else {
+    let Ok(rd) = std::fs::read_dir(&ext) else {
         return Outcome {
             message: format!("could not open {lex}"),
             ..Default::default()
@@ -520,9 +646,8 @@ pub fn clear_contents(path: &str) -> Outcome {
             continue;
         };
         let attrs = meta.file_attributes();
-        let is_reparse = attrs & ATTR_REPARSE_POINT != 0;
         let is_dir = attrs & ATTR_DIRECTORY != 0;
-        if is_reparse {
+        if is_link_or_junction(&meta) {
             let ok = if is_dir {
                 std::fs::remove_dir(&p).is_ok()
             } else {
@@ -566,7 +691,7 @@ fn remove_dir_best_effort(p: &Path, skipped: &mut u64) -> bool {
         return true;
     };
     let attrs = meta.file_attributes();
-    if attrs & ATTR_REPARSE_POINT != 0 {
+    if is_link_or_junction(&meta) {
         return if attrs & ATTR_DIRECTORY != 0 {
             std::fs::remove_dir(p).is_ok()
         } else {
@@ -580,9 +705,8 @@ fn remove_dir_best_effort(p: &Path, skipped: &mut u64) -> bool {
                 continue;
             };
             let cattrs = cm.file_attributes();
-            let c_reparse = cattrs & ATTR_REPARSE_POINT != 0;
             let c_dir = cattrs & ATTR_DIRECTORY != 0;
-            if c_reparse {
+            if is_link_or_junction(&cm) {
                 let ok = if c_dir {
                     std::fs::remove_dir(&c).is_ok()
                 } else {
@@ -945,6 +1069,9 @@ mod tests {
         assert!(protected_reason(&format!("{profile}\\Downloads\\big.iso")).is_none());
         assert!(protected_reason(r"C:\Users\x\..\..\Windows").is_some());
         assert!(protected_reason("C:\\Temp\\foo\0bar").is_some());
+        assert!(protected_reason(r"\\?\abcä").is_some());
+        assert!(protected_reason(r"C:\pagefile.sys::$DATA").is_some());
+        assert!(protected_reason(r"C:\Temp\bad:stream").is_some());
     }
 
     #[test]

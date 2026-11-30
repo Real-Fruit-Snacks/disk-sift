@@ -177,7 +177,10 @@ fn expand_pca_vars(path: &str) -> String {
         ("%SYSTEMROOT%", "windir"),
         ("%WINDIR%", "windir"),
     ] {
-        if out.len() >= token.len() && out[..token.len()].eq_ignore_ascii_case(token) {
+        if out
+            .get(..token.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(token))
+        {
             if let Ok(val) = std::env::var(env) {
                 out = format!("{val}{}", &out[token.len()..]);
             }
@@ -568,5 +571,11 @@ mod tests {
             "C:\\Program Files\\aaa.exe"
         );
         assert_eq!(rot13(&rot13("Hello")), "Hello");
+    }
+
+    #[test]
+    fn expand_pca_vars_handles_non_ascii_without_panicking() {
+        let non_ascii = r"C:\Users\Jürä\app.exe";
+        assert_eq!(expand_pca_vars(non_ascii), non_ascii);
     }
 }

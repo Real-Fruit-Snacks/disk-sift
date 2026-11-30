@@ -540,7 +540,14 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
     let rec_size = vol_data.BytesPerFileRecordSegment as usize;
     let valid_len = vol_data.MftValidDataLength.max(0) as u64;
     let mft_start = vol_data.MftStartLcn.max(0) as u64;
-    if bps < 512 || bpc == 0 || rec_size < 512 || valid_len == 0 {
+    if bps < 512
+        || bpc == 0
+        || rec_size < 512
+        || valid_len == 0
+        || !bps.is_power_of_two()
+        || !rec_size.is_power_of_two()
+        || bps.max(rec_size) > CHUNK_BYTES
+    {
         return Err("invalid NTFS volume geometry".into());
     }
 
@@ -572,7 +579,8 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
     }
 
     let est_records = (valid_len / rec_size as u64) as usize;
-    let mut entries: HashMap<u64, MftEntry> = HashMap::with_capacity(est_records / 2);
+    let mut entries: HashMap<u64, MftEntry> =
+        HashMap::with_capacity((est_records / 2).min(4_000_000));
     let mut ext_recs: Vec<ExtRec> = Vec::new();
 
     // Ensure chunk buffer is aligned to both sector size and record size.

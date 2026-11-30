@@ -22,6 +22,7 @@ const state = {
   folderSort: { key: "allocated", dir: "desc" },
   dupes: null,
   dupesRunning: false,
+  scanGen: 0,
   apps: [],
   appIcons: {},
   appsLoaded: false,
@@ -247,6 +248,7 @@ async function startScan(customRoot) {
     return;
   }
   state.scanning = true;
+  state.scanGen++;
   state.files = [];
   state.filesLoaded = false;
   state.folder = null;
@@ -887,27 +889,34 @@ $("#file-filter").addEventListener("input", () => {
 });
 
 // ---------- duplicates ----------
+let dupeReq = 0;
 $("#dupe-run-btn").addEventListener("click", async () => {
   if (!state.summary) { toast("warn", "Scan a drive or folder first."); return; }
+  const gen = state.scanGen;
+  const req = ++dupeReq;
   state.dupesRunning = true;
   $("#dupe-run-btn").disabled = true;
   $("#dupe-stop-btn").hidden = false;
   $("#dupe-progress").hidden = false;
   try {
-    state.dupes = await invoke("find_duplicates", { minMb: Number($("#dupe-min").value) });
+    const report = await invoke("find_duplicates", { minMb: Number($("#dupe-min").value) });
+    if (gen !== state.scanGen || req !== dupeReq) return;
+    state.dupes = report;
     if (state.dupes.cancelled) {
       toast("warn", `Duplicate check stopped after ${num(state.dupes.candidates)} candidates.`);
     } else {
       toast("ok", `Found ${state.dupes.groups.length} duplicate groups (${bytes(state.dupes.wasted_bytes)} wasted) in ${(state.dupes.elapsed_ms / 1000).toFixed(1)} s.`);
     }
   } catch (e) {
-    toast("fail", String(e));
+    if (gen === state.scanGen && req === dupeReq) toast("fail", String(e));
   } finally {
-    state.dupesRunning = false;
-    $("#dupe-run-btn").disabled = false;
-    $("#dupe-stop-btn").hidden = true;
-    $("#dupe-progress").hidden = true;
-    renderDupes();
+    if (req === dupeReq) {
+      state.dupesRunning = false;
+      $("#dupe-run-btn").disabled = false;
+      $("#dupe-stop-btn").hidden = true;
+      $("#dupe-progress").hidden = true;
+      if (gen === state.scanGen) renderDupes();
+    }
   }
 });
 $("#dupe-stop-btn").addEventListener("click", () => invoke("cancel_duplicates"));
