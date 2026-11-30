@@ -14,6 +14,8 @@ pub const FLAG_DENIED: u8 = 2;
 pub const FLAG_LINK: u8 = 4;
 /// A cloud placeholder (OneDrive and similar) whose data is not stored locally.
 pub const FLAG_CLOUD: u8 = 8;
+/// Removed after the scan completed (hidden from directory listings and top files).
+pub const FLAG_DELETED: u8 = 16;
 
 #[derive(Debug, Clone)]
 pub struct Node {
@@ -38,6 +40,10 @@ impl Node {
     pub fn is_dir(&self) -> bool {
         self.flags & FLAG_DIR != 0
     }
+
+    pub fn is_deleted(&self) -> bool {
+        self.flags & FLAG_DELETED != 0
+    }
 }
 
 #[derive(Debug, Default)]
@@ -55,23 +61,48 @@ impl Tree {
     }
 
     pub fn children(&self, idx: u32) -> &[Node] {
-        let n = &self.nodes[idx as usize];
+        let Some(n) = self.nodes.get(idx as usize) else {
+            return &[];
+        };
         let start = n.first_child as usize;
-        &self.nodes[start..start + n.child_count as usize]
+        let end = start.saturating_add(n.child_count as usize);
+        if end <= self.nodes.len() {
+            &self.nodes[start..end]
+        } else {
+            &[]
+        }
     }
 
     pub fn child_indices(&self, idx: u32) -> std::ops::Range<u32> {
-        let n = &self.nodes[idx as usize];
-        n.first_child..n.first_child + n.child_count
+        let Some(n) = self.nodes.get(idx as usize) else {
+            return 0..0;
+        };
+        let Some(end) = n.first_child.checked_add(n.child_count) else {
+            return 0..0;
+        };
+        if (end as usize) <= self.nodes.len() {
+            n.first_child..end
+        } else {
+            0..0
+        }
     }
 
     /// Full path of a node. The root node's name is the scanned path itself.
     pub fn path(&self, mut idx: u32) -> String {
         let mut parts: Vec<&str> = Vec::new();
-        while idx != NO_PARENT {
-            let n = &self.nodes[idx as usize];
+        let limit = self.nodes.len();
+        let mut steps = 0usize;
+        while idx != NO_PARENT && steps <= limit {
+            let Some(n) = self.nodes.get(idx as usize) else {
+                break;
+            };
             parts.push(&n.name);
-            idx = n.parent;
+            let next = n.parent;
+            if next != NO_PARENT && next >= idx {
+                break;
+            }
+            idx = next;
+            steps += 1;
         }
         let mut out = String::new();
         for part in parts.iter().rev() {
@@ -97,9 +128,10 @@ impl Tree {
         }
         let mut cur = 0u32;
         for part in rest.split('\\').filter(|p| !p.is_empty()) {
-            let found = self
-                .child_indices(cur)
-                .find(|&c| names_equal(&self.nodes[c as usize].name, part))?;
+            let found = self.child_indices(cur).find(|&c| {
+                let n = &self.nodes[c as usize];
+                !n.is_deleted() && names_equal(&n.name, part)
+            })?;
             cur = found;
         }
         Some(cur)
@@ -107,11 +139,21 @@ impl Tree {
 
     /// True when `idx` is `ancestor` or sits below it.
     pub fn is_within(&self, mut idx: u32, ancestor: u32) -> bool {
-        while idx != NO_PARENT {
+        let limit = self.nodes.len();
+        let mut steps = 0usize;
+        while idx != NO_PARENT && steps <= limit {
             if idx == ancestor {
                 return true;
             }
-            idx = self.nodes[idx as usize].parent;
+            let Some(n) = self.nodes.get(idx as usize) else {
+                break;
+            };
+            let next = n.parent;
+            if next != NO_PARENT && next >= idx {
+                break;
+            }
+            idx = next;
+            steps += 1;
         }
         false
     }
@@ -119,7 +161,10 @@ impl Tree {
     /// Indices of the `n` largest files by allocated size, largest first.
     pub fn top_files(&self, n: usize) -> Vec<u32> {
         let mut idx: Vec<u32> = (0..self.nodes.len() as u32)
-            .filter(|&i| !self.nodes[i as usize].is_dir())
+            .filter(|&i| {
+                let node = &self.nodes[i as usize];
+                !node.is_dir() && !node.is_deleted()
+            })
             .collect();
         let key = |i: &u32| std::cmp::Reverse(self.nodes[*i as usize].alloc);
         if idx.len() > n {
@@ -132,7 +177,10 @@ impl Tree {
 
     /// Child indices of `idx` sorted by allocated size, largest first.
     pub fn sorted_children(&self, idx: u32) -> Vec<u32> {
-        let mut v: Vec<u32> = self.child_indices(idx).collect();
+        let mut v: Vec<u32> = self
+            .child_indices(idx)
+            .filter(|&c| !self.nodes[c as usize].is_deleted())
+            .collect();
         v.sort_unstable_by_key(|&c| std::cmp::Reverse(self.nodes[c as usize].alloc));
         v
     }

@@ -90,11 +90,23 @@ struct DirScan {
     dirs: Vec<DirScan>,
 }
 
-/// Normalizes `C:`, `c:/` and `C:\` to `C:\`.
+/// Normalizes `C:`, `c:/`, `C:\`, and relative paths (`.`, `.\sub`) into a
+/// clean absolute Windows path.
 pub fn normalize_root(root: &str) -> String {
-    let mut r = root.replace('/', "\\");
-    if r.len() == 2 && r.ends_with(':') {
+    let trimmed = root.trim();
+    let mut r = trimmed.replace('/', "\\");
+    if r.len() == 2 && r.as_bytes()[0].is_ascii_alphabetic() && r.ends_with(':') {
         r.push('\\');
+    }
+    let is_abs_drive = r.len() >= 3
+        && r.as_bytes()[0].is_ascii_alphabetic()
+        && r.as_bytes()[1] == b':'
+        && r.as_bytes()[2] == b'\\';
+    let is_unc = r.starts_with(r"\\");
+    if !is_abs_drive && !is_unc {
+        if let Ok(abs) = std::path::absolute(trimmed) {
+            r = abs.to_string_lossy().replace('/', "\\");
+        }
     }
     if r.len() > 3 {
         while r.ends_with('\\') {
@@ -148,15 +160,18 @@ fn scan_dir(
     let mut sub: Vec<(Vec<u16>, Box<str>, u64, u8)> = Vec::new();
     let mut bytes = 0u64;
     for e in entries {
-        let cloud = e.attrs
-            & (ntdir::ATTR_OFFLINE
-                | ntdir::ATTR_RECALL_ON_DATA_ACCESS
-                | ntdir::ATTR_RECALL_ON_OPEN)
-            != 0;
+        let is_reparse = e.attrs & ntdir::ATTR_REPARSE_POINT != 0;
+        let is_cloud_reparse = is_reparse && ntdir::is_cloud_tag(e.reparse_tag);
+        let cloud = is_cloud_reparse
+            || (e.attrs
+                & (ntdir::ATTR_OFFLINE
+                    | ntdir::ATTR_RECALL_ON_DATA_ACCESS
+                    | ntdir::ATTR_RECALL_ON_OPEN)
+                != 0);
         if e.is_dir() {
             let mut f = 0u8;
-            if e.reparse_tag != 0 {
-                if ntdir::is_cloud_tag(e.reparse_tag) {
+            if is_reparse {
+                if is_cloud_reparse {
                     f |= FLAG_CLOUD;
                 } else {
                     // Junctions, symlinks, mount points: record, never follow.
@@ -177,14 +192,21 @@ fn scan_dir(
                 f,
             ));
         } else {
-            bytes += e.alloc;
+            bytes = bytes.saturating_add(e.alloc);
+            let mut f = 0u8;
+            if cloud {
+                f |= FLAG_CLOUD;
+            }
+            if is_reparse && !is_cloud_reparse {
+                f |= FLAG_LINK;
+            }
             out.files.push(FileRec {
                 name: e.name.into_boxed_str(),
                 size: e.size,
                 alloc: e.alloc,
                 modified: e.modified,
                 accessed: e.accessed,
-                flags: if cloud { FLAG_CLOUD } else { 0 },
+                flags: f,
             });
         }
     }
@@ -227,14 +249,19 @@ fn flatten(root: DirScan, root_path: &str, capacity: usize) -> Tree {
     });
     let mut stack: Vec<(u32, DirScan)> = vec![(0, root)];
     while let Some((idx, ds)) = stack.pop() {
-        let first = nodes.len() as u32;
-        let count = (ds.dirs.len() + ds.files.len()) as u32;
-        {
-            let n = &mut nodes[idx as usize];
-            n.first_child = first;
-            n.child_count = count;
-        }
-        for (i, mut d) in ds.dirs.into_iter().enumerate() {
+        let Ok(first) = u32::try_from(nodes.len()) else {
+            break;
+        };
+        let total_kids = ds.dirs.len().saturating_add(ds.files.len());
+        let max_room = (u32::MAX as usize).saturating_sub(nodes.len());
+        let count = total_kids.min(max_room) as u32;
+        let mut added = 0u32;
+        for mut d in ds.dirs {
+            if added >= count {
+                break;
+            }
+            let child_idx = first + added;
+            added += 1;
             nodes.push(Node {
                 name: std::mem::take(&mut d.name),
                 parent: idx,
@@ -248,10 +275,14 @@ fn flatten(root: DirScan, root_path: &str, capacity: usize) -> Tree {
                 flags: d.flags,
             });
             if !d.files.is_empty() || !d.dirs.is_empty() {
-                stack.push((first + i as u32, d));
+                stack.push((child_idx, d));
             }
         }
         for f in ds.files {
+            if added >= count {
+                break;
+            }
+            added += 1;
             nodes.push(Node {
                 name: f.name,
                 parent: idx,
@@ -265,6 +296,9 @@ fn flatten(root: DirScan, root_path: &str, capacity: usize) -> Tree {
                 flags: f.flags,
             });
         }
+        let n = &mut nodes[idx as usize];
+        n.first_child = first;
+        n.child_count = added;
     }
 
     // Roll sizes, counts and newest-modified up to the root.
@@ -275,9 +309,9 @@ fn flatten(root: DirScan, root_path: &str, capacity: usize) -> Tree {
             (n.size, n.alloc, n.modified, files, n.parent)
         };
         let p = &mut nodes[parent as usize];
-        p.size += size;
-        p.alloc += alloc;
-        p.files += files;
+        p.size = p.size.saturating_add(size);
+        p.alloc = p.alloc.saturating_add(alloc);
+        p.files = p.files.saturating_add(files);
         if modified > p.modified {
             p.modified = modified;
         }
@@ -302,21 +336,25 @@ pub fn scan(root: &str, opts: &ScanOptions, progress: &Progress) -> ScanResult {
         progress.denied.store(0, Ordering::Relaxed);
     }
 
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let threads = if opts.threads == 0 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
+        max_threads
     } else {
-        opts.threads
+        opts.threads.min(max_threads.saturating_mul(4).max(16))
     };
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .stack_size(8 * 1024 * 1024)
         .thread_name(|i| format!("sift-scan-{i}"))
         .build()
-        .expect("scan thread pool");
+        .or_else(|_| rayon::ThreadPoolBuilder::new().num_threads(1).build());
 
-    let top = pool.install(|| scan_dir(ntdir::open_path(&root), &root, "".into(), 0, 0, progress));
+    let top = match pool {
+        Ok(p) => p.install(|| scan_dir(ntdir::open_path(&root), &root, "".into(), 0, 0, progress)),
+        Err(_) => scan_dir(ntdir::open_path(&root), &root, "".into(), 0, 0, progress),
+    };
     let files = progress.files.load(Ordering::Relaxed);
     let dirs = progress.dirs.load(Ordering::Relaxed);
     let tree = flatten(top, &root, (files + dirs) as usize + 1);

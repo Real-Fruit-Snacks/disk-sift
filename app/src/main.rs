@@ -15,7 +15,7 @@ use sift_core::apps::{self, App, Leftover};
 use sift_core::cache;
 use sift_core::dupes::{self, DuplicateReport};
 use sift_core::rules::{self, Action, Env, Suggestion};
-use sift_core::tree::{Tree, FLAG_CLOUD, FLAG_DENIED, FLAG_LINK};
+use sift_core::tree::{Tree, FLAG_CLOUD, FLAG_DELETED, FLAG_DENIED, FLAG_LINK};
 use sift_core::{drives, elevate, Progress, ScanMethod, ScanOptions, ScanResult};
 use tauri::{Emitter, Manager, State};
 
@@ -33,11 +33,38 @@ struct AppState {
     apps: RwLock<Vec<App>>,
     /// Dismissed suggestion IDs, persisted in `ignored.json`.
     ignored: RwLock<HashSet<String>>,
+    /// Normalized leftover paths returned by the backend and eligible for recycling.
+    allowed_leftovers: RwLock<HashSet<String>>,
     /// Extracted PNG data URLs cached by `(path, index)` so re-opens are instant.
     icon_cache: RwLock<HashMap<(String, i32), Option<String>>>,
     progress: Mutex<Option<Arc<Progress>>>,
     dupe_cancel: Mutex<Option<Arc<AtomicBool>>>,
     scanning: AtomicBool,
+}
+
+fn norm_key(path: &str) -> String {
+    let trimmed = path.trim().replace('/', "\\");
+    let trimmed = if trimmed.len() > 3 {
+        trimmed.trim_end_matches('\\')
+    } else {
+        trimmed.as_str()
+    };
+    trimmed.to_ascii_lowercase()
+}
+
+struct ScanGuard {
+    app: tauri::AppHandle,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        self.app
+            .state::<AppState>()
+            .scanning
+            .store(false, Ordering::SeqCst);
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -235,6 +262,9 @@ fn start_scan(
     if state.scanning.swap(true, Ordering::SeqCst) {
         return Err("a scan is already running".into());
     }
+    if let Some(c) = state.dupe_cancel.lock().unwrap().as_ref() {
+        c.store(true, Ordering::Relaxed);
+    }
     let progress = Arc::new(Progress::default());
     *state.progress.lock().unwrap() = Some(progress.clone());
     let done = Arc::new(AtomicBool::new(false));
@@ -267,6 +297,10 @@ fn start_scan(
     }
 
     std::thread::spawn(move || {
+        let guard = ScanGuard {
+            app: app.clone(),
+            done: done.clone(),
+        };
         let result = sift_core::scan(&root, &ScanOptions::default(), &progress);
         done.store(true, Ordering::Relaxed);
         let _ = app.emit(
@@ -295,7 +329,7 @@ fn start_scan(
         };
         *state.apps.write().unwrap() = apps;
         *state.scan.write().unwrap() = Some(data);
-        state.scanning.store(false, Ordering::SeqCst);
+        drop(guard);
         let _ = app.emit("scan-done", sum);
     });
     Ok(())
@@ -313,6 +347,9 @@ fn children(
     state: State<'_, AppState>,
     id: Option<u32>,
     limit: Option<usize>,
+    query: Option<String>,
+    sort_key: Option<String>,
+    sort_dir: Option<String>,
 ) -> Result<Listing, String> {
     let scan = state.scan.read().unwrap();
     let data = scan.as_ref().ok_or("no scan yet")?;
@@ -322,18 +359,46 @@ fn children(
         return Err("unknown folder".into());
     }
     let limit = limit.unwrap_or(500);
-    let sorted = tree.sorted_children(id);
-    let more = sorted.len().saturating_sub(limit);
-    let items = sorted
+    let q = query.unwrap_or_default().trim().to_ascii_lowercase();
+    let key = sort_key.as_deref().unwrap_or("allocated");
+    let asc = sort_dir.as_deref() == Some("asc");
+
+    let mut matched: Vec<u32> = tree
+        .child_indices(id)
+        .filter(|&i| {
+            let n = tree.get(i);
+            !n.is_deleted() && (q.is_empty() || n.name.to_ascii_lowercase().contains(&q))
+        })
+        .collect();
+
+    matched.sort_unstable_by(|&a, &b| {
+        let (na, nb) = (tree.get(a), tree.get(b));
+        let ord = match key {
+            "name" => na
+                .name
+                .to_ascii_lowercase()
+                .cmp(&nb.name.to_ascii_lowercase()),
+            "files" => na.files.cmp(&nb.files),
+            "modified" => na.modified.cmp(&nb.modified),
+            _ => na.alloc.cmp(&nb.alloc),
+        };
+        let ord = if asc { ord } else { ord.reverse() };
+        ord.then_with(|| nb.alloc.cmp(&na.alloc))
+    });
+
+    let more = matched.len().saturating_sub(limit);
+    let items = matched
         .into_iter()
         .take(limit)
         .map(|i| item(tree, i))
         .collect();
     let mut crumbs = Vec::new();
     let mut cur = id;
-    while cur != sift_core::tree::NO_PARENT {
+    let mut depth = 0usize;
+    while cur != sift_core::tree::NO_PARENT && depth < tree.nodes.len() {
         crumbs.push((cur, tree.get(cur).name.to_string()));
         cur = tree.get(cur).parent;
+        depth += 1;
     }
     crumbs.reverse();
     let n = tree.get(id);
@@ -364,26 +429,113 @@ fn find_path(state: State<'_, AppState>, path: String) -> Option<u32> {
 }
 
 #[tauri::command]
-fn top_files(state: State<'_, AppState>, limit: Option<usize>) -> Result<Vec<FileRow>, String> {
-    let scan = state.scan.read().unwrap();
-    let data = scan.as_ref().ok_or("no scan yet")?;
-    let tree = &data.result.tree;
-    Ok(tree
-        .top_files(limit.unwrap_or(500))
-        .into_iter()
-        .filter(|&i| tree.get(i).alloc > 0)
-        .map(|i| {
-            let n = tree.get(i);
-            FileRow {
-                id: i,
-                name: n.name.to_string(),
-                path: tree.path(i),
-                allocated: n.alloc,
-                modified: sift_core::ntdir::filetime_to_unix(n.modified),
-                cloud: n.flags & FLAG_CLOUD != 0,
+async fn top_files(
+    app: tauri::AppHandle,
+    limit: Option<usize>,
+    query: Option<String>,
+    sort_key: Option<String>,
+    sort_dir: Option<String>,
+) -> Result<Vec<FileRow>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let scan = state.scan.read().unwrap();
+        let data = scan.as_ref().ok_or("no scan yet")?;
+        let tree = &data.result.tree;
+        let limit = limit.unwrap_or(500);
+        let q = query.unwrap_or_default().trim().to_ascii_lowercase();
+        let key = sort_key.as_deref().unwrap_or("allocated");
+        let asc = sort_dir.as_deref() == Some("asc");
+
+        if q.is_empty() && key != "path" {
+            let mut idx: Vec<u32> = (1..tree.nodes.len() as u32)
+                .filter(|&i| {
+                    let n = tree.get(i);
+                    !n.is_dir() && !n.is_deleted() && n.alloc > 0
+                })
+                .collect();
+            let cmp = |a: &u32, b: &u32| {
+                let (na, nb) = (tree.get(*a), tree.get(*b));
+                let ord = match key {
+                    "name" => na
+                        .name
+                        .to_ascii_lowercase()
+                        .cmp(&nb.name.to_ascii_lowercase()),
+                    "modified" => na.modified.cmp(&nb.modified),
+                    _ => na.alloc.cmp(&nb.alloc),
+                };
+                let ord = if asc { ord } else { ord.reverse() };
+                ord.then_with(|| nb.alloc.cmp(&na.alloc))
+            };
+            if idx.len() > limit && limit > 0 {
+                idx.select_nth_unstable_by(limit, cmp);
+                idx.truncate(limit);
             }
-        })
-        .collect())
+            idx.sort_unstable_by(cmp);
+            return Ok(idx
+                .into_iter()
+                .map(|i| {
+                    let n = tree.get(i);
+                    FileRow {
+                        id: i,
+                        name: n.name.to_string(),
+                        path: tree.path(i),
+                        allocated: n.alloc,
+                        modified: sift_core::ntdir::filetime_to_unix(n.modified),
+                        cloud: n.flags & FLAG_CLOUD != 0,
+                    }
+                })
+                .collect());
+        }
+
+        let mut rows: Vec<(u32, String)> = (1..tree.nodes.len() as u32)
+            .filter_map(|i| {
+                let n = tree.get(i);
+                if n.is_dir() || n.is_deleted() || n.alloc == 0 {
+                    return None;
+                }
+                let p = tree.path(i);
+                if !q.is_empty() && !p.to_ascii_lowercase().contains(&q) {
+                    return None;
+                }
+                Some((i, p))
+            })
+            .collect();
+        let cmp = |a: &(u32, String), b: &(u32, String)| {
+            let (na, nb) = (tree.get(a.0), tree.get(b.0));
+            let ord = match key {
+                "name" => na
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&nb.name.to_ascii_lowercase()),
+                "path" => a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()),
+                "modified" => na.modified.cmp(&nb.modified),
+                _ => na.alloc.cmp(&nb.alloc),
+            };
+            let ord = if asc { ord } else { ord.reverse() };
+            ord.then_with(|| nb.alloc.cmp(&na.alloc))
+        };
+        if rows.len() > limit && limit > 0 {
+            rows.select_nth_unstable_by(limit, cmp);
+            rows.truncate(limit);
+        }
+        rows.sort_unstable_by(cmp);
+        Ok(rows
+            .into_iter()
+            .map(|(i, path)| {
+                let n = tree.get(i);
+                FileRow {
+                    id: i,
+                    name: n.name.to_string(),
+                    path,
+                    allocated: n.alloc,
+                    modified: sift_core::ntdir::filetime_to_unix(n.modified),
+                    cloud: n.flags & FLAG_CLOUD != 0,
+                }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -439,35 +591,58 @@ async fn list_apps(state: State<'_, AppState>) -> Result<Vec<App>, String> {
 }
 
 #[tauri::command]
-async fn reload_apps(state: State<'_, AppState>) -> Result<Vec<App>, String> {
-    let list = {
-        let scan = state.scan.read().unwrap();
-        load_apps(scan.as_ref().map(|d| &d.result.tree))
-    };
-    *state.apps.write().unwrap() = list.clone();
-    Ok(list)
+async fn reload_apps(app: tauri::AppHandle) -> Result<Vec<App>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut list = apps::installed_apps();
+        let signals = sift_core::usage::Signals::collect();
+        let state = app.state::<AppState>();
+        {
+            let scan = state.scan.read().unwrap();
+            apps::enrich(&mut list, scan.as_ref().map(|d| &d.result.tree), &signals);
+        }
+        state.icon_cache.write().unwrap().clear();
+        *state.apps.write().unwrap() = list.clone();
+        Ok(list)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn record_allowed_leftovers(state: &AppState, leftovers: &[Leftover]) {
+    let mut allowed = state.allowed_leftovers.write().unwrap();
+    for item in leftovers {
+        if item.can_recycle {
+            allowed.insert(norm_key(&item.path));
+        }
+    }
 }
 
 #[tauri::command]
-async fn app_leftovers(
-    state: State<'_, AppState>,
-    app_id: String,
-) -> Result<Vec<Leftover>, String> {
-    let app = {
-        let apps = state.apps.read().unwrap();
-        apps.iter()
-            .find(|a| a.id == app_id)
-            .cloned()
-            .ok_or("app not found")?
-    };
-    let scan = state.scan.read().unwrap();
-    Ok(apps::find_leftovers(
-        &app.name,
-        app.install_location.as_deref(),
-        app.package_full_name.as_deref(),
-        scan.as_ref().map(|d| &d.result.tree),
-        false,
-    ))
+async fn app_leftovers(app: tauri::AppHandle, app_id: String) -> Result<Vec<Leftover>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let found = {
+            let apps = state.apps.read().unwrap();
+            apps.iter()
+                .find(|a| a.id == app_id)
+                .cloned()
+                .ok_or("app not found")?
+        };
+        let leftovers = {
+            let scan = state.scan.read().unwrap();
+            apps::find_leftovers(
+                &found.name,
+                found.install_location.as_deref(),
+                found.package_full_name.as_deref(),
+                scan.as_ref().map(|d| &d.result.tree),
+                false,
+            )
+        };
+        record_allowed_leftovers(&state, &leftovers);
+        Ok(leftovers)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -534,18 +709,25 @@ async fn find_duplicates(
         return Err("scan a drive or folder first".into());
     }
     let cancel = Arc::new(AtomicBool::new(false));
-    *state.dupe_cancel.lock().unwrap() = Some(cancel.clone());
+    {
+        let mut slot = state.dupe_cancel.lock().unwrap();
+        if let Some(prev) = slot.as_ref() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        *slot = Some(cancel.clone());
+    }
     let min_bytes = min_mb.max(1).saturating_mul(1024 * 1024);
     tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let scan = state.scan.read().unwrap();
-        let data = scan.as_ref().ok_or("no scan yet")?;
-        Ok(dupes::find_duplicates(
-            &data.result.tree,
-            min_bytes,
-            &Env::from_process(),
-            &cancel,
-        ))
+        let started = Instant::now();
+        let candidates = {
+            let state = app.state::<AppState>();
+            let scan = state.scan.read().unwrap();
+            let data = scan.as_ref().ok_or("no scan yet")?;
+            dupes::collect_candidates(&data.result.tree, min_bytes, &Env::from_process())
+        };
+        let mut report = dupes::hash_candidates(candidates, &cancel);
+        report.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(report)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -558,47 +740,145 @@ fn cancel_duplicates(state: State<'_, AppState>) {
     }
 }
 
-fn detach(tree: &mut Tree, idx: u32, freed: u64) {
+fn detach(tree: &mut Tree, idx: u32, freed: u64, removed_files: u32) {
     let mut p = tree.get(idx).parent;
-    while p != sift_core::tree::NO_PARENT {
+    let mut depth = 0usize;
+    while p != sift_core::tree::NO_PARENT && depth < tree.nodes.len() {
         let n = &mut tree.nodes[p as usize];
         n.alloc = n.alloc.saturating_sub(freed);
         n.size = n.size.saturating_sub(freed);
+        n.files = n.files.saturating_sub(removed_files);
         p = n.parent;
+        depth += 1;
     }
 }
 
-fn apply_to_tree(data: &mut ScanData, path: &str, freed: u64, whole: bool) {
+fn apply_to_tree(data: &mut ScanData, path: &str, outcome: &Outcome, whole: bool) {
     let tree = &mut data.result.tree;
     let Some(idx) = tree.find(path) else { return };
-    detach(tree, idx, freed);
+    let freed = outcome.freed;
+    let removed_files = {
+        let n = tree.get(idx);
+        if whole {
+            if n.is_dir() {
+                n.files
+            } else {
+                1
+            }
+        } else if outcome.skipped == 0 {
+            n.files
+        } else {
+            0
+        }
+    };
+    detach(tree, idx, freed, removed_files);
+    data.result.files = data.result.files.saturating_sub(removed_files as u64);
     let n = &mut tree.nodes[idx as usize];
     if whole {
         n.alloc = 0;
         n.size = 0;
         n.child_count = 0;
         n.files = 0;
+        n.flags |= FLAG_DELETED;
     } else {
         n.alloc = n.alloc.saturating_sub(freed);
         n.size = n.size.saturating_sub(freed);
-        if freed > 0 {
+        if outcome.skipped == 0 {
             n.child_count = 0;
+            n.files = 0;
         }
     }
 }
 
+fn validate_action(state: &AppState, action: &Action, id: Option<&str>) -> Result<(), String> {
+    match action {
+        Action::ClearContents { path } => {
+            let sug_id = id.ok_or("clear_contents requires an active suggestion")?;
+            let key = norm_key(path);
+            let scan = state.scan.read().unwrap();
+            let data = scan.as_ref().ok_or("no scan yet")?;
+            let allowed = data.suggestions.iter().any(|s| {
+                s.id == sug_id
+                    && matches!(&s.action, Action::ClearContents { path: p } if norm_key(p) == key)
+            });
+            if !allowed {
+                return Err("clear_contents is only allowed for active scan suggestions".into());
+            }
+            Ok(())
+        }
+        Action::Recycle { path } => {
+            let key = norm_key(path);
+            let in_scan = {
+                let scan = state.scan.read().unwrap();
+                scan.as_ref().is_some_and(|data| {
+                    data.result.tree.find(path).is_some_and(|idx| idx != 0)
+                        || data.suggestions.iter().any(|s| {
+                            matches!(&s.action, Action::Recycle { path: p } if norm_key(p) == key)
+                        })
+                })
+            };
+            let in_leftovers = state.allowed_leftovers.read().unwrap().contains(&key);
+            if !in_scan && !in_leftovers {
+                return Err("path is not a recognized scan target or app leftover".into());
+            }
+            Ok(())
+        }
+        Action::EmptyRecycleBin | Action::Reveal { .. } | Action::Uninstall { .. } => Ok(()),
+        Action::None => Err("nothing to do for this item".into()),
+    }
+}
+
+fn persist_cache_async(handle: &tauri::AppHandle) {
+    let h = handle.clone();
+    std::thread::spawn(move || {
+        let state = h.state::<AppState>();
+        if state.scanning.load(Ordering::Relaxed) {
+            return;
+        }
+        let scan = state.scan.read().unwrap();
+        if let Some(data) = scan.as_ref() {
+            if !data.result.cancelled && data.result.files > 0 {
+                let _ = cache::save_latest(&data.result);
+            }
+        }
+    });
+}
+
 /// Refreshes the app list and reports any associated folders left behind so
 /// the UI can prompt the user (nothing is removed automatically).
-fn finish_uninstall(handle: &tauri::AppHandle, removed: &App) {
+fn finish_uninstall(handle: &tauri::AppHandle, removed: &App, fast_exit: bool) {
     let state = handle.state::<AppState>();
-    let fresh = {
-        let scan = state.scan.read().unwrap();
-        load_apps(scan.as_ref().map(|d| &d.result.tree))
-    };
-    let still_installed = fresh
-        .iter()
-        .any(|a| a.id == removed.id || a.name.eq_ignore_ascii_case(&removed.name));
-    *state.apps.write().unwrap() = fresh;
+    let mut fresh = Vec::new();
+    let mut still_installed = true;
+    let attempts = if fast_exit { 3 } else { 1 };
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        let mut list = apps::installed_apps();
+        let signals = sift_core::usage::Signals::collect();
+        {
+            let scan = state.scan.read().unwrap();
+            apps::enrich(&mut list, scan.as_ref().map(|d| &d.result.tree), &signals);
+        }
+        still_installed = list
+            .iter()
+            .any(|a| a.id == removed.id || a.name.eq_ignore_ascii_case(&removed.name));
+        fresh = list;
+        if !still_installed {
+            break;
+        }
+    }
+    *state.apps.write().unwrap() = fresh.clone();
+
+    let (bin, _) = actions::recycle_bin_size();
+    {
+        let mut scan = state.scan.write().unwrap();
+        if let Some(data) = scan.as_mut() {
+            data.suggestions =
+                rules::suggest(Some(&data.result.tree), &fresh, bin, &Env::from_process());
+        }
+    }
 
     let leftovers = {
         let scan = state.scan.read().unwrap();
@@ -610,6 +890,7 @@ fn finish_uninstall(handle: &tauri::AppHandle, removed: &App) {
             !still_installed,
         )
     };
+    record_allowed_leftovers(&state, &leftovers);
     let _ = handle.emit(
         "uninstall-finished",
         UninstallFinished {
@@ -628,11 +909,29 @@ async fn act(
     action: Action,
     id: Option<String>,
 ) -> Result<Outcome, String> {
+    validate_action(&state, &action, id.as_deref())?;
     let outcome = match &action {
-        Action::Recycle { path } => actions::recycle(path),
-        Action::ClearContents { path } => actions::clear_contents(path),
-        Action::EmptyRecycleBin => actions::empty_recycle_bin(),
-        Action::Reveal { path } => actions::reveal(path),
+        Action::Recycle { path } => {
+            let p = path.clone();
+            tauri::async_runtime::spawn_blocking(move || actions::recycle(&p))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Action::ClearContents { path } => {
+            let p = path.clone();
+            tauri::async_runtime::spawn_blocking(move || actions::clear_contents(&p))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        Action::EmptyRecycleBin => tauri::async_runtime::spawn_blocking(actions::empty_recycle_bin)
+            .await
+            .map_err(|e| e.to_string())?,
+        Action::Reveal { path } => {
+            let p = path.clone();
+            tauri::async_runtime::spawn_blocking(move || actions::reveal(&p))
+                .await
+                .map_err(|e| e.to_string())?
+        }
         Action::Uninstall { app_id } => {
             let app = {
                 let apps = state.apps.read().unwrap();
@@ -655,7 +954,7 @@ async fn act(
                     let h = handle.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(400));
-                        finish_uninstall(&h, &app);
+                        finish_uninstall(&h, &app, false);
                     });
                 }
                 res
@@ -670,9 +969,11 @@ async fn act(
                         let program = proc.program.clone();
                         let h = handle.clone();
                         std::thread::spawn(move || {
+                            let started = Instant::now();
                             proc.wait();
+                            let fast_exit = started.elapsed() < Duration::from_secs(2);
                             std::thread::sleep(Duration::from_millis(600));
-                            finish_uninstall(&h, &app);
+                            finish_uninstall(&h, &app, fast_exit);
                         });
                         Outcome {
                             ok: true,
@@ -690,27 +991,50 @@ async fn act(
         }
         Action::None => return Err("nothing to do for this item".into()),
     };
-    if outcome.ok {
-        let mut scan = state.scan.write().unwrap();
-        if let Some(data) = scan.as_mut() {
-            match &action {
-                Action::Recycle { path } => apply_to_tree(data, path, outcome.freed, true),
-                Action::ClearContents { path } => apply_to_tree(data, path, outcome.freed, false),
-                _ => {}
-            }
-            if let Some(id) = &id {
-                if !matches!(action, Action::Uninstall { .. } | Action::Reveal { .. }) {
-                    data.suggestions.retain(|s| &s.id != id);
+    if outcome.ok && !matches!(action, Action::Uninstall { .. } | Action::Reveal { .. }) {
+        let (bin, _) = tauri::async_runtime::spawn_blocking(actions::recycle_bin_size)
+            .await
+            .unwrap_or((0, 0));
+        let apps = state.apps.read().unwrap().clone();
+        let mut mutated_tree = false;
+        {
+            let mut scan = state.scan.write().unwrap();
+            if let Some(data) = scan.as_mut() {
+                match &action {
+                    Action::Recycle { path } => {
+                        apply_to_tree(data, path, &outcome, true);
+                        mutated_tree = true;
+                    }
+                    Action::ClearContents { path } => {
+                        apply_to_tree(data, path, &outcome, false);
+                        mutated_tree = true;
+                    }
+                    _ => {}
+                }
+                data.suggestions =
+                    rules::suggest(Some(&data.result.tree), &apps, bin, &Env::from_process());
+                if let Some(id) = &id {
+                    if outcome.skipped == 0 {
+                        data.suggestions.retain(|s| &s.id != id);
+                    }
                 }
             }
+        }
+        if mutated_tree {
+            persist_cache_async(&handle);
         }
     }
     Ok(outcome)
 }
 
 #[tauri::command]
-fn reveal(path: String) -> Outcome {
-    actions::reveal(&path)
+async fn reveal(path: String) -> Outcome {
+    tauri::async_runtime::spawn_blocking(move || actions::reveal(&path))
+        .await
+        .unwrap_or_else(|e| Outcome {
+            message: e.to_string(),
+            ..Default::default()
+        })
 }
 
 #[tauri::command]
@@ -720,7 +1044,7 @@ fn restart_elevated(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Dark or light caption bar to match the page theme (brand: #050507 / #EAEEF2).
+/// Dark or light caption bar to match the page theme (brand: #050507 / #F5F7F9).
 #[tauri::command]
 fn set_caption(window: tauri::WebviewWindow, light: bool) {
     paint_caption(&window, light);
@@ -733,7 +1057,7 @@ fn paint_caption(window: &tauri::WebviewWindow, light: bool) {
     let Ok(hwnd) = window.hwnd() else { return };
     let hwnd = hwnd.0 as _;
     let dark: i32 = if light { 0 } else { 1 };
-    let color: u32 = if light { 0x00F2_EEEA } else { 0x0007_0505 };
+    let color: u32 = if light { 0x00F9_F7F5 } else { 0x0007_0505 };
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -818,4 +1142,157 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("disk-sift failed to start");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sift_core::rules::Risk;
+    use sift_core::tree::{Node, FLAG_DIR, NO_PARENT};
+
+    fn sample_state() -> AppState {
+        let tree = Tree {
+            nodes: vec![
+                Node {
+                    name: r"C:\".into(),
+                    parent: NO_PARENT,
+                    first_child: 1,
+                    child_count: 1,
+                    alloc: 2000,
+                    size: 2000,
+                    files: 1,
+                    modified: 0,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "cache".into(),
+                    parent: 0,
+                    first_child: 2,
+                    child_count: 1,
+                    alloc: 2000,
+                    size: 2000,
+                    files: 1,
+                    modified: 0,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "a.bin".into(),
+                    parent: 1,
+                    first_child: 0,
+                    child_count: 0,
+                    alloc: 2000,
+                    size: 2000,
+                    files: 0,
+                    modified: 0,
+                    accessed: 0,
+                    flags: 0,
+                },
+            ],
+        };
+        let suggestion = Suggestion {
+            id: r"known:C:\cache".into(),
+            category: "Temporary files",
+            title: "Cache".into(),
+            path: Some(r"C:\cache".into()),
+            bytes: 2000,
+            reason: "cache".into(),
+            risk: Risk::Safe,
+            action: Action::ClearContents {
+                path: r"C:\cache".into(),
+            },
+            modified: None,
+        };
+        let state = AppState::default();
+        *state.scan.write().unwrap() = Some(ScanData {
+            result: ScanResult {
+                root: r"C:\".into(),
+                tree,
+                files: 1,
+                dirs: 2,
+                denied: 0,
+                elapsed_ms: 1,
+                threads: 1,
+                cancelled: false,
+                method: ScanMethod::Walk,
+            },
+            suggestions: vec![suggestion],
+            saved_at: None,
+            cached: false,
+        });
+        state
+    }
+
+    #[test]
+    fn validate_action_blocks_arbitrary_clear_contents_and_recycle() {
+        let state = sample_state();
+        assert!(validate_action(
+            &state,
+            &Action::ClearContents {
+                path: r"C:\cache".into()
+            },
+            Some(r"known:C:\cache")
+        )
+        .is_ok());
+        assert!(validate_action(
+            &state,
+            &Action::ClearContents {
+                path: r"C:\Users\me\Documents".into()
+            },
+            Some(r"known:C:\cache")
+        )
+        .is_err());
+        assert!(validate_action(
+            &state,
+            &Action::ClearContents {
+                path: r"C:\cache".into()
+            },
+            None
+        )
+        .is_err());
+        assert!(validate_action(
+            &state,
+            &Action::Recycle {
+                path: r"C:\cache\a.bin".into()
+            },
+            None
+        )
+        .is_ok());
+        assert!(validate_action(
+            &state,
+            &Action::Recycle {
+                path: r"C:\".into()
+            },
+            None
+        )
+        .is_err());
+        assert!(validate_action(
+            &state,
+            &Action::Recycle {
+                path: r"C:\not-in-scan.txt".into()
+            },
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn apply_to_tree_decrements_files_and_marks_deleted() {
+        let state = sample_state();
+        let mut scan = state.scan.write().unwrap();
+        let data = scan.as_mut().unwrap();
+        let out = Outcome {
+            ok: true,
+            freed: 2000,
+            skipped: 0,
+            message: String::new(),
+        };
+        apply_to_tree(data, r"C:\cache\a.bin", &out, true);
+        assert!(data.result.tree.get(2).is_deleted());
+        assert_eq!(data.result.tree.get(1).files, 0);
+        assert_eq!(data.result.tree.get(0).files, 0);
+        assert_eq!(data.result.tree.get(0).alloc, 0);
+        assert_eq!(data.result.files, 0);
+    }
 }

@@ -15,8 +15,10 @@ const state = {
   dismissed: [],
   selected: new Set(),
   files: [],
+  filesLoaded: false,
   filesSort: { key: "allocated", dir: "desc" },
   folder: null,
+  folderMapItems: null,
   folderSort: { key: "allocated", dir: "desc" },
   dupes: null,
   dupesRunning: false,
@@ -34,6 +36,7 @@ function bytes(n) {
   let i = 0;
   let v = n;
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  if (i > 0 && v >= 1023.95 && i < u.length - 1) { v /= 1024; i++; }
   return i === 0 ? `${n} B` : `${v.toFixed(v >= 100 ? 0 : 1)} ${u[i]}`;
 }
 const num = (n) => Number(n || 0).toLocaleString("en-US");
@@ -75,6 +78,12 @@ async function copyText(text) {
 // ---------- toasts ----------
 function toast(kind, message) {
   const region = $("#toasts");
+  const removeToast = (el) => {
+    el.remove();
+    if (region.childElementCount === 0 && region.matches(":popover-open")) {
+      region.hidePopover();
+    }
+  };
   const t = document.createElement("div");
   t.className = `rfs-toast is-${kind}`;
   t.setAttribute("role", kind === "fail" ? "alert" : "status");
@@ -86,16 +95,17 @@ function toast(kind, message) {
   close.type = "button";
   close.setAttribute("aria-label", "Dismiss");
   close.innerHTML = icon("close", "rfs-icon-sm");
-  close.onclick = () => t.remove();
+  close.onclick = () => removeToast(t);
   t.append(msg, close);
   region.append(t);
   if (!region.matches(":popover-open")) region.showPopover();
-  setTimeout(() => t.remove(), kind === "fail" ? 10000 : 5500);
+  setTimeout(() => removeToast(t), kind === "fail" ? 10000 : 5500);
 }
 
 // ---------- confirmation dialog ----------
 function confirmAction({ title, copy, items = [], confirmLabel, kind = "destructive action" }) {
   const dlg = $("#confirm");
+  if (dlg.open) return Promise.resolve(false);
   $("#confirm-h").textContent = title;
   $("#confirm-p").textContent = copy;
   $("#confirm-kind").textContent = kind;
@@ -126,18 +136,32 @@ function showTab(name) {
   activeTab = name;
   for (const t of tabs) {
     const on = t === name;
-    $(`#tab-${t}`).setAttribute("aria-selected", String(on));
+    const btn = $(`#tab-${t}`);
+    btn.setAttribute("aria-selected", String(on));
+    btn.tabIndex = on ? 0 : -1;
     $(`#panel-${t}`).hidden = !on;
   }
   $("#page-scroll").scrollTop = 0;
   if (name === "apps" && !state.appsLoaded) loadApps();
-  if (name === "files" && state.summary && state.files.length === 0) loadFiles();
+  if (name === "files" && state.summary && !state.filesLoaded) loadFiles();
   if (name === "folders" && state.summary && !state.folder) loadFolder(0);
   if (name === "dupes") renderDupes();
   if (name === "folders") requestAnimationFrame(() => drawFolderMap());
   if (name === "overview") requestAnimationFrame(() => drawOverviewMap());
 }
 for (const t of tabs) $(`#tab-${t}`).addEventListener("click", () => showTab(t));
+$(".rfs-tablist").addEventListener("keydown", (e) => {
+  const idx = tabs.indexOf(activeTab);
+  let next = idx;
+  if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+  else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+  else if (e.key === "Home") next = 0;
+  else if (e.key === "End") next = tabs.length - 1;
+  else return;
+  e.preventDefault();
+  showTab(tabs[next]);
+  $(`#tab-${tabs[next]}`).focus();
+});
 document.addEventListener("click", (e) => {
   const g = e.target.closest("[data-goto]");
   if (g) showTab(g.dataset.goto);
@@ -224,7 +248,9 @@ async function startScan(customRoot) {
   }
   state.scanning = true;
   state.files = [];
+  state.filesLoaded = false;
   state.folder = null;
+  state.folderMapItems = null;
   state.dupes = null;
   state.selected.clear();
   $("#scan-btn").disabled = true;
@@ -470,9 +496,13 @@ async function refreshAfterChange() {
     state.summary = st.summary;
     $("#sum-safe").textContent = bytes(st.summary.reclaim_safe);
     $("#sum-review").textContent = bytes(st.summary.reclaim_review);
+    $("#sum-scan").textContent = `${num(st.summary.files)} files`;
+    $("#sum-scan-note").textContent = `${st.summary.root} · ${num(st.summary.dirs)} folders, ${bytes(st.summary.allocated)} on disk, ${(st.summary.elapsed_ms / 1000).toFixed(1)} s`;
   }
   state.files = [];
-  if (state.folder) await loadFolder(state.folder.id);
+  state.filesLoaded = false;
+  if (activeTab === "files" && state.summary) await loadFiles();
+  if (state.folder) await loadFolder(state.folder.id, true);
   const top = await invoke("children", { id: 0, limit: 80 }).catch(() => null);
   if (top) { state.overviewItems = top.items; drawOverviewMap(); }
   await loadDrives();
@@ -567,17 +597,12 @@ document.addEventListener("click", async (e) => {
 });
 
 // ---------- table sorting ----------
-function sortRows(rows, { key, dir }) {
-  const m = dir === "asc" ? 1 : -1;
-  return [...rows].sort((a, b) => {
-    const va = a[key], vb = b[key];
-    if (typeof va === "string") return va.localeCompare(vb) * m;
-    return ((va || 0) - (vb || 0)) * m;
-  });
-}
 function syncSortHeaders(tableName, sort) {
   document.querySelectorAll(`[data-sort-table="${tableName}"]`).forEach((btn) => {
-    btn.dataset.dir = btn.dataset.sortKey === sort.key ? sort.dir : "";
+    const active = btn.dataset.sortKey === sort.key;
+    btn.dataset.dir = active ? sort.dir : "";
+    const th = btn.closest("th");
+    if (th) th.setAttribute("aria-sort", active ? (sort.dir === "asc" ? "ascending" : "descending") : "none");
   });
 }
 document.addEventListener("click", (e) => {
@@ -588,20 +613,45 @@ document.addEventListener("click", (e) => {
   const sort = tbl === "folder" ? state.folderSort : state.filesSort;
   if (sort.key === key) sort.dir = sort.dir === "desc" ? "asc" : "desc";
   else { sort.key = key; sort.dir = key === "name" || key === "path" ? "asc" : "desc"; }
-  if (tbl === "folder") renderFolderRows();
-  if (tbl === "files") renderFiles();
+  if (tbl === "folder") fetchFolderRows();
+  if (tbl === "files") loadFiles();
 });
 
 // ---------- folders ----------
-async function loadFolder(id) {
+let folderReq = 0;
+let folderFilterTimer = null;
+async function loadFolder(id, keepFilter = false) {
+  const req = ++folderReq;
+  if (!keepFilter) $("#folder-filter").value = "";
+  let mapListing;
   try {
-    state.folder = await invoke("children", { id, limit: 400 });
+    mapListing = await invoke("children", { id, limit: 400, query: "", sortKey: "allocated", sortDir: "desc" });
   } catch (e) {
     toast("fail", String(e));
     return;
   }
+  if (req !== folderReq) return;
+  state.folderMapItems = mapListing.items;
+  const q = $("#folder-filter").value.trim();
+  if (!q && state.folderSort.key === "allocated" && state.folderSort.dir === "desc") {
+    state.folder = mapListing;
+  } else {
+    try {
+      const filtered = await invoke("children", {
+        id,
+        limit: 400,
+        query: q,
+        sortKey: state.folderSort.key,
+        sortDir: state.folderSort.dir,
+      });
+      if (req !== folderReq) return;
+      state.folder = filtered;
+    } catch (e) {
+      toast("fail", String(e));
+      return;
+    }
+  }
   const f = state.folder;
-  $("#folder-filter").value = "";
   $("#crumbs").innerHTML = f.crumbs
     .map(([cid, name], i) => (i === f.crumbs.length - 1
       ? `<span class="here">${esc(name)}</span>`
@@ -610,16 +660,31 @@ async function loadFolder(id) {
   renderFolderRows();
   drawFolderMap();
 }
+async function fetchFolderRows() {
+  if (!state.folder) return;
+  const req = ++folderReq;
+  const q = $("#folder-filter").value.trim();
+  try {
+    const listing = await invoke("children", {
+      id: state.folder.id,
+      limit: 400,
+      query: q,
+      sortKey: state.folderSort.key,
+      sortDir: state.folderSort.dir,
+    });
+    if (req !== folderReq) return;
+    state.folder = listing;
+    renderFolderRows();
+  } catch (e) {
+    toast("fail", String(e));
+  }
+}
 function renderFolderRows() {
   const f = state.folder;
   if (!f) return;
   syncSortHeaders("folder", state.folderSort);
-  const q = $("#folder-filter").value.trim().toLowerCase();
   const max = f.allocated || 1;
-  const rows = sortRows(
-    f.items.filter((it) => !q || it.name.toLowerCase().includes(q)),
-    state.folderSort,
-  );
+  const rows = f.items;
   $("#folder-table tbody").innerHTML = rows.length
     ? rows.map((it) => {
         const pct = (it.allocated / max) * 100;
@@ -642,9 +707,12 @@ function renderFolderRows() {
           </div></td></tr>`;
       }).join("")
     : `<tr><td colspan="6" class="mute">[empty] no items match the filter</td></tr>`;
-  $("#folder-more").textContent = f.more ? `${num(f.more)} smaller items not shown.` : "";
+  $("#folder-more").textContent = f.more ? `${num(f.more)} more matching items not shown.` : "";
 }
-$("#folder-filter").addEventListener("input", renderFolderRows);
+$("#folder-filter").addEventListener("input", () => {
+  clearTimeout(folderFilterTimer);
+  folderFilterTimer = setTimeout(fetchFolderRows, 120);
+});
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-folder]");
   if (!b) return;
@@ -739,13 +807,17 @@ function wireMap(canvas, getRects) {
   };
   canvas.addEventListener("mousemove", (e) => {
     const r = hit(e);
+    canvas.style.cursor = r && r.is_dir && r.children > 0 ? "pointer" : "default";
     if (!r) { tip.hidden = true; return; }
     tip.textContent = `${r.name}  ${bytes(r.allocated)}${r.is_dir ? `  ${num(r.files)} files` : ""}`;
     tip.hidden = false;
     tip.style.left = `${Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 8)}px`;
     tip.style.top = `${e.clientY + 16}px`;
   });
-  canvas.addEventListener("mouseleave", () => { tip.hidden = true; });
+  canvas.addEventListener("mouseleave", () => {
+    tip.hidden = true;
+    canvas.style.cursor = "default";
+  });
   canvas.addEventListener("click", (e) => {
     const r = hit(e);
     if (r && r.is_dir && r.children > 0) {
@@ -757,15 +829,31 @@ function wireMap(canvas, getRects) {
 }
 
 function drawOverviewMap() { drawMap($("#overview-map"), state.overviewItems, (r) => { state.overviewRects = r; }); }
-function drawFolderMap() { drawMap($("#folder-map"), state.folder?.items, (r) => { state.folderRects = r; }); }
+function drawFolderMap() { drawMap($("#folder-map"), state.folderMapItems || state.folder?.items, (r) => { state.folderRects = r; }); }
 wireMap($("#overview-map"), () => state.overviewRects);
 wireMap($("#folder-map"), () => state.folderRects);
 new ResizeObserver(() => { drawOverviewMap(); drawFolderMap(); }).observe($("#page-scroll"));
 
 // ---------- large files ----------
+let filesReq = 0;
+let fileFilterTimer = null;
 async function loadFiles() {
+  if (!state.summary) {
+    renderFiles();
+    return;
+  }
+  const req = ++filesReq;
+  const q = $("#file-filter").value.trim();
   try {
-    state.files = await invoke("top_files", { limit: 1000 });
+    const rows = await invoke("top_files", {
+      limit: 500,
+      query: q,
+      sortKey: state.filesSort.key,
+      sortDir: state.filesSort.dir,
+    });
+    if (req !== filesReq) return;
+    state.files = rows;
+    state.filesLoaded = true;
   } catch (e) {
     toast("fail", String(e));
     return;
@@ -774,9 +862,7 @@ async function loadFiles() {
 }
 function renderFiles() {
   syncSortHeaders("files", state.filesSort);
-  const q = $("#file-filter").value.trim().toLowerCase();
-  const filtered = state.files.filter((f) => !q || f.path.toLowerCase().includes(q));
-  const rows = sortRows(filtered, state.filesSort).slice(0, 500);
+  const rows = state.files;
   $("#file-table tbody").innerHTML = rows.length
     ? rows.map((f) => {
         let folder = f.path.slice(0, f.path.lastIndexOf("\\"));
@@ -795,7 +881,10 @@ function renderFiles() {
       }).join("")
     : `<tr><td colspan="5" class="mute">${state.summary ? "[empty] no files match the filter" : "[empty] scan a drive first"}</td></tr>`;
 }
-$("#file-filter").addEventListener("input", renderFiles);
+$("#file-filter").addEventListener("input", () => {
+  clearTimeout(fileFilterTimer);
+  fileFilterTimer = setTimeout(loadFiles, 150);
+});
 
 // ---------- duplicates ----------
 $("#dupe-run-btn").addEventListener("click", async () => {
@@ -806,7 +895,11 @@ $("#dupe-run-btn").addEventListener("click", async () => {
   $("#dupe-progress").hidden = false;
   try {
     state.dupes = await invoke("find_duplicates", { minMb: Number($("#dupe-min").value) });
-    toast("ok", `Found ${state.dupes.groups.length} duplicate groups (${bytes(state.dupes.wasted_bytes)} wasted) in ${(state.dupes.elapsed_ms / 1000).toFixed(1)} s.`);
+    if (state.dupes.cancelled) {
+      toast("warn", `Duplicate check stopped after ${num(state.dupes.candidates)} candidates.`);
+    } else {
+      toast("ok", `Found ${state.dupes.groups.length} duplicate groups (${bytes(state.dupes.wasted_bytes)} wasted) in ${(state.dupes.elapsed_ms / 1000).toFixed(1)} s.`);
+    }
   } catch (e) {
     toast("fail", String(e));
   } finally {
@@ -832,7 +925,9 @@ function renderDupes() {
     return;
   }
   if (d.groups.length === 0) {
-    body.innerHTML = `<div class="rfs-state-box is-empty">${badge("ok", "ok", "no duplicates")}<p>Checked ${num(d.candidates)} size-matched candidates in ${(d.elapsed_ms / 1000).toFixed(1)} s.</p></div>`;
+    body.innerHTML = d.cancelled
+      ? `<div class="rfs-state-box is-empty">${badge("warn", "!", "stopped")}<p>Duplicate check was stopped before completing.</p></div>`
+      : `<div class="rfs-state-box is-empty">${badge("ok", "ok", "no duplicates")}<p>Checked ${num(d.candidates)} size-matched candidates in ${(d.elapsed_ms / 1000).toFixed(1)} s.</p></div>`;
     return;
   }
   body.innerHTML = `<div class="row between" style="margin-bottom:0.5rem">
@@ -890,7 +985,21 @@ const reloadApps = async () => {
 $("#reload-apps-btn").addEventListener("click", reloadApps);
 
 let leftoverItems = [];
+let leftoverAppName = "";
+let leftoverSession = 0;
 const leftoverSelected = new Set();
+const pendingLeftovers = [];
+
+function drainPendingLeftovers() {
+  const dlg = $("#leftovers-dlg");
+  if (dlg.open || $("#confirm").open || pendingLeftovers.length === 0) return;
+  const next = pendingLeftovers.shift();
+  openLeftoversPrompt(next);
+}
+
+$("#leftovers-dlg").addEventListener("close", () => {
+  setTimeout(drainPendingLeftovers, 50);
+});
 
 function syncLeftoverButtons() {
   const chosen = leftoverItems.filter((it) => it.can_recycle && leftoverSelected.has(it.path));
@@ -927,7 +1036,9 @@ function renderLeftoverRows() {
 
 function openLeftoversPrompt({ name, items, postUninstall }) {
   const dlg = $("#leftovers-dlg");
-  leftoverItems = items || [];
+  leftoverSession++;
+  leftoverAppName = name;
+  leftoverItems = [...(items || [])];
   leftoverSelected.clear();
   dlg.classList.toggle("is-destructive", Boolean(postUninstall && leftoverItems.some((i) => i.can_recycle)));
   const badgeEl = $("#left-badge");
@@ -972,8 +1083,18 @@ document.addEventListener("change", (e) => {
 });
 
 $("#left-recycle-btn").addEventListener("click", async () => {
+  const session = leftoverSession;
+  const appName = leftoverAppName;
   const chosen = leftoverItems.filter((it) => it.can_recycle && leftoverSelected.has(it.path));
   if (!chosen.length) return;
+  const total = chosen.reduce((a, it) => a + it.bytes, 0);
+  const ok = await confirmAction({
+    title: `Move ${chosen.length} folder${chosen.length > 1 ? "s" : ""} for ${appName} to the Recycle Bin?`,
+    copy: "Are you sure? These folders will move to the Recycle Bin. You can restore them from there until the bin is emptied.",
+    items: chosen.map((it) => [it.path, bytes(it.bytes)]),
+    confirmLabel: `Move ${bytes(total)} to Recycle Bin`,
+  });
+  if (!ok || session !== leftoverSession) return;
   $("#left-recycle-btn").disabled = true;
   let freed = 0, failed = 0;
   for (const it of chosen) {
@@ -981,8 +1102,10 @@ $("#left-recycle-btn").addEventListener("click", async () => {
       const out = await invoke("act", { action: { kind: "recycle", path: it.path }, id: null });
       if (out.ok) {
         freed += out.freed;
-        leftoverSelected.delete(it.path);
-        leftoverItems = leftoverItems.filter((x) => x.path !== it.path);
+        if (session === leftoverSession) {
+          leftoverSelected.delete(it.path);
+          leftoverItems = leftoverItems.filter((x) => x.path !== it.path);
+        }
       } else {
         failed++;
         toast("fail", out.message);
@@ -993,24 +1116,32 @@ $("#left-recycle-btn").addEventListener("click", async () => {
     }
   }
   toast(failed ? "warn" : "ok", `Moved ${chosen.length - failed} folder${chosen.length - failed === 1 ? "" : "s"} to the Recycle Bin (${bytes(freed)})${failed ? `; ${failed} failed` : ""}.`);
-  if (!leftoverItems.length) $("#leftovers-dlg").close();
-  else renderLeftoverRows();
+  if (session === leftoverSession) {
+    if (!leftoverItems.length) $("#leftovers-dlg").close();
+    else renderLeftoverRows();
+  }
   await refreshAfterChange();
 });
 
 async function showLeftovers(appId, name) {
   const dlg = $("#leftovers-dlg");
+  const session = ++leftoverSession;
+  leftoverAppName = name;
+  leftoverItems = [];
+  leftoverSelected.clear();
   dlg.classList.remove("is-destructive");
   $("#left-h").textContent = `Associated folders for ${name}`;
   $("#left-p").textContent = "Checking AppData, ProgramData, and profile folders...";
   $("#left-list").innerHTML = `<div class="rfs-skeleton" style="block-size:2rem"></div>`;
   $("#left-select-all").hidden = true;
   $("#left-recycle-btn").hidden = true;
-  dlg.showModal();
+  if (!dlg.open) dlg.showModal();
   try {
     const items = await invoke("app_leftovers", { appId });
+    if (session !== leftoverSession || !dlg.open) return;
     openLeftoversPrompt({ name, items, postUninstall: false });
   } catch (e) {
+    if (session !== leftoverSession) return;
     $("#left-p").textContent = String(e);
     $("#left-list").innerHTML = "";
   }
@@ -1018,9 +1149,15 @@ async function showLeftovers(appId, name) {
 
 listen("uninstall-finished", async ({ payload: ev }) => {
   await fetchApps("list_apps");
+  await refreshAfterChange();
   if (!ev.still_installed) {
     if (ev.leftovers && ev.leftovers.length > 0) {
-      openLeftoversPrompt({ name: ev.app_name, items: ev.leftovers, postUninstall: true });
+      const prompt = { name: ev.app_name, items: ev.leftovers, postUninstall: true };
+      if ($("#leftovers-dlg").open || $("#confirm").open) {
+        pendingLeftovers.push(prompt);
+      } else {
+        openLeftoversPrompt(prompt);
+      }
     } else {
       toast("ok", `Uninstalled ${ev.app_name}. No leftover folders found.`);
     }
@@ -1031,7 +1168,9 @@ listen("uninstall-finished", async ({ payload: ev }) => {
 
 function appGlyph(a) {
   const src = state.appIcons[a.id];
-  if (src) return `<span class="app-ico-slot"><img class="app-ico" src="${src}" alt="" width="20" height="20"></span>`;
+  if (typeof src === "string" && src.startsWith("data:image/png;base64,")) {
+    return `<span class="app-ico-slot"><img class="app-ico" src="${esc(src)}" alt="" width="20" height="20"></span>`;
+  }
   return `<span class="app-ico-slot">${icon("package", "rfs-icon-sm rfs-icon-steel")}</span>`;
 }
 function lastUsedCell(a) {
@@ -1050,7 +1189,7 @@ function renderApps() {
   });
   if (sort === "size") rows.sort((a, b) => b.size - a.size);
   if (sort === "unused") {
-    rows.sort((a, b) => (a.last_used ?? Number.MAX_SAFE_INTEGER) - (b.last_used ?? Number.MAX_SAFE_INTEGER) || b.size - a.size);
+    rows.sort((a, b) => (a.last_used ?? 0) - (b.last_used ?? 0) || b.size - a.size);
   }
   if (sort === "name") rows.sort((a, b) => a.name.localeCompare(b.name));
   $("#app-table tbody").innerHTML = rows.length
@@ -1075,7 +1214,11 @@ $("#app-sort").addEventListener("change", renderApps);
 document.addEventListener("keydown", (e) => {
   if (e.key === "F5") {
     e.preventDefault();
-    if (!state.scanning) startScan(state.summary?.root || undefined);
+    if (!state.scanning) {
+      const root = state.summary?.root;
+      const isDrive = root && state.drives.some((d) => d.root.toLowerCase() === root.toLowerCase());
+      startScan(root && !isDrive ? root : undefined);
+    }
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
@@ -1098,6 +1241,7 @@ document.addEventListener("keydown", (e) => {
 // ---------- admin mode ----------
 async function askElevate() {
   const dlg = $("#elevate-dlg");
+  if (dlg.open) return;
   dlg.returnValue = "";
   dlg.addEventListener("close", async () => {
     if (dlg.returnValue !== "confirm") return;

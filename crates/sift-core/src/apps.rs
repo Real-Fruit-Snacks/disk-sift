@@ -139,12 +139,49 @@ fn is_shared_dir(dir: &str) -> bool {
         || lower.ends_with(r"\windows\syswow64")
         || lower.ends_with(r"\program files")
         || lower.ends_with(r"\program files (x86)")
+        || lower.ends_with(r"\common files")
         || lower.ends_with(r"\programdata")
         || lower.ends_with(r"\appdata\local")
         || lower.ends_with(r"\appdata\local\programs")
+        || lower.ends_with(r"\appdata\local\packages")
         || lower.ends_with(r"\appdata\roaming")
         || lower.ends_with(r"\downloads")
         || lower.ends_with(r"\temp")
+}
+
+/// Shared vendor/platform directory names that must never be matched as a
+/// single app's leftover folder.
+const GENERIC_VENDORS: &[&str] = &[
+    "microsoft",
+    "windows",
+    "windowsterminal",
+    "adobe",
+    "google",
+    "apple",
+    "intel",
+    "nvidia",
+    "amd",
+    "mozilla",
+    "python",
+    "java",
+    "oracle",
+    "dotnet",
+    "nuget",
+    "steam",
+    "valve",
+    "epic",
+    "unity",
+    "unreal",
+    "jetbrains",
+    "packages",
+    "programs",
+    "temp",
+    "commonfiles",
+    "system32",
+];
+
+fn is_generic_vendor(norm: &str) -> bool {
+    GENERIC_VENDORS.contains(&norm)
 }
 
 fn norm_ident(s: &str) -> String {
@@ -154,10 +191,12 @@ fn norm_ident(s: &str) -> String {
         .collect()
 }
 
-/// Strips trailing version numbers like `"Filen 3.0.55"` -> `"Filen"`.
+/// Strips trailing version numbers like `"Filen 3.0.55"` -> `"Filen"`,
+/// refusing to collapse vendor-prefixed names like `"Microsoft 365"` or
+/// `"Windows 11 Installation Assistant"` into bare vendor roots.
 fn base_app_name(name: &str) -> &str {
     let mut end = name.len();
-    for (i, tok) in name.match_indices(' ') {
+    for (i, _tok) in name.match_indices(' ') {
         let rest = name[i + 1..].trim_start();
         let starts_ver = rest.starts_with(|c: char| c.is_ascii_digit())
             || rest.starts_with('(')
@@ -165,10 +204,12 @@ fn base_app_name(name: &str) -> &str {
                 .strip_prefix('v')
                 .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
         if starts_ver && i >= 3 {
-            end = i;
+            let candidate = name[..i].trim();
+            if !is_generic_vendor(&norm_ident(candidate)) {
+                end = i;
+            }
             break;
         }
-        let _ = tok;
     }
     name[..end].trim()
 }
@@ -252,7 +293,14 @@ fn read_hive(
         }
         let installed = get_str(&k, "InstallDate").and_then(|d| {
             let d: String = d.chars().filter(|c| c.is_ascii_digit()).collect();
-            (d.len() == 8).then(|| format!("{}-{}-{}", &d[0..4], &d[4..6], &d[6..8]))
+            if d.len() != 8 {
+                return None;
+            }
+            let y: u32 = d[0..4].parse().ok()?;
+            let m: u32 = d[4..6].parse().ok()?;
+            let day: u32 = d[6..8].parse().ok()?;
+            ((1995..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&day))
+                .then(|| format!("{}-{}-{}", &d[0..4], &d[4..6], &d[6..8]))
         });
         let (icon, icon_index) =
             match get_str(&k, "DisplayIcon").and_then(|s| parse_display_icon(&s)) {
@@ -326,11 +374,48 @@ fn xml_attr<'a>(xml: &'a str, attr: &str) -> Option<&'a str> {
     Some(xml[a..a + b].trim())
 }
 
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn has_application_element(xml: &str) -> bool {
+    let mut from = 0;
+    while let Some(rel) = xml[from..].find("<Application") {
+        let end = from + rel + "<Application".len();
+        if xml
+            .as_bytes()
+            .get(end)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
 /// Resolves an AppxManifest logo relative path (`Assets\Logo.png`) to the best
-/// existing scaled PNG on disk.
+/// existing scaled PNG on disk, rejecting `..` or absolute path escapes.
 fn resolve_store_logo(root: &Path, rel: &str) -> Option<String> {
     let rel_norm = rel.replace('/', "\\");
-    let direct = root.join(&rel_norm);
+    let rel_path = Path::new(&rel_norm);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+            )
+        })
+    {
+        return None;
+    }
+    let direct = root.join(rel_path);
     if direct.is_file() {
         return Some(direct.to_string_lossy().into_owned());
     }
@@ -392,14 +477,15 @@ fn store_apps(out: &mut Vec<App>) {
         };
         if xml.contains("<Framework>true</Framework>")
             || xml.contains("<ResourcePackage>true</ResourcePackage>")
-            || !xml.contains("<Application ")
+            || !has_application_element(&xml)
         {
             continue;
         }
 
         // Resolve DisplayName (registry value or manifest, expanding `@{...}` / `ms-resource:`).
         let raw_name = get_str(&k, "DisplayName")
-            .or_else(|| xml_tag_text(&xml, "DisplayName").map(str::to_string))
+            .or_else(|| xml_tag_text(&xml, "DisplayName").map(unescape_xml))
+            .or_else(|| xml_tag_text(&xml, "uap:DisplayName").map(unescape_xml))
             .unwrap_or_default();
         let name = if raw_name.starts_with('@') {
             load_indirect_string(&raw_name).unwrap_or_default()
@@ -434,7 +520,7 @@ fn store_apps(out: &mut Vec<App>) {
                 if p.starts_with("ms-resource:") {
                     String::new()
                 } else {
-                    p.to_string()
+                    unescape_xml(p)
                 }
             })
             .unwrap_or_default();
@@ -502,19 +588,43 @@ pub fn installed_apps() -> Vec<App> {
     read_hive(&hklm, "HKLM", "64", KEY_WOW64_64KEY, false, &mut apps);
     read_hive(&hklm, "HKLM", "32", KEY_WOW64_32KEY, false, &mut apps);
     read_hive(&hkcu, "HKCU", "64", 0, true, &mut apps);
-    let desktop_names: HashSet<String> = apps.iter().map(|a| a.name.to_lowercase()).collect();
 
     let mut store = Vec::new();
     store_apps(&mut store);
-    // Avoid showing duplicate Store helper entries when a Win32 app has the exact same name.
-    store.retain(|s| !desktop_names.contains(&s.name.to_lowercase()));
     apps.extend(store);
 
     let mut seen = HashSet::new();
-    apps.retain(|a| seen.insert((a.name.to_lowercase(), a.version.clone())));
+    apps.retain(|a| {
+        seen.insert((
+            a.name.to_lowercase(),
+            a.version.clone(),
+            a.per_user,
+            a.store,
+        ))
+    });
     apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
+
+const GENERIC_PREFETCH_EXES: &[&str] = &[
+    "PYTHON.EXE",
+    "PYTHONW.EXE",
+    "JAVA.EXE",
+    "JAVAW.EXE",
+    "NODE.EXE",
+    "LAUNCHER.EXE",
+    "CMD.EXE",
+    "POWERSHELL.EXE",
+    "PWSH.EXE",
+    "CONHOST.EXE",
+    "DOTNET.EXE",
+    "SH.EXE",
+    "BASH.EXE",
+    "GIT.EXE",
+    "RUBY.EXE",
+    "PERL.EXE",
+    "PHP.EXE",
+];
 
 fn exe_is_helper(path_lower: &str) -> bool {
     let file = path_lower.rsplit('\\').next().unwrap_or(path_lower);
@@ -622,7 +732,11 @@ pub fn enrich(apps: &mut [App], tree: Option<&Tree>, signals: &Signals) {
                                 continue;
                             }
                             seen += 1;
-                            if let Some(&t) = signals.prefetch.get(&n.name.to_uppercase()) {
+                            let upper = n.name.to_uppercase();
+                            if GENERIC_PREFETCH_EXES.contains(&upper.as_str()) {
+                                continue;
+                            }
+                            if let Some(&t) = signals.prefetch.get(&upper) {
                                 consider(t, "Prefetch", None);
                             }
                         }
@@ -716,7 +830,7 @@ pub fn find_leftovers(
         }
     }
 
-    if target.len() < 4 {
+    if target.len() < 4 || is_generic_vendor(&target) {
         out.sort_by_key(|l| std::cmp::Reverse(l.bytes));
         return out;
     }
@@ -745,18 +859,14 @@ pub fn find_leftovers(
                 continue;
             }
             let norm = norm_ident(&dir_name);
-            if norm.len() < 4 {
+            if norm.len() < 4 || is_generic_vendor(&norm) {
                 continue;
             }
             let dir_lower = dir_name.trim_start_matches('.').to_ascii_lowercase();
             let sep_prefix = dir_lower
                 .strip_prefix(&base_lower)
                 .is_some_and(|rest| rest.starts_with(['-', '_', ' ', '.']));
-            let matches = norm == target
-                || sep_prefix
-                || (target.len() >= 5
-                    && norm.starts_with(&target)
-                    && norm.len() <= target.len() + 10);
+            let matches = norm == target || sep_prefix;
             if !matches {
                 continue;
             }
@@ -832,6 +942,33 @@ mod tests {
         assert_eq!(base_app_name("Filen 3.0.55"), "Filen");
         assert_eq!(base_app_name("Notepad++ (64-bit x64)"), "Notepad++");
         assert_eq!(base_app_name("GOG GALAXY"), "GOG GALAXY");
+        // Vendor-prefixed names must NOT collapse into bare vendor roots.
+        assert_eq!(
+            base_app_name("Microsoft 365 - en-us"),
+            "Microsoft 365 - en-us"
+        );
+        assert_eq!(
+            base_app_name("Windows 11 Installation Assistant"),
+            "Windows 11 Installation Assistant"
+        );
+        assert_eq!(base_app_name("Python 3.12.4"), "Python 3.12.4");
+    }
+
+    #[test]
+    fn never_offers_shared_microsoft_appdata_as_leftover() {
+        let left = find_leftovers("Microsoft 365 - en-us", None, None, None, false);
+        assert!(
+            left.iter()
+                .all(|l| !l.path.to_ascii_lowercase().ends_with(r"\microsoft")),
+            "unexpected Microsoft folder in leftovers: {left:?}"
+        );
+        let left_win = find_leftovers("Windows 11 Installation Assistant", None, None, None, false);
+        assert!(
+            left_win
+                .iter()
+                .all(|l| !l.path.to_ascii_lowercase().ends_with(r"\windows")),
+            "unexpected Windows folder in leftovers: {left_win:?}"
+        );
     }
 
     #[test]
@@ -852,8 +989,8 @@ mod tests {
     #[test]
     fn derives_package_family_name() {
         assert_eq!(
-            package_family_name("Claude_6.28899.6.0_x64__pzs8sxrjxfjjc"),
-            Some("Claude_pzs8sxrjxfjjc".into())
+            package_family_name("ExampleApp_6.28899.6.0_x64__pzs8sxrjxfjjc"),
+            Some("ExampleApp_pzs8sxrjxfjjc".into())
         );
         assert_eq!(package_family_name("invalid"), None);
     }

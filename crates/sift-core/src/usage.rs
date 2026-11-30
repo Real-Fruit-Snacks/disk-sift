@@ -86,13 +86,23 @@ pub fn running_exes() -> HashSet<String> {
         if pid > 4 {
             let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if !h.is_null() {
-                let mut len = buf.len() as u32;
-                let q = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
-                unsafe { CloseHandle(h) };
-                if q != 0 && len > 0 {
-                    let path = String::from_utf16_lossy(&buf[..len as usize]);
-                    out.insert(path.to_lowercase());
+                loop {
+                    let mut len = buf.len() as u32;
+                    let q = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
+                    if q != 0 && len > 0 {
+                        let path = String::from_utf16_lossy(&buf[..len as usize]);
+                        out.insert(path.to_lowercase());
+                        break;
+                    }
+                    if std::io::Error::last_os_error().raw_os_error() == Some(122)
+                        && buf.len() < 32768
+                    {
+                        buf.resize(buf.len() * 2, 0);
+                        continue;
+                    }
+                    break;
                 }
+                unsafe { CloseHandle(h) };
             }
         }
         ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
@@ -323,7 +333,14 @@ pub fn parse_localconfig_last_played(text: &str, out: &mut HashMap<String, i64>)
             }
         } else if let Some(a) = line.find('"') {
             if let Some(b) = line[a + 1..].find('"') {
-                pending_key = Some(line[a + 1..a + 1 + b].to_string());
+                let key = line[a + 1..a + 1 + b].to_string();
+                let after = line[a + 1 + b + 1..].trim();
+                if after == "{" {
+                    stack.push(key);
+                    pending_key = None;
+                } else {
+                    pending_key = Some(key);
+                }
             }
         }
     }
@@ -401,6 +418,19 @@ fn known_folder(guid: &str) -> Option<String> {
         "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}" => env("LOCALAPPDATA"),
         "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}" => env("APPDATA"),
         "{5E6C858F-0E22-4760-9AFE-EA3317B67173}" => env("USERPROFILE"),
+        "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}" => {
+            env("USERPROFILE").map(|p| format!("{p}\\Desktop"))
+        }
+        "{374DE290-123F-4565-9164-39C4925E467B}" => {
+            env("USERPROFILE").map(|p| format!("{p}\\Downloads"))
+        }
+        "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}" => {
+            env("USERPROFILE").map(|p| format!("{p}\\Documents"))
+        }
+        "{F7F1ED05-9F6D-47A2-AAAE-29D317C6F066}" => {
+            env("CommonProgramW6432").or_else(|| env("CommonProgramFiles"))
+        }
+        "{DE974D24-D9C6-4D3E-BF91-F4455120B917}" => env("CommonProgramFiles(x86)"),
         _ => None,
     }
 }

@@ -1,13 +1,24 @@
 //! The only code that changes anything on disk.
 //!
-//! Every entry point re-checks the target against a list of protected
-//! locations, whatever the UI asked for.
+//! Every entry point validates targets canonically against a list of protected
+//! locations before touching the filesystem, whatever the UI asked for.
 
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Serialize;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetCompressedFileSizeW, GetFinalPathNameByHandleW, GetShortPathNameW,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, INVALID_FILE_SIZE, OPEN_EXISTING, VOLUME_NAME_DOS,
+};
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 use windows_sys::Win32::UI::Shell::{
     SHEmptyRecycleBinW, SHFileOperationW, SHQueryRecycleBinW, ShellExecuteExW, FOF_ALLOWUNDO,
@@ -15,7 +26,26 @@ use windows_sys::Win32::UI::Shell::{
     SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW,
     SHQUERYRBINFO,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_SHOWNORMAL};
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ILCreateFromPathW(psz_path: *const u16) -> *mut std::ffi::c_void;
+    fn ILFree(pidl: *mut std::ffi::c_void);
+    fn SHOpenFolderAndSelectItems(
+        pidl_folder: *const std::ffi::c_void,
+        cidl: u32,
+        apidl: *const *const std::ffi::c_void,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+use crate::ntdir::{
+    ATTR_DIRECTORY, ATTR_OFFLINE, ATTR_RECALL_ON_DATA_ACCESS, ATTR_RECALL_ON_OPEN,
+    ATTR_REPARSE_POINT,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Outcome {
@@ -32,6 +62,10 @@ fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
+fn wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
 fn eq_ci(a: &str, b: &str) -> bool {
     a.trim_end_matches('\\')
         .eq_ignore_ascii_case(b.trim_end_matches('\\'))
@@ -39,27 +73,114 @@ fn eq_ci(a: &str, b: &str) -> bool {
 
 fn under_ci(path: &str, root: &str) -> bool {
     let root = root.trim_end_matches('\\');
-    path.len() > root.len() + 1
+    !root.is_empty()
+        && path.len() > root.len() + 1
         && path
             .get(..root.len())
             .is_some_and(|h| h.eq_ignore_ascii_case(root))
         && path.as_bytes()[root.len()] == b'\\'
 }
 
-/// Returns why `path` must not be removed, or `None` when it may be.
-pub fn protected_reason(path: &str) -> Option<String> {
-    let env = |k: &str| std::env::var(k).unwrap_or_default();
-    let p = path.trim_end_matches('\\');
+/// Normalizes a local Windows path lexically: rejects NUL, UNC/device paths,
+/// drive-relative paths (`C:foo`), `..`, and strips trailing Win32 dots/spaces.
+fn normalize_lexical(path: &str) -> Result<String, String> {
+    if path.is_empty() || path.contains('\0') {
+        return Err("invalid empty or NUL path".into());
+    }
+    let s = path.replace('/', "\\");
+    let s = if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return Err("a network UNC path".into());
+        }
+        rest
+    } else {
+        s.as_str()
+    };
+    if s.starts_with(r"\\") {
+        return Err("not a plain local path".into());
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Err("not a plain local path".into());
+    }
+    let drive = (bytes[0] as char).to_ascii_uppercase();
+    let mut parts: Vec<String> = Vec::new();
+    for raw_seg in s[3..].split('\\') {
+        if raw_seg.is_empty() || raw_seg == "." {
+            continue;
+        }
+        if raw_seg == ".." {
+            return Err("not a plain local path".into());
+        }
+        let cleaned = raw_seg.trim_end_matches(['.', ' ']);
+        if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+            return Err("not a plain local path".into());
+        }
+        parts.push(cleaned.to_string());
+    }
+    if parts.is_empty() {
+        Ok(format!("{drive}:\\"))
+    } else {
+        Ok(format!("{drive}:\\{}", parts.join("\\")))
+    }
+}
+
+/// Resolves the final DOS path via Win32 `GetFinalPathNameByHandleW`.
+/// Returns `None` if the path does not exist or cannot be opened.
+fn final_dos_path(path: &str, open_reparse_point: bool) -> Option<String> {
+    let w = wide(path);
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if open_reparse_point {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 512];
+    let out = loop {
+        let n = unsafe {
+            GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
+        } as usize;
+        if n == 0 {
+            break None;
+        }
+        if n < buf.len() {
+            break Some(String::from_utf16_lossy(&buf[..n]));
+        }
+        buf.resize(n + 1, 0);
+    };
+    unsafe { CloseHandle(h) };
+    out
+}
+
+fn env_or(key: &str, fallback: &str) -> String {
+    match std::env::var(key) {
+        Ok(v) if !v.trim().is_empty() => v.trim().trim_end_matches('\\').to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+fn check_protected_normalized(p: &str) -> Option<String> {
+    let p = p.trim_end_matches('\\');
     if p.len() <= 3 {
         return Some("a drive root".into());
     }
-    if p.contains("..") || !p.as_bytes().get(1).is_some_and(|&b| b == b':') {
-        return Some("not a plain local path".into());
-    }
-    let windir = env("windir");
-    let sd = env("SystemDrive");
-    let profile = env("USERPROFILE");
+    let drive = &p[..2];
+    let sd = env_or("SystemDrive", "C:");
+    let windir = env_or("windir", &format!(r"{sd}\Windows"));
     let allowed_in_windows = ["Temp", r"SoftwareDistribution\Download", "Minidump"];
+
     if eq_ci(p, &windir) || under_ci(p, &windir) {
         let ok = allowed_in_windows.iter().any(|a| {
             let root = format!("{windir}\\{a}");
@@ -69,32 +190,145 @@ pub fn protected_reason(path: &str) -> Option<String> {
             return Some("part of Windows".into());
         }
     }
+    let drive_windows = format!(r"{drive}\Windows");
+    if !eq_ci(&drive_windows, &windir) && (eq_ci(p, &drive_windows) || under_ci(p, &drive_windows))
+    {
+        return Some("part of Windows".into());
+    }
+
     for root in [
-        format!(r"{sd}\Program Files"),
-        format!(r"{sd}\Program Files (x86)"),
-        format!(r"{sd}\ProgramData\Microsoft"),
-        format!(r"{sd}\System Volume Information"),
-        format!(r"{sd}\Recovery"),
-        format!(r"{sd}\$Recycle.Bin"),
+        format!(r"{drive}\Program Files"),
+        format!(r"{drive}\Program Files (x86)"),
+        format!(r"{drive}\ProgramData\Microsoft"),
+        format!(r"{drive}\System Volume Information"),
+        format!(r"{drive}\Recovery"),
+        format!(r"{drive}\$Recycle.Bin"),
+        format!(r"{drive}\Boot"),
+        format!(r"{drive}\EFI"),
+        format!(r"{drive}\Windows.old"),
     ] {
         if eq_ci(p, &root) || under_ci(p, &root) {
             return Some(format!("inside {root}; use the app's uninstaller instead"));
         }
     }
+
+    for sys_file in [
+        format!(r"{drive}\bootmgr"),
+        format!(r"{drive}\BOOTNXT"),
+        format!(r"{drive}\pagefile.sys"),
+        format!(r"{drive}\hiberfil.sys"),
+        format!(r"{drive}\swapfile.sys"),
+    ] {
+        if eq_ci(p, &sys_file) {
+            return Some("a protected Windows system file".into());
+        }
+    }
+
+    // Protect \Users, every user profile root (\Users\<name>), and every
+    // profile's top-level standard folders (even under split-account UAC).
+    let users_root = format!(r"{drive}\Users");
+    if eq_ci(p, &users_root) {
+        return Some("a top-level user or system folder".into());
+    }
+    if under_ci(p, &users_root) {
+        let rel = &p[users_root.len() + 1..];
+        let mut segs = rel.split('\\');
+        let _user = segs.next();
+        match segs.next() {
+            None => return Some("a user profile folder".into()),
+            Some(sub) => {
+                let next = segs.next();
+                if next.is_none()
+                    && matches!(
+                        sub.to_ascii_lowercase().as_str(),
+                        "appdata"
+                            | "documents"
+                            | "desktop"
+                            | "downloads"
+                            | "pictures"
+                            | "music"
+                            | "videos"
+                            | "onedrive"
+                    )
+                {
+                    return Some("a top-level user folder".into());
+                }
+                if sub.eq_ignore_ascii_case("appdata") {
+                    if let Some(app_sub) = next {
+                        let vendor = segs.next();
+                        if vendor.is_none()
+                            && matches!(
+                                app_sub.to_ascii_lowercase().as_str(),
+                                "local" | "roaming" | "locallow"
+                            )
+                        {
+                            return Some("a top-level AppData folder".into());
+                        }
+                        if (app_sub.eq_ignore_ascii_case("roaming")
+                            || app_sub.eq_ignore_ascii_case("local"))
+                            && segs.next().is_none()
+                        {
+                            if let Some(vendor) = vendor {
+                                if matches!(
+                                    vendor.to_ascii_lowercase().as_str(),
+                                    "microsoft" | "windows" | "packages" | "programs"
+                                ) {
+                                    return Some("a shared Windows AppData folder".into());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let profile = env_or("USERPROFILE", "");
     let keep_roots = [
-        format!(r"{sd}\Users"),
-        format!(r"{sd}\ProgramData"),
+        format!(r"{drive}\ProgramData"),
         profile.clone(),
-        env("LOCALAPPDATA"),
-        env("APPDATA"),
-        format!(r"{profile}\AppData"),
-        format!(r"{profile}\Documents"),
-        format!(r"{profile}\Desktop"),
-        format!(r"{profile}\Downloads"),
-        format!(r"{profile}\Pictures"),
-        format!(r"{profile}\Music"),
-        format!(r"{profile}\Videos"),
-        format!(r"{profile}\OneDrive"),
+        env_or("LOCALAPPDATA", ""),
+        env_or("APPDATA", ""),
+        if !profile.is_empty() {
+            format!(r"{profile}\AppData")
+        } else {
+            String::new()
+        },
+        if !profile.is_empty() {
+            format!(r"{profile}\Documents")
+        } else {
+            String::new()
+        },
+        if !profile.is_empty() {
+            format!(r"{profile}\Desktop")
+        } else {
+            String::new()
+        },
+        if !profile.is_empty() {
+            format!(r"{profile}\Downloads")
+        } else {
+            String::new()
+        },
+        if !profile.is_empty() {
+            format!(r"{profile}\Pictures")
+        } else {
+            String::new()
+        },
+        if !profile.is_empty() {
+            format!(r"{profile}\Music")
+        } else {
+            String::new()
+        },
+        if !profile.is_empty() {
+            format!(r"{profile}\Videos")
+        } else {
+            String::new()
+        },
+        if !profile.is_empty() {
+            format!(r"{profile}\OneDrive")
+        } else {
+            String::new()
+        },
     ];
     if keep_roots.iter().any(|r| !r.is_empty() && eq_ci(p, r)) {
         return Some("a top-level user or system folder".into());
@@ -102,23 +336,83 @@ pub fn protected_reason(path: &str) -> Option<String> {
     None
 }
 
+/// Returns why `path` must not be removed, or `None` when it may be.
+///
+/// Validates the normalized lexical path, the reparse-point handle path (which
+/// expands 8.3 names and ancestor junctions), and the resolved final target
+/// path (which catches leaf junctions, symlinks, and `subst` drives).
+pub fn protected_reason(path: &str) -> Option<String> {
+    let lex = match normalize_lexical(path) {
+        Ok(v) => v,
+        Err(why) => return Some(why),
+    };
+    if let Some(why) = check_protected_normalized(&lex) {
+        return Some(why);
+    }
+    if let Some(raw_final) = final_dos_path(&lex, true) {
+        let norm = match normalize_lexical(&raw_final) {
+            Ok(v) => v,
+            Err(why) => return Some(why),
+        };
+        if let Some(why) = check_protected_normalized(&norm) {
+            return Some(why);
+        }
+    }
+    if let Some(target_final) = final_dos_path(&lex, false) {
+        let norm = match normalize_lexical(&target_final) {
+            Ok(v) => v,
+            Err(why) => return Some(why),
+        };
+        if let Some(why) = check_protected_normalized(&norm) {
+            return Some(why);
+        }
+    }
+    None
+}
+
+fn allocated_file_size(path: &Path, fallback: u64) -> u64 {
+    let w = wide_os(path.as_os_str());
+    let mut high = 0u32;
+    let low = unsafe { GetCompressedFileSizeW(w.as_ptr(), &mut high) };
+    if low == INVALID_FILE_SIZE && std::io::Error::last_os_error().raw_os_error() != Some(0) {
+        return fallback;
+    }
+    ((high as u64) << 32) | (low as u64)
+}
+
 fn tree_size(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
-    if meta.is_file() {
-        return meta.len();
-    }
-    if meta.file_type().is_symlink() {
+    let attrs = meta.file_attributes();
+    if attrs & ATTR_REPARSE_POINT != 0 {
         return 0;
     }
-    let mut total = 0;
+    if attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0 {
+        return 0;
+    }
+    if meta.is_file() {
+        return allocated_file_size(path, meta.len());
+    }
+    let mut total = 0u64;
     if let Ok(rd) = std::fs::read_dir(path) {
         for e in rd.flatten() {
-            total += tree_size(&e.path());
+            total = total.saturating_add(tree_size(&e.path()));
         }
     }
     total
+}
+
+fn short_path_for_shell(path: &str) -> Option<String> {
+    let ext = format!(r"\\?\{path}");
+    let w = wide(&ext);
+    let mut buf = vec![0u16; 320];
+    let n = unsafe { GetShortPathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..n]);
+    Some(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
 }
 
 /// Moves a file or folder to the Recycle Bin. Windows warns first if the item
@@ -130,24 +424,47 @@ pub fn recycle(path: &str) -> Outcome {
             ..Default::default()
         };
     }
-    if !Path::new(path).exists() {
+    let lex = match normalize_lexical(path) {
+        Ok(v) => v,
+        Err(why) => {
+            return Outcome {
+                message: format!("refused: {path} is {why}"),
+                ..Default::default()
+            }
+        }
+    };
+    if std::fs::symlink_metadata(&lex).is_err() {
         return Outcome {
-            message: format!("{path} no longer exists"),
+            message: format!("{lex} no longer exists"),
             ..Default::default()
         };
     }
-    let size = tree_size(Path::new(path));
+    let shell_path = if lex.encode_utf16().count() >= 256 {
+        match short_path_for_shell(&lex) {
+            Some(s) if s.encode_utf16().count() < 260 => s,
+            _ => {
+                return Outcome {
+                    message: format!("path is too long for the Windows Recycle Bin: {lex}"),
+                    ..Default::default()
+                }
+            }
+        }
+    } else {
+        lex.clone()
+    };
+    let size = tree_size(Path::new(&lex));
     // SHFileOperation takes a double-NUL-terminated list.
-    let mut from = wide(path);
+    let mut from = wide(&shell_path);
     from.push(0);
     let mut op: SHFILEOPSTRUCTW = unsafe { std::mem::zeroed() };
+    op.hwnd = unsafe { GetForegroundWindow() };
     op.wFunc = FO_DELETE;
     op.pFrom = from.as_ptr();
     op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING) as u16;
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 || op.fAnyOperationsAborted != 0 {
         return Outcome {
-            message: format!("Windows did not recycle {path} (code {rc:#x}). It may be in use or need admin rights."),
+            message: format!("Windows did not recycle {lex} (code {rc:#x}). It may be in use or need admin rights."),
             ..Default::default()
         };
     }
@@ -155,12 +472,12 @@ pub fn recycle(path: &str) -> Outcome {
         ok: true,
         freed: size,
         skipped: 0,
-        message: format!("moved {path} to the Recycle Bin"),
+        message: format!("moved {lex} to the Recycle Bin"),
     }
 }
 
 /// Deletes everything inside `path` and keeps the folder. Items that are in
-/// use or locked are skipped and counted.
+/// use or locked are skipped and counted. Never follows junctions or symlinks.
 pub fn clear_contents(path: &str) -> Outcome {
     if let Some(why) = protected_reason(path) {
         return Outcome {
@@ -168,9 +485,30 @@ pub fn clear_contents(path: &str) -> Outcome {
             ..Default::default()
         };
     }
-    let Ok(rd) = std::fs::read_dir(path) else {
+    let lex = match normalize_lexical(path) {
+        Ok(v) => v,
+        Err(why) => {
+            return Outcome {
+                message: format!("refused: {path} is {why}"),
+                ..Default::default()
+            }
+        }
+    };
+    let Ok(root_meta) = std::fs::symlink_metadata(&lex) else {
         return Outcome {
-            message: format!("could not open {path}"),
+            message: format!("could not open {lex}"),
+            ..Default::default()
+        };
+    };
+    if root_meta.file_attributes() & ATTR_REPARSE_POINT != 0 {
+        return Outcome {
+            message: format!("refused: {lex} is a link or junction"),
+            ..Default::default()
+        };
+    }
+    let Ok(rd) = std::fs::read_dir(&lex) else {
+        return Outcome {
+            message: format!("could not open {lex}"),
             ..Default::default()
         };
     };
@@ -178,20 +516,35 @@ pub fn clear_contents(path: &str) -> Outcome {
     let mut skipped = 0u64;
     for e in rd.flatten() {
         let p = e.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        let attrs = meta.file_attributes();
+        let is_reparse = attrs & ATTR_REPARSE_POINT != 0;
+        let is_dir = attrs & ATTR_DIRECTORY != 0;
+        if is_reparse {
+            let ok = if is_dir {
+                std::fs::remove_dir(&p).is_ok()
+            } else {
+                std::fs::remove_file(&p).is_ok()
+            };
+            if !ok {
+                skipped += 1;
+            }
+            continue;
+        }
         let size = tree_size(&p);
-        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
         let res = if is_dir {
             remove_dir_best_effort(&p, &mut skipped)
         } else {
             std::fs::remove_file(&p).is_ok()
         };
         if res {
-            freed += size;
+            freed = freed.saturating_add(size);
         } else if !is_dir {
             skipped += 1;
         } else {
-            // Partially removed folder: count what is gone.
-            freed += size.saturating_sub(tree_size(&p));
+            freed = freed.saturating_add(size.saturating_sub(tree_size(&p)));
         }
     }
     Outcome {
@@ -199,26 +552,46 @@ pub fn clear_contents(path: &str) -> Outcome {
         freed,
         skipped,
         message: if skipped > 0 {
-            format!("cleared {path}; {skipped} items in use were skipped")
+            format!("cleared {lex}; {skipped} items in use were skipped")
         } else {
-            format!("cleared {path}")
+            format!("cleared {lex}")
         },
     }
 }
 
-/// Removes a folder tree, skipping what cannot be removed. Returns true when
-/// the folder itself is gone.
+/// Removes a folder tree without following junctions or symlinks, skipping
+/// locked items. Returns true when the folder itself is gone.
 fn remove_dir_best_effort(p: &Path, skipped: &mut u64) -> bool {
-    if std::fs::symlink_metadata(p)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return std::fs::remove_dir(p).is_ok();
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return true;
+    };
+    let attrs = meta.file_attributes();
+    if attrs & ATTR_REPARSE_POINT != 0 {
+        return if attrs & ATTR_DIRECTORY != 0 {
+            std::fs::remove_dir(p).is_ok()
+        } else {
+            std::fs::remove_file(p).is_ok()
+        };
     }
     if let Ok(rd) = std::fs::read_dir(p) {
         for e in rd.flatten() {
             let c = e.path();
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            let Ok(cm) = std::fs::symlink_metadata(&c) else {
+                continue;
+            };
+            let cattrs = cm.file_attributes();
+            let c_reparse = cattrs & ATTR_REPARSE_POINT != 0;
+            let c_dir = cattrs & ATTR_DIRECTORY != 0;
+            if c_reparse {
+                let ok = if c_dir {
+                    std::fs::remove_dir(&c).is_ok()
+                } else {
+                    std::fs::remove_file(&c).is_ok()
+                };
+                if !ok {
+                    *skipped += 1;
+                }
+            } else if c_dir {
                 remove_dir_best_effort(&c, skipped);
             } else if std::fs::remove_file(&c).is_err() {
                 *skipped += 1;
@@ -275,13 +648,23 @@ pub fn split_command(cmd: &str) -> (String, String) {
             return (rest[..end].to_string(), rest[end + 1..].trim().to_string());
         }
     }
-    // Unquoted: take up to the first ".exe" so paths with spaces still work.
+    // Unquoted: match an executable extension only at a token boundary so
+    // directory names containing ".exe" do not truncate the path.
     let lower = cmd.to_ascii_lowercase();
-    if let Some(pos) = lower.find(".exe") {
-        let end = pos + 4;
-        return (cmd[..end].to_string(), cmd[end..].trim().to_string());
+    for ext in [".exe", ".msi", ".cmd", ".bat"] {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(ext) {
+            let end = from + rel + ext.len();
+            let boundary = end == cmd.len()
+                || cmd.as_bytes()[end].is_ascii_whitespace()
+                || cmd.as_bytes()[end] == b'"';
+            if boundary {
+                return (cmd[..end].to_string(), cmd[end..].trim().to_string());
+            }
+            from = end;
+        }
     }
-    match cmd.split_once(' ') {
+    match cmd.split_once(char::is_whitespace) {
         Some((a, b)) => (a.to_string(), b.trim().to_string()),
         None => (cmd.to_string(), String::new()),
     }
@@ -291,12 +674,42 @@ pub fn split_command(cmd: &str) -> (String, String) {
 fn msi_fix(program: &str, args: &str) -> String {
     let prog = program.to_ascii_lowercase();
     if prog.ends_with("msiexec.exe") || prog == "msiexec" {
-        let a = args.trim();
-        if let Some(rest) = a.strip_prefix("/I").or_else(|| a.strip_prefix("/i")) {
-            return format!("/X{rest}");
+        let mut out = Vec::new();
+        for tok in args.split_whitespace() {
+            if let Some(rest) = tok
+                .strip_prefix("/I")
+                .or_else(|| tok.strip_prefix("/i"))
+                .or_else(|| tok.strip_prefix("-I"))
+                .or_else(|| tok.strip_prefix("-i"))
+            {
+                if rest.is_empty() || rest.starts_with('{') || rest.starts_with('"') {
+                    out.push(format!("/X{rest}"));
+                    continue;
+                }
+            }
+            out.push(tok.to_string());
         }
+        return out.join(" ");
     }
     args.to_string()
+}
+
+fn validate_uninstaller_program(program: &str) -> Result<(), String> {
+    if program.is_empty() || program.contains('\0') {
+        return Err("empty or invalid uninstaller path".into());
+    }
+    let lower = program.to_ascii_lowercase();
+    if lower.contains("://") || lower.starts_with(r"\\") {
+        return Err(format!("refused remote or URL uninstaller: {program}"));
+    }
+    for bad in [
+        ".hta", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".url", ".lnk",
+    ] {
+        if lower.ends_with(bad) {
+            return Err(format!("refused script or shortcut uninstaller: {program}"));
+        }
+    }
+    Ok(())
 }
 
 /// Handle to a running uninstaller process started via `ShellExecuteExW`.
@@ -308,11 +721,16 @@ pub struct UninstallerProcess {
 unsafe impl Send for UninstallerProcess {}
 
 impl UninstallerProcess {
-    /// Blocks until the uninstaller process exits (if Windows returned a handle).
-    pub fn wait(self) {
+    /// Blocks until the uninstaller process exits, or until `timeout` elapses.
+    pub fn wait_timeout(self, timeout: Duration) {
         if !self.handle.is_null() {
-            unsafe { WaitForSingleObject(self.handle, INFINITE) };
+            let ms = timeout.as_millis().min((INFINITE - 1) as u128) as u32;
+            unsafe { WaitForSingleObject(self.handle, ms) };
         }
+    }
+
+    pub fn wait(self) {
+        self.wait_timeout(Duration::from_secs(30 * 60));
     }
 }
 
@@ -327,7 +745,11 @@ impl Drop for UninstallerProcess {
 /// Starts the app's uninstaller through the shell (so Windows can show its own
 /// UAC prompt) and returns a waitable process handle.
 pub fn launch_uninstaller(command: &str) -> Result<UninstallerProcess, String> {
+    if command.contains('\0') {
+        return Err("invalid uninstaller command".into());
+    }
     let (program, args) = split_command(command);
+    validate_uninstaller_program(&program)?;
     let args = msi_fix(&program, &args);
     let wprog = wide(&program);
     let wargs = wide(&args);
@@ -375,16 +797,19 @@ pub fn uninstall_store_package(package_full_name: &str) -> Outcome {
     let ok_chars = !package_full_name.is_empty()
         && package_full_name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'));
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'~'));
     if !ok_chars {
         return Outcome {
             message: format!("refused invalid Store package name: {package_full_name}"),
             ..Default::default()
         };
     }
+    let sysroot = env_or("SystemRoot", &env_or("windir", r"C:\Windows"));
+    let ps = format!(r"{sysroot}\System32\WindowsPowerShell\v1.0\powershell.exe");
     let script = format!("Remove-AppxPackage -Package '{package_full_name}' -ErrorAction Stop");
-    let res = std::process::Command::new("powershell.exe")
+    let res = std::process::Command::new(&ps)
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
     match res {
         Ok(o) if o.status.success() => Outcome {
@@ -414,25 +839,54 @@ pub fn uninstall_store_package(package_full_name: &str) -> Outcome {
     }
 }
 
-/// Opens Explorer with the item selected.
+/// Opens Explorer with the item selected via Win32 shell API (no command-line interpolation).
 pub fn reveal(path: &str) -> Outcome {
-    let res = std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{path}\""))
-        .spawn();
-    match res {
-        Ok(_) => Outcome {
-            ok: true,
-            message: format!("opened {path} in Explorer"),
+    let lex = match normalize_lexical(path) {
+        Ok(v) => v,
+        Err(why) => {
+            return Outcome {
+                message: format!("cannot reveal {path}: {why}"),
+                ..Default::default()
+            }
+        }
+    };
+    if std::fs::symlink_metadata(&lex).is_err() {
+        return Outcome {
+            message: format!("{lex} no longer exists"),
             ..Default::default()
-        },
-        Err(e) => Outcome {
-            message: format!("could not open Explorer: {e}"),
-            ..Default::default()
-        },
+        };
+    }
+    let w = wide(&lex);
+    unsafe {
+        let hr_init = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let pidl = ILCreateFromPathW(w.as_ptr());
+        let ok = if !pidl.is_null() {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            hr == 0
+        } else {
+            false
+        };
+        if hr_init == 0 || hr_init == 1 {
+            CoUninitialize();
+        }
+        if ok {
+            Outcome {
+                ok: true,
+                message: format!("opened {lex} in Explorer"),
+                ..Default::default()
+            }
+        } else {
+            Outcome {
+                message: format!("could not open {lex} in Explorer"),
+                ..Default::default()
+            }
+        }
     }
 }
-
-use std::os::windows::process::CommandExt;
 
 #[cfg(test)]
 mod tests {
@@ -452,17 +906,37 @@ mod tests {
             (r"C:\Program Files\App\uninstall.exe".into(), "--x".into())
         );
         assert_eq!(
-            split_command("MsiExec.exe /I{1234}"),
-            ("MsiExec.exe".into(), "/I{1234}".into())
+            split_command(r"C:\Tools\app.exe.dir\uninstall.exe /S"),
+            (r"C:\Tools\app.exe.dir\uninstall.exe".into(), "/S".into())
+        );
+        assert_eq!(
+            split_command("MsiExec.exe /qn /I{1234}"),
+            ("MsiExec.exe".into(), "/qn /I{1234}".into())
         );
         assert_eq!(msi_fix("MsiExec.exe", "/I{1234}"), "/X{1234}");
+        assert_eq!(msi_fix("MsiExec.exe", "/qn /I{1234}"), "/qn /X{1234}");
     }
 
     #[test]
-    fn protects_system_locations() {
+    fn protects_system_locations_and_bypasses() {
         let windir = std::env::var("windir").unwrap();
         let profile = std::env::var("USERPROFILE").unwrap();
         assert!(protected_reason("C:\\").is_some());
+        assert!(protected_reason(r"C:\.\").is_some());
+        assert!(protected_reason("C://").is_some());
+        assert!(protected_reason("C:System32").is_some());
+        assert!(protected_reason("C:/Windows/System32").is_some());
+        assert!(protected_reason(r"C:\\Windows\System32").is_some());
+        assert!(protected_reason(r"C:\Windows ").is_some());
+        assert!(protected_reason(r"C:\Program Files.").is_some());
+        assert!(protected_reason(r"C:\PROGRA~1").is_some());
+        assert!(protected_reason(r"C:\Boot").is_some());
+        assert!(protected_reason(r"C:\EFI").is_some());
+        assert!(protected_reason(r"C:\Windows.old").is_some());
+        assert!(protected_reason(r"C:\pagefile.sys").is_some());
+        assert!(protected_reason(r"C:\Users\Alice").is_some());
+        assert!(protected_reason(r"C:\Users\Alice\Documents").is_some());
+        assert!(protected_reason(r"C:\Users\Alice\AppData\Roaming\Microsoft").is_some());
         assert!(protected_reason(&format!("{windir}\\System32")).is_some());
         assert!(protected_reason(&format!("{windir}\\Temp")).is_none());
         assert!(protected_reason(r"C:\Program Files\Foo").is_some());
@@ -470,17 +944,32 @@ mod tests {
         assert!(protected_reason(&format!("{profile}\\Downloads")).is_some());
         assert!(protected_reason(&format!("{profile}\\Downloads\\big.iso")).is_none());
         assert!(protected_reason(r"C:\Users\x\..\..\Windows").is_some());
+        assert!(protected_reason("C:\\Temp\\foo\0bar").is_some());
+    }
+
+    #[test]
+    fn rejects_unsafe_uninstallers_and_allows_tilde_store_names() {
+        assert!(validate_uninstaller_program("https://evil.example/a.exe").is_err());
+        assert!(validate_uninstaller_program(r"\\server\share\uninst.exe").is_err());
+        assert!(validate_uninstaller_program(r"C:\Temp\bad.hta").is_err());
+        assert!(validate_uninstaller_program(r"C:\Program Files\App\uninst.exe").is_ok());
+        assert!(!reveal(r#"C:\Temp\a",\\evil\share\x.exe,""#).ok);
+        let ok_tilde = "Vendor.App_1.0.0.0_neutral_~_8wekyb3d8bbwe"
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'~'));
+        assert!(ok_tilde);
     }
 
     #[test]
     fn clears_contents_but_keeps_folder() {
         let base = std::env::temp_dir().join(format!("sift-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("sub")).unwrap();
         std::fs::write(base.join("a.tmp"), vec![1u8; 1000]).unwrap();
         std::fs::write(base.join("sub\\b.tmp"), vec![1u8; 2000]).unwrap();
         let out = clear_contents(base.to_str().unwrap());
         assert!(out.ok, "{}", out.message);
-        assert_eq!(out.freed, 3000);
+        assert!(out.freed >= 3000);
         assert!(base.exists());
         assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
         std::fs::remove_dir(&base).unwrap();

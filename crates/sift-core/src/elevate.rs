@@ -83,7 +83,11 @@ pub fn enable_backup_privilege() -> bool {
 /// accepted the prompt; the caller should then exit.
 pub fn relaunch_elevated(args: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let file = wide(&exe.to_string_lossy());
+    let file: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let params = wide(args);
     let verb = wide("runas");
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };

@@ -6,14 +6,15 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
 use base64::Engine;
 use sift_core::apps::App;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DrawIconEx, PrivateExtractIconsW, DI_MASK, DI_NORMAL, HICON,
@@ -21,6 +22,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const ICON_PX: i32 = 32;
 const MAX_PNG_BYTES: u64 = 256 * 1024;
+const MAX_PNG_DIM: u32 = 1024;
+const ATTR_OFFLINE: u32 = 0x0000_1000;
+const ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
+const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+const CLOUD_ATTRS: u32 = ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS;
 
 const HELPER_EXE: &[&str] = &[
     "unins", "uninst", "update", "setup", "install", "crash", "helper", "elevat", "notif",
@@ -134,7 +140,10 @@ fn draw_icon_rgba(hicon: HICON, size: i32) -> Option<Vec<u8>> {
     let color = Dib::new(size)?;
     let prev = unsafe { SelectObject(dc.0, color.bmp) };
     let ok = unsafe { DrawIconEx(dc.0, 0, 0, hicon, size, size, 0, ptr::null_mut(), DI_NORMAL) };
-    unsafe { SelectObject(dc.0, prev) };
+    unsafe {
+        GdiFlush();
+        SelectObject(dc.0, prev);
+    }
     if ok == 0 {
         return None;
     }
@@ -169,7 +178,10 @@ fn draw_icon_rgba(hicon: HICON, size: i32) -> Option<Vec<u8>> {
         unsafe { ptr::write_bytes(mask.bits, 0xFF, mask.len) };
         let prev = unsafe { SelectObject(dc.0, mask.bmp) };
         let mok = unsafe { DrawIconEx(dc.0, 0, 0, hicon, size, size, 0, ptr::null_mut(), DI_MASK) };
-        unsafe { SelectObject(dc.0, prev) };
+        unsafe {
+            GdiFlush();
+            SelectObject(dc.0, prev);
+        }
         if mok == 0 {
             return None;
         }
@@ -207,13 +219,39 @@ fn encode_png_data_url(rgba: &[u8], size: u32) -> Option<String> {
     Some(format!("data:image/png;base64,{b64}"))
 }
 
+fn is_local_non_cloud_file(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') || raw.starts_with(r"\\") || raw.starts_with("//") {
+        return false;
+    }
+    let path = Path::new(raw);
+    let Ok(sym) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if sym.file_attributes() & CLOUD_ATTRS != 0 {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.file_attributes() & CLOUD_ATTRS == 0)
+}
+
+fn valid_png_dimensions(bytes: &[u8]) -> bool {
+    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || &bytes[12..16] != b"IHDR" {
+        return false;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (1..=MAX_PNG_DIM).contains(&w) && (1..=MAX_PNG_DIM).contains(&h)
+}
+
 /// Extracts an icon from `.exe`, `.dll`, `.ico`, or `.png` into a PNG data URL.
 pub fn extract_from_path(raw_path: &str, index: i32) -> Option<String> {
     let expanded = expand_env(raw_path);
-    let path = Path::new(&expanded);
-    if !path.is_file() {
+    if !is_local_non_cloud_file(&expanded) {
         return None;
     }
+    let path = Path::new(&expanded);
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("png"))
@@ -223,7 +261,7 @@ pub fn extract_from_path(raw_path: &str, index: i32) -> Option<String> {
             return None;
         }
         let bytes = std::fs::read(path).ok()?;
-        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if valid_png_dimensions(&bytes) {
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             return Some(format!("data:image/png;base64,{b64}"));
         }
@@ -256,12 +294,15 @@ pub fn extract_from_path(raw_path: &str, index: i32) -> Option<String> {
 /// Fallback when `DisplayIcon` is absent: look in the top level of
 /// `install_location` for a non-helper `.exe` or `.ico`.
 fn fallback_candidate(dir: &str) -> Option<PathBuf> {
+    if dir.starts_with(r"\\") || dir.starts_with("//") || dir.contains('\0') {
+        return None;
+    }
     let rd = std::fs::read_dir(dir).ok()?;
     let mut ico: Option<PathBuf> = None;
     let mut helper: Option<PathBuf> = None;
     for entry in rd.flatten() {
         let p = entry.path();
-        if !p.is_file() {
+        if !p.to_str().is_some_and(is_local_non_cloud_file) {
             continue;
         }
         let Some(ext) = p.extension().and_then(|e| e.to_str()) else {
@@ -290,7 +331,7 @@ fn fallback_candidate(dir: &str) -> Option<PathBuf> {
 pub fn resolve_source(app: &App) -> Option<(String, i32)> {
     if let Some(p) = &app.icon {
         let expanded = expand_env(p);
-        if Path::new(&expanded).is_file() {
+        if is_local_non_cloud_file(&expanded) {
             return Some((expanded, app.icon_index));
         }
     }
@@ -319,5 +360,27 @@ mod tests {
             let url = extract_from_path(&notepad, 0).expect("extract notepad.exe icon");
             assert!(url.starts_with("data:image/png;base64,"));
         }
+    }
+
+    #[test]
+    fn rejects_unc_and_oversized_png_headers() {
+        assert!(!is_local_non_cloud_file(r"\\attacker\share\icon.png"));
+        assert!(extract_from_path(r"\\attacker\share\icon.ico", 0).is_none());
+
+        let mut ok_png = Vec::new();
+        ok_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        ok_png.extend_from_slice(&13u32.to_be_bytes());
+        ok_png.extend_from_slice(b"IHDR");
+        ok_png.extend_from_slice(&64u32.to_be_bytes());
+        ok_png.extend_from_slice(&64u32.to_be_bytes());
+        assert!(valid_png_dimensions(&ok_png));
+
+        let mut bomb_png = Vec::new();
+        bomb_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bomb_png.extend_from_slice(&13u32.to_be_bytes());
+        bomb_png.extend_from_slice(b"IHDR");
+        bomb_png.extend_from_slice(&32768u32.to_be_bytes());
+        bomb_png.extend_from_slice(&32768u32.to_be_bytes());
+        assert!(!valid_png_dimensions(&bomb_png));
     }
 }

@@ -141,7 +141,6 @@ const KNOWN: &[Known] = &[
     Known { rel: "npm-cache", base: local, category: "Package caches", title: "npm cache", reason: "Downloaded npm packages. npm downloads again what a project needs.", min: 200 * MB },
     Known { rel: r"pip\Cache", base: local, category: "Package caches", title: "pip cache", reason: "Downloaded Python wheels. pip downloads again what it needs.", min: 200 * MB },
     Known { rel: r"Yarn\Cache", base: local, category: "Package caches", title: "Yarn cache", reason: "Downloaded Yarn packages, fetched again on the next install.", min: 200 * MB },
-    Known { rel: r"pnpm\store", base: local, category: "Package caches", title: "pnpm store", reason: "Shared pnpm packages. Projects relink them on the next pnpm install.", min: 500 * MB },
     Known { rel: "go-build", base: local, category: "Package caches", title: "Go build cache", reason: "Compiled Go packages, rebuilt on the next go build.", min: 500 * MB },
     Known { rel: r".cargo\registry\cache", base: profile, category: "Package caches", title: "Cargo download cache", reason: "Downloaded crate archives. Cargo fetches again what a build needs.", min: 500 * MB },
     Known { rel: r".cargo\registry\src", base: profile, category: "Package caches", title: "Cargo unpacked crate sources", reason: "Unpacked crate source files. Cargo unpacks them again from the registry when needed.", min: 300 * MB },
@@ -153,6 +152,7 @@ const KNOWN: &[Known] = &[
 
 /// Large optional developer data folders that need user review before removal.
 const REVIEW_KNOWN: &[Known] = &[
+    Known { rel: r"pnpm\store", base: local, category: "Package caches", title: "pnpm content store", reason: "Hard-linked into pnpm projects. Run `pnpm store prune` to free unreferenced packages without breaking active projects.", min: 500 * MB },
     Known { rel: r"Android\Sdk\system-images", base: local, category: "Emulator images", title: "Android emulator system images", reason: "Android Virtual Device OS images. Remove images you no longer test against, or manage them in Android Studio.", min: GB },
     Known { rel: r".android\avd", base: profile, category: "Emulator images", title: "Android virtual devices (AVD)", reason: "Virtual device disks and snapshots. Deleting removes emulator state.", min: GB },
 ];
@@ -339,7 +339,8 @@ impl Builder<'_> {
             let mut total = 0u64;
             let mut paths = Vec::new();
             for profile in self.tree.child_indices(ud) {
-                if !self.tree.get(profile).is_dir() {
+                let pn = self.tree.get(profile);
+                if !pn.is_dir() || pn.is_deleted() {
                     continue;
                 }
                 let ppath = self.tree.path(profile);
@@ -378,7 +379,7 @@ impl Builder<'_> {
         // Index of each directory's child names for sibling checks.
         for i in 1..t.nodes.len() as u32 {
             let n = t.get(i);
-            if n.flags & FLAG_LINK != 0 {
+            if n.flags & FLAG_LINK != 0 || n.is_deleted() {
                 continue;
             }
             if n.is_dir() {
@@ -402,6 +403,7 @@ impl Builder<'_> {
         let siblings_ok = rule.marker_sibling.is_empty()
             || t.children(parent).iter().any(|c| {
                 !c.is_dir()
+                    && !c.is_deleted()
                     && rule.marker_sibling.iter().any(|m| {
                         if m.starts_with('.') {
                             c.name.to_ascii_lowercase().ends_with(m)
@@ -412,9 +414,11 @@ impl Builder<'_> {
             });
         let inside_ok = rule.marker_inside.is_empty()
             || t.children(i).iter().any(|c| {
-                rule.marker_inside
-                    .iter()
-                    .any(|m| c.name.eq_ignore_ascii_case(m))
+                !c.is_deleted()
+                    && rule
+                        .marker_inside
+                        .iter()
+                        .any(|m| c.name.eq_ignore_ascii_case(m))
             });
         // Rust target folders carry CACHEDIR.TAG even without a sibling Cargo.toml (workspaces).
         let ok = if rule.dir == "target" {
@@ -438,9 +442,25 @@ impl Builder<'_> {
             p = t.get(p).parent;
         }
         let project = t.path(parent);
-        let changed = unix(t.get(parent).modified);
-        let days = (self.env.now - changed) / DAY;
-        let (risk, note) = if rule.risk == Risk::Safe && days < 14 {
+        let sibling_mod = t
+            .child_indices(parent)
+            .filter(|&c| c != i && !t.get(c).is_deleted())
+            .map(|c| t.get(c).modified)
+            .max()
+            .unwrap_or(0);
+        let changed = unix(if sibling_mod > 0 {
+            sibling_mod
+        } else {
+            t.get(parent).modified
+        });
+        let days = if changed > 0 {
+            (self.env.now - changed) / DAY
+        } else {
+            i64::MAX
+        };
+        let (risk, note) = if changed <= 0 {
+            (rule.risk, String::new())
+        } else if rule.risk == Risk::Safe && days < 14 {
             (
                 Risk::Review,
                 format!(
@@ -454,6 +474,11 @@ impl Builder<'_> {
                 format!("Project last changed {}.", age(self.env.now, changed)),
             )
         };
+        let reason = if note.is_empty() {
+            rule.reason.to_string()
+        } else {
+            format!("{} {note}", rule.reason)
+        };
         self.push(Suggestion {
             id: format!("dev:{path}"),
             category: "Developer build output",
@@ -463,10 +488,10 @@ impl Builder<'_> {
                 project.rsplit('\\').next().unwrap_or(&project)
             ),
             bytes: n.alloc,
-            reason: format!("{} {note}", rule.reason),
+            reason,
             risk,
             action: Action::Recycle { path: path.clone() },
-            modified: Some(changed),
+            modified: (changed > 0).then_some(changed),
             path: Some(path),
         });
     }
@@ -474,7 +499,7 @@ impl Builder<'_> {
     fn large_file(&mut self, i: u32) {
         let t = self.tree;
         let n = t.get(i);
-        if n.alloc < 500 * MB || n.flags & FLAG_CLOUD != 0 {
+        if n.alloc < 100 * MB || n.flags & FLAG_CLOUD != 0 || n.is_deleted() {
             return;
         }
         let e = ext(&n.name);
@@ -673,10 +698,15 @@ pub fn suggest(
         });
     }
 
-    // Drop suggestions nested inside another suggestion's path.
+    // Drop suggestions nested inside another destructive suggestion's folder.
     let mut paths: Vec<String> = out
         .iter()
-        .filter(|s| !matches!(s.action, Action::Uninstall { .. } | Action::None))
+        .filter(|s| {
+            matches!(
+                s.action,
+                Action::ClearContents { .. } | Action::Recycle { .. } | Action::Uninstall { .. }
+            )
+        })
         .filter_map(|s| s.path.as_ref().map(|p| p.to_ascii_lowercase() + "\\"))
         .collect();
     paths.sort();
@@ -734,5 +764,111 @@ mod tests {
         ));
         assert!(!is_system_area(r"C:\Users\me\code\app\node_modules", &env));
         assert!(!is_system_area(r"D:\Games\big.iso", &env));
+    }
+
+    #[test]
+    fn old_downloads_installer_under_500mb_is_suggested_and_deleted_skipped() {
+        use crate::tree::{Node, FLAG_DELETED, FLAG_DIR, NO_PARENT};
+
+        let now = 1_750_000_000i64;
+        let old_ft = ((now - 45 * DAY) as u64 + 11_644_473_600) * 10_000_000;
+        let tree = Tree {
+            nodes: vec![
+                Node {
+                    name: r"C:\".into(),
+                    parent: NO_PARENT,
+                    first_child: 1,
+                    child_count: 1,
+                    alloc: 200 * MB,
+                    size: 200 * MB,
+                    files: 2,
+                    modified: old_ft,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "Users".into(),
+                    parent: 0,
+                    first_child: 2,
+                    child_count: 1,
+                    alloc: 200 * MB,
+                    size: 200 * MB,
+                    files: 2,
+                    modified: old_ft,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "me".into(),
+                    parent: 1,
+                    first_child: 3,
+                    child_count: 1,
+                    alloc: 200 * MB,
+                    size: 200 * MB,
+                    files: 2,
+                    modified: old_ft,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "Downloads".into(),
+                    parent: 2,
+                    first_child: 4,
+                    child_count: 2,
+                    alloc: 200 * MB,
+                    size: 200 * MB,
+                    files: 2,
+                    modified: old_ft,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "setup.exe".into(),
+                    parent: 3,
+                    first_child: 0,
+                    child_count: 0,
+                    alloc: 150 * MB,
+                    size: 150 * MB,
+                    files: 0,
+                    modified: old_ft,
+                    accessed: 0,
+                    flags: 0,
+                },
+                Node {
+                    name: "removed.exe".into(),
+                    parent: 3,
+                    first_child: 0,
+                    child_count: 0,
+                    alloc: 150 * MB,
+                    size: 150 * MB,
+                    files: 0,
+                    modified: old_ft,
+                    accessed: 0,
+                    flags: FLAG_DELETED,
+                },
+            ],
+        };
+        let env = Env {
+            user_profile: r"C:\Users\me".into(),
+            local_app_data: r"C:\Users\me\AppData\Local".into(),
+            app_data: r"C:\Users\me\AppData\Roaming".into(),
+            temp: r"C:\Users\me\AppData\Local\Temp".into(),
+            windir: r"C:\Windows".into(),
+            system_drive: "C:".into(),
+            now,
+        };
+        let out = suggest(Some(&tree), &[], 0, &env);
+        assert!(out.iter().any(|s| s.title == "setup.exe"));
+        assert!(!out.iter().any(|s| s.title == "removed.exe"));
+    }
+
+    #[test]
+    fn pnpm_store_is_review_reveal_not_clear() {
+        assert!(!KNOWN
+            .iter()
+            .any(|k| k.rel.eq_ignore_ascii_case(r"pnpm\store")));
+        assert!(REVIEW_KNOWN
+            .iter()
+            .any(|k| k.rel.eq_ignore_ascii_case(r"pnpm\store")));
     }
 }

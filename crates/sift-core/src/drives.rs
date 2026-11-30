@@ -66,7 +66,7 @@ pub fn fixed_drives() -> Vec<Drive> {
             label: from_wide(&label),
             filesystem: from_wide(&fs),
             total,
-            free,
+            free: free_caller.min(total),
         });
     }
     out

@@ -22,7 +22,7 @@
       <div class="hdr-controls">
         <label class="visually-hidden" for="drive-select">Drive</label>
         <select id="drive-select" class="rfs-select" aria-label="Drive to scan"></select>
-        <button id="scan-btn" class="rfs-btn rfs-btn-horizon" type="button" title="Scan selected drive (F5)">
+        <button id="scan-btn" class="rfs-btn rfs-btn-horizon" type="button" title="Scan selected drive">
           <svg class="rfs-icon" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-search"/></svg>
           <span>Scan</span>
         </button>
@@ -46,12 +46,12 @@
       </div>
     </div>
     <nav class="rfs-tablist" role="tablist" aria-label="Views">
-      <button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true">Overview</button>
-      <button role="tab" id="tab-suggest" aria-controls="panel-suggest" aria-selected="false">Suggestions <span class="count" id="suggest-count"></span></button>
-      <button role="tab" id="tab-folders" aria-controls="panel-folders" aria-selected="false">Folders</button>
-      <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="false">Large files</button>
-      <button role="tab" id="tab-dupes" aria-controls="panel-dupes" aria-selected="false">Duplicates <span class="count" id="dupes-count"></span></button>
-      <button role="tab" id="tab-apps" aria-controls="panel-apps" aria-selected="false">Apps <span class="count" id="apps-count"></span></button>
+      <button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">Overview</button>
+      <button role="tab" id="tab-suggest" aria-controls="panel-suggest" aria-selected="false" tabindex="-1">Suggestions <span class="count" id="suggest-count"></span></button>
+      <button role="tab" id="tab-folders" aria-controls="panel-folders" aria-selected="false" tabindex="-1">Folders</button>
+      <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="false" tabindex="-1">Large files</button>
+      <button role="tab" id="tab-dupes" aria-controls="panel-dupes" aria-selected="false" tabindex="-1">Duplicates <span class="count" id="dupes-count"></span></button>
+      <button role="tab" id="tab-apps" aria-controls="panel-apps" aria-selected="false" tabindex="-1">Apps <span class="count" id="apps-count"></span></button>
     </nav>
   </header>
 
@@ -154,11 +154,11 @@
           <table class="grid" id="folder-table">
             <thead>
               <tr>
-                <th><button class="sort-btn" type="button" data-sort-table="folder" data-sort-key="name">Name</button></th>
+                <th aria-sort="none"><button class="sort-btn" type="button" data-sort-table="folder" data-sort-key="name">Name<span class="sort-ind" aria-hidden="true"></span></button></th>
                 <th class="bar-col">Share</th>
-                <th class="num"><button class="sort-btn" type="button" data-sort-table="folder" data-sort-key="allocated">On disk</button></th>
-                <th class="num"><button class="sort-btn" type="button" data-sort-table="folder" data-sort-key="files">Files</button></th>
-                <th><button class="sort-btn" type="button" data-sort-table="folder" data-sort-key="modified">Changed</button></th>
+                <th class="num" aria-sort="descending"><button class="sort-btn" type="button" data-sort-table="folder" data-sort-key="allocated">On disk<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th class="num" aria-sort="none"><button class="sort-btn" type="button" data-sort-table="folder" data-sort-key="files">Files<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none"><button class="sort-btn" type="button" data-sort-table="folder" data-sort-key="modified">Changed<span class="sort-ind" aria-hidden="true"></span></button></th>
                 <th class="act-col"><span class="visually-hidden">Actions</span></th>
               </tr>
             </thead>
@@ -178,10 +178,10 @@
           <table class="grid" id="file-table">
             <thead>
               <tr>
-                <th><button class="sort-btn" type="button" data-sort-table="files" data-sort-key="name">Name</button></th>
-                <th><button class="sort-btn" type="button" data-sort-table="files" data-sort-key="path">Folder</button></th>
-                <th class="num"><button class="sort-btn" type="button" data-sort-table="files" data-sort-key="allocated">On disk</button></th>
-                <th><button class="sort-btn" type="button" data-sort-table="files" data-sort-key="modified">Changed</button></th>
+                <th aria-sort="none"><button class="sort-btn" type="button" data-sort-table="files" data-sort-key="name">Name<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none"><button class="sort-btn" type="button" data-sort-table="files" data-sort-key="path">Folder<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th class="num" aria-sort="descending"><button class="sort-btn" type="button" data-sort-table="files" data-sort-key="allocated">On disk<span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th aria-sort="none"><button class="sort-btn" type="button" data-sort-table="files" data-sort-key="modified">Changed<span class="sort-ind" aria-hidden="true"></span></button></th>
                 <th class="act-col"><span class="visually-hidden">Actions</span></th>
               </tr>
             </thead>

@@ -128,15 +128,13 @@ thread_local! {
 /// paths past 260 characters still open.
 pub fn wide_path(path: &str) -> Vec<u16> {
     let mut s = String::with_capacity(path.len() + 8);
-    if !path.starts_with(r"\\?\") {
-        if let Some(unc) = path.strip_prefix(r"\\") {
-            s.push_str(r"\\?\UNC\");
-            s.push_str(unc);
-        } else {
-            s.push_str(r"\\?\");
-            s.push_str(path);
-        }
+    if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
+        s.push_str(path);
+    } else if let Some(unc) = path.strip_prefix(r"\\") {
+        s.push_str(r"\\?\UNC\");
+        s.push_str(unc);
     } else {
+        s.push_str(r"\\?\");
         s.push_str(path);
     }
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -185,9 +183,14 @@ fn backup_intent() -> u32 {
 
 /// Opens the subdirectory `name` of an already open directory.
 pub fn open_child(parent: &DirHandle, name: &[u16]) -> Result<DirHandle, ListError> {
+    let byte_len = name
+        .len()
+        .checked_mul(2)
+        .ok_or(ListError::Other(0xC000_0033))?;
+    let byte_len_u16 = u16::try_from(byte_len).map_err(|_| ListError::Other(0xC000_0033))?;
     let us = UnicodeString {
-        length: (name.len() * 2) as u16,
-        maximum_length: (name.len() * 2) as u16,
+        length: byte_len_u16,
+        maximum_length: byte_len_u16,
         buffer: name.as_ptr(),
     };
     let oa = ObjectAttributes {
@@ -260,58 +263,72 @@ pub fn list(handle: &DirHandle, out: &mut Vec<RawEntry>) -> Result<(), ListError
                     ListError::Other(status as u32)
                 });
             }
-            if iosb.information == 0 {
+            let filled = iosb.information.min(BUFFER_BYTES);
+            if filled == 0 {
                 return Ok(());
             }
-            let mut offset = 0usize;
-            loop {
-                // FILE_FULL_DIR_INFORMATION layout (all little-endian):
-                //  0 NextEntryOffset u32 |  4 FileIndex u32
-                //  8 CreationTime   i64 | 16 LastAccessTime i64
-                // 24 LastWriteTime  i64 | 32 ChangeTime     i64
-                // 40 EndOfFile      i64 | 48 AllocationSize i64
-                // 56 FileAttributes u32 | 60 FileNameLength u32
-                // 64 EaSize (reparse tag for reparse points) u32
-                // 68 FileName [u16]
-                unsafe {
-                    let p = base.add(offset);
-                    let next = ptr::read_unaligned(p as *const u32) as usize;
-                    let accessed = ptr::read_unaligned(p.add(16) as *const u64);
-                    let modified = ptr::read_unaligned(p.add(24) as *const u64);
-                    let size = ptr::read_unaligned(p.add(40) as *const i64).max(0) as u64;
-                    let alloc = ptr::read_unaligned(p.add(48) as *const i64).max(0) as u64;
-                    let attrs = ptr::read_unaligned(p.add(56) as *const u32);
-                    let name_bytes = ptr::read_unaligned(p.add(60) as *const u32) as usize;
-                    let ea = ptr::read_unaligned(p.add(64) as *const u32);
-                    let units = std::slice::from_raw_parts(p.add(68) as *const u16, name_bytes / 2);
-                    let dot = units.len() == 1 && units[0] == b'.' as u16;
-                    let dotdot =
-                        units.len() == 2 && units[0] == b'.' as u16 && units[1] == b'.' as u16;
-                    if !dot && !dotdot {
-                        let is_dir = attrs & ATTR_DIRECTORY != 0;
-                        out.push(RawEntry {
-                            name: String::from_utf16_lossy(units),
-                            wide: is_dir.then(|| units.to_vec()),
-                            size,
-                            alloc,
-                            modified,
-                            accessed,
-                            attrs,
-                            reparse_tag: if attrs & ATTR_REPARSE_POINT != 0 {
-                                ea
-                            } else {
-                                0
-                            },
-                        });
-                    }
-                    if next == 0 {
-                        break;
-                    }
-                    offset += next;
-                }
-            }
+            let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, filled) };
+            parse_dir_buffer(bytes, out);
         }
     })
+}
+
+/// Parses a `FILE_FULL_DIRECTORY_INFORMATION` buffer with full bounds and
+/// alignment safety (never constructs misaligned `&[u16]` slices).
+fn parse_dir_buffer(buf: &[u8], out: &mut Vec<RawEntry>) {
+    let mut offset = 0usize;
+    while offset + 68 <= buf.len() {
+        let entry = &buf[offset..];
+        let next = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize;
+        let accessed = u64::from_le_bytes(entry[16..24].try_into().unwrap());
+        let modified = u64::from_le_bytes(entry[24..32].try_into().unwrap());
+        let size = i64::from_le_bytes(entry[40..48].try_into().unwrap()).max(0) as u64;
+        let alloc = i64::from_le_bytes(entry[48..56].try_into().unwrap()).max(0) as u64;
+        let attrs = u32::from_le_bytes(entry[56..60].try_into().unwrap());
+        let name_bytes = u32::from_le_bytes(entry[60..64].try_into().unwrap()) as usize;
+        let ea = u32::from_le_bytes(entry[64..68].try_into().unwrap());
+
+        let Some(name_end) = 68usize.checked_add(name_bytes) else {
+            break;
+        };
+        if name_end > entry.len() {
+            break;
+        }
+        let units: Vec<u16> = entry[68..name_end]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let dot = units.len() == 1 && units[0] == b'.' as u16;
+        let dotdot = units.len() == 2 && units[0] == b'.' as u16 && units[1] == b'.' as u16;
+        if !dot && !dotdot {
+            let is_dir = attrs & ATTR_DIRECTORY != 0;
+            let name = String::from_utf16_lossy(&units);
+            out.push(RawEntry {
+                name,
+                wide: is_dir.then_some(units),
+                size,
+                alloc,
+                modified,
+                accessed,
+                attrs,
+                reparse_tag: if attrs & ATTR_REPARSE_POINT != 0 {
+                    ea
+                } else {
+                    0
+                },
+            });
+        }
+        if next == 0 {
+            break;
+        }
+        let Some(next_off) = offset.checked_add(next) else {
+            break;
+        };
+        if next_off <= offset || next_off > buf.len() {
+            break;
+        }
+        offset = next_off;
+    }
 }
 
 /// Opens `dir` by path and lists it.
@@ -328,8 +345,37 @@ pub fn is_cloud_tag(tag: u32) -> bool {
 
 /// FILETIME (100 ns ticks since 1601) to Unix seconds.
 pub fn filetime_to_unix(ft: u64) -> i64 {
-    if ft == 0 {
+    const UNIX_EPOCH_FT: u64 = 116_444_736_000_000_000;
+    if ft < UNIX_EPOCH_FT {
         return 0;
     }
-    (ft / 10_000_000) as i64 - 11_644_473_600
+    let secs = (ft - UNIX_EPOCH_FT) / 10_000_000;
+    i64::try_from(secs).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_buffer_rejects_truncated_and_odd_offsets_safely() {
+        let mut buf = vec![0u8; 160];
+        buf[0..4].copy_from_slice(&73u32.to_le_bytes()); // odd NextEntryOffset after entry 1
+        buf[60..64].copy_from_slice(&4u32.to_le_bytes()); // 2 UTF-16 chars
+        buf[68..72].copy_from_slice(&[b'a', 0, b'b', 0]);
+        // Entry 2 at odd offset 73 with huge FileNameLength -> must stop without UB/panic.
+        buf[73 + 60..73 + 64].copy_from_slice(&0xFFFF_u32.to_le_bytes());
+        let mut out = Vec::new();
+        parse_dir_buffer(&buf, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "ab");
+    }
+
+    #[test]
+    fn filetime_clamps_sentinels() {
+        assert_eq!(filetime_to_unix(0), 0);
+        assert_eq!(filetime_to_unix(1), 0);
+        assert_eq!(filetime_to_unix(116_444_736_000_000_000), 0);
+        assert_eq!(filetime_to_unix(u64::MAX), 1_833_029_933_770);
+    }
 }

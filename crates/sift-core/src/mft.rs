@@ -24,8 +24,11 @@ use crate::tree::{Node, Tree, FLAG_CLOUD, FLAG_DIR, FLAG_LINK, NO_PARENT};
 
 const NTFS_ROOT_REC: u64 = 5;
 const CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// NTFS Update Sequence Array stride is always 512 bytes, even on 4Kn drives.
+const USA_STRIDE: usize = 512;
 
 const ATTR_STANDARD_INFO: u32 = 0x10;
+const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_REPARSE_POINT: u32 = 0xC0;
@@ -39,25 +42,26 @@ impl Drop for Handle {
 }
 
 /// Applies the NTFS Update Sequence Array (fixup) in place to a single `FILE`
-/// record. Returns false if the sector signatures do not match.
-pub fn apply_fixup(rec: &mut [u8], sector_size: usize) -> bool {
+/// record using NTFS's fixed 512-byte USA stride. Returns false if the sector
+/// signatures do not match.
+pub fn apply_fixup(rec: &mut [u8], stride: usize) -> bool {
     #[allow(clippy::manual_is_multiple_of)]
-    if rec.len() < 48 || sector_size < 512 || rec.len() % sector_size != 0 {
+    if rec.len() < 48 || stride < 512 || rec.len() % stride != 0 {
         return false;
     }
     let usa_off = u16::from_le_bytes([rec[4], rec[5]]) as usize;
     let usa_cnt = u16::from_le_bytes([rec[6], rec[7]]) as usize;
-    let sectors = rec.len() / sector_size;
-    if usa_cnt < 1 + sectors || usa_off + usa_cnt * 2 > rec.len() {
+    let sectors = rec.len() / stride;
+    if usa_cnt < sectors + 1 || usa_off + usa_cnt * 2 > rec.len() {
         return false;
     }
     let seq = [rec[usa_off], rec[usa_off + 1]];
-    for s in 0..sectors {
-        let end = (s + 1) * sector_size - 2;
+    for i in 0..sectors {
+        let end = (i + 1) * stride - 2;
         if rec[end] != seq[0] || rec[end + 1] != seq[1] {
             return false;
         }
-        let rep = usa_off + (s + 1) * 2;
+        let rep = usa_off + (i + 1) * 2;
         rec[end] = rec[rep];
         rec[end + 1] = rec[rep + 1];
     }
@@ -65,44 +69,50 @@ pub fn apply_fixup(rec: &mut [u8], sector_size: usize) -> bool {
 }
 
 /// Decodes an NTFS data runlist into `(Option<start_lcn>, cluster_count)` runs.
-pub fn decode_runlist(runs: &[u8]) -> Vec<(Option<u64>, u64)> {
+pub fn decode_runlist(data: &[u8]) -> Vec<(Option<u64>, u64)> {
     let mut out = Vec::new();
-    let mut i = 0usize;
+    let mut pos = 0usize;
     let mut cur_lcn: i64 = 0;
-    while i < runs.len() {
-        let hdr = runs[i];
+    while pos < data.len() {
+        let hdr = data[pos];
         if hdr == 0 {
             break;
         }
-        i += 1;
+        pos += 1;
         let len_sz = (hdr & 0x0F) as usize;
         let off_sz = ((hdr >> 4) & 0x0F) as usize;
-        if len_sz == 0 || len_sz > 8 || off_sz > 8 || i + len_sz + off_sz > runs.len() {
+        if len_sz == 0 || len_sz > 8 || off_sz > 8 || pos + len_sz + off_sz > data.len() {
             break;
         }
         let mut count: u64 = 0;
-        for b in 0..len_sz {
-            count |= (runs[i + b] as u64) << (b * 8);
+        for i in 0..len_sz {
+            count |= (data[pos + i] as u64) << (i * 8);
         }
-        i += len_sz;
+        pos += len_sz;
         if off_sz == 0 {
             out.push((None, count));
-        } else {
-            let mut delta: i64 = 0;
-            for b in 0..off_sz {
-                delta |= (runs[i + b] as i64) << (b * 8);
-            }
-            // Sign-extend `off_sz`-byte little-endian delta.
+            continue;
+        }
+        let mut delta: i64 = 0;
+        for i in 0..off_sz {
+            delta |= (data[pos + i] as i64) << (i * 8);
+        }
+        // Sign-extend `off_sz`-byte little-endian delta (when off_sz == 8 all 64 bits are filled).
+        if off_sz < 8 {
             let sign_bit = 1i64 << (off_sz * 8 - 1);
             if delta & sign_bit != 0 {
                 delta |= !((1i64 << (off_sz * 8)) - 1);
             }
-            i += off_sz;
-            cur_lcn = cur_lcn.saturating_add(delta);
-            if cur_lcn >= 0 {
-                out.push((Some(cur_lcn as u64), count));
-            }
         }
+        pos += off_sz;
+        let Some(next_lcn) = cur_lcn.checked_add(delta) else {
+            break;
+        };
+        if next_lcn < 0 {
+            break;
+        }
+        cur_lcn = next_lcn;
+        out.push((Some(cur_lcn as u64), count));
     }
     out
 }
@@ -114,7 +124,10 @@ struct MftEntry {
     name_is_dos: bool,
     size: u64,
     alloc: u64,
+    wof_alloc: u64,
     modified: u64,
+    accessed: u64,
+    has_ea_recall: bool,
     flags: u8,
 }
 
@@ -127,7 +140,9 @@ struct ExtRec {
     saw_data: bool,
     size: u64,
     alloc: u64,
+    wof_alloc: u64,
     reparse_tag: u32,
+    reparse_non_resident: bool,
 }
 
 #[derive(Debug)]
@@ -155,6 +170,22 @@ fn u64_le(b: &[u8], off: usize) -> u64 {
     ])
 }
 
+fn attr_name_is_wof(attr: &[u8], name_len: u8) -> bool {
+    const WOF_NAME: &str = "WofCompressedData";
+    if name_len as usize != WOF_NAME.len() {
+        return false;
+    }
+    let name_off = u16_le(attr, 10) as usize;
+    let byte_len = WOF_NAME.len() * 2;
+    if name_off + byte_len > attr.len() {
+        return false;
+    }
+    WOF_NAME
+        .bytes()
+        .enumerate()
+        .all(|(i, b)| u16_le(attr, name_off + i * 2) == b as u16)
+}
+
 /// Parses a single fixup-applied `FILE` record.
 fn parse_record(rec: &[u8]) -> Option<Parsed> {
     if rec.len() < 48 || &rec[0..4] != b"FILE" {
@@ -176,13 +207,16 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
     let mut name_is_dos = true;
     let mut size: u64 = 0;
     let mut alloc: u64 = 0;
+    let mut wof_alloc: u64 = 0;
     let mut saw_data = false;
     let mut modified: u64 = 0;
+    let mut accessed: u64 = 0;
     let mut file_attrs: u32 = 0;
     let mut reparse_tag: u32 = 0;
+    let mut reparse_non_resident = false;
 
     let mut off = first_attr;
-    while off + 8 <= rec.len() {
+    while off + 16 <= rec.len() {
         let attr_type = u32_le(rec, off);
         if attr_type == ATTR_END {
             break;
@@ -202,6 +236,7 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
                 let c_len = u32_le(attr, 16) as usize;
                 if c_off + c_len <= attr.len() && c_len >= 36 {
                     modified = u64_le(attr, c_off + 8);
+                    accessed = u64_le(attr, c_off + 24);
                     file_attrs = u32_le(attr, c_off + 32);
                 }
             }
@@ -237,8 +272,11 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
                     if vcn_start == 0 {
                         let a = u64_le(attr, 40);
                         let s = u64_le(attr, 48);
-                        // Compressed (0x0001) or sparse (0x8000): compressed size sits at +64.
-                        let comp = if attr_flags & 0x8001 != 0 && attr.len() >= 72 {
+                        let map_off = u16_le(attr, 32) as usize;
+                        // Compressed (0x0001) or sparse (0x8000): CompressedSize sits
+                        // at +64 only when MappingPairsOffset >= 72.
+                        let comp = if attr_flags & 0x8001 != 0 && map_off >= 72 && attr.len() >= 72
+                        {
                             u64_le(attr, 64)
                         } else {
                             a
@@ -249,11 +287,28 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
                     }
                 }
             }
-            ATTR_REPARSE_POINT if !non_resident && attr.len() >= 24 => {
-                let c_off = u16_le(attr, 20) as usize;
-                let c_len = u32_le(attr, 16) as usize;
-                if c_off + c_len <= attr.len() && c_len >= 4 {
-                    reparse_tag = u32_le(attr, c_off);
+            ATTR_DATA if non_resident && attr.len() >= 64 && attr_name_is_wof(attr, name_len) => {
+                let vcn_start = u64_le(attr, 16);
+                if vcn_start == 0 {
+                    let a = u64_le(attr, 40);
+                    let map_off = u16_le(attr, 32) as usize;
+                    let comp = if attr_flags & 0x8001 != 0 && map_off >= 72 && attr.len() >= 72 {
+                        u64_le(attr, 64)
+                    } else {
+                        a
+                    };
+                    wof_alloc = wof_alloc.max(comp);
+                }
+            }
+            ATTR_REPARSE_POINT => {
+                if !non_resident && attr.len() >= 24 {
+                    let c_off = u16_le(attr, 20) as usize;
+                    let c_len = u32_le(attr, 16) as usize;
+                    if c_off + c_len <= attr.len() && c_len >= 4 {
+                        reparse_tag = u32_le(attr, c_off);
+                    }
+                } else if non_resident {
+                    reparse_non_resident = true;
                 }
             }
             _ => {}
@@ -262,7 +317,7 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
     }
 
     if base_ref != 0 {
-        if saw_data || name.is_some() || reparse_tag != 0 {
+        if saw_data || wof_alloc > 0 || name.is_some() || reparse_tag != 0 || reparse_non_resident {
             return Some(Parsed::Ext(ExtRec {
                 base: base_ref,
                 parent,
@@ -271,27 +326,39 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
                 saw_data,
                 size,
                 alloc,
+                wof_alloc,
                 reparse_tag,
+                reparse_non_resident,
             }));
         }
         return None;
     }
 
+    let eff_alloc = if alloc == 0 && wof_alloc > 0 {
+        wof_alloc
+    } else {
+        alloc
+    };
+
     let mut flags = if is_dir { FLAG_DIR } else { 0 };
     if reparse_tag != 0 {
         if ntdir::is_cloud_tag(reparse_tag) {
             flags |= FLAG_CLOUD;
-        } else if is_dir {
+        } else {
             flags |= FLAG_LINK;
         }
+    } else if reparse_non_resident {
+        flags |= FLAG_LINK;
     }
+
     // In raw $STANDARD_INFORMATION, 0x0004_0000 is FILE_ATTRIBUTE_EA (extended
     // attributes present), which shares its bit with Win32's RECALL_ON_OPEN.
     // Never mark directories as cloud from $STANDARD_INFORMATION alone, and
     // only treat RECALL_ON_OPEN as cloud on unallocated placeholder files.
+    let has_ea_recall = file_attrs & ATTR_RECALL_ON_OPEN != 0;
     if !is_dir {
         let offline = file_attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS) != 0;
-        let recall_unalloc = alloc == 0 && size > 0 && file_attrs & ATTR_RECALL_ON_OPEN != 0;
+        let recall_unalloc = eff_alloc == 0 && size > 0 && has_ea_recall;
         if offline || recall_unalloc {
             flags |= FLAG_CLOUD;
         }
@@ -302,8 +369,11 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
         name: name.unwrap_or_default().into_boxed_str(),
         name_is_dos: !has_name || name_is_dos,
         size: if is_dir { 0 } else { size },
-        alloc: if is_dir { 0 } else { alloc },
+        alloc: if is_dir { 0 } else { eff_alloc },
+        wof_alloc,
         modified,
+        accessed: if is_dir { 0 } else { accessed },
+        has_ea_recall,
         flags,
     }))
 }
@@ -323,21 +393,37 @@ fn merge_extensions(entries: &mut HashMap<u64, MftEntry>, ext_recs: Vec<ExtRec>)
         if ext.reparse_tag != 0 {
             if ntdir::is_cloud_tag(ext.reparse_tag) {
                 e.flags |= FLAG_CLOUD;
-            } else if e.flags & FLAG_DIR != 0 {
+            } else {
                 e.flags |= FLAG_LINK;
             }
+        } else if ext.reparse_non_resident {
+            e.flags |= FLAG_LINK;
+        }
+        if ext.wof_alloc > e.wof_alloc {
+            e.wof_alloc = ext.wof_alloc;
         }
         if ext.saw_data && e.flags & FLAG_DIR == 0 && e.size == 0 {
             e.size = ext.size;
             e.alloc = ext.alloc;
         }
     }
+    for e in entries.values_mut() {
+        if e.flags & FLAG_DIR == 0 {
+            if e.alloc == 0 && e.wof_alloc > 0 {
+                e.alloc = e.wof_alloc;
+            }
+            if e.alloc == 0 && e.size > 0 && e.has_ea_recall {
+                e.flags |= FLAG_CLOUD;
+            }
+        }
+    }
     entries.retain(|&id, e| id == NTFS_ROOT_REC || !e.name.is_empty());
 }
 
 fn read_exact_at(h: HANDLE, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
+    let off_i64 = i64::try_from(offset).map_err(|_| format!("volume offset overflow: {offset}"))?;
     let mut new_pos = 0i64;
-    let ok = unsafe { SetFilePointerEx(h, offset as i64, &mut new_pos, FILE_BEGIN) };
+    let ok = unsafe { SetFilePointerEx(h, off_i64, &mut new_pos, FILE_BEGIN) };
     if ok == 0 {
         return Err(format!(
             "seek failed at {offset}: {}",
@@ -370,12 +456,13 @@ fn read_exact_at(h: HANDLE, offset: u64, buf: &mut [u8]) -> Result<usize, String
     Ok(total)
 }
 
-fn mft_data_runs(rec0: &[u8]) -> Option<Vec<(Option<u64>, u64)>> {
+fn mft_data_runs(rec0: &[u8]) -> Result<Vec<(Option<u64>, u64)>, String> {
     if rec0.len() < 48 || &rec0[0..4] != b"FILE" {
-        return None;
+        return Err("invalid MFT record 0".into());
     }
     let mut off = u16_le(rec0, 20) as usize;
-    while off + 8 <= rec0.len() {
+    let mut runs: Option<Vec<(Option<u64>, u64)>> = None;
+    while off + 16 <= rec0.len() {
         let attr_type = u32_le(rec0, off);
         if attr_type == ATTR_END {
             break;
@@ -384,17 +471,20 @@ fn mft_data_runs(rec0: &[u8]) -> Option<Vec<(Option<u64>, u64)>> {
         if attr_len < 16 || off + attr_len > rec0.len() {
             break;
         }
+        if attr_type == ATTR_ATTRIBUTE_LIST {
+            return Err("fragmented $MFT uses $ATTRIBUTE_LIST; falling back to folder walk".into());
+        }
         let non_resident = rec0[off + 8] != 0;
         let name_len = rec0[off + 9];
         if attr_type == ATTR_DATA && non_resident && name_len == 0 && attr_len >= 40 {
             let run_off = u16_le(rec0, off + 32) as usize;
             if run_off < attr_len {
-                return Some(decode_runlist(&rec0[off + run_off..off + attr_len]));
+                runs = Some(decode_runlist(&rec0[off + run_off..off + attr_len]));
             }
         }
         off += attr_len;
     }
-    None
+    runs.ok_or_else(|| "could not decode $MFT runlist".into())
 }
 
 /// Scans an NTFS drive root (`X:\`) by reading `$MFT` directly. Requires admin.
@@ -418,7 +508,7 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
     };
     if h == INVALID_HANDLE_VALUE {
         return Err(format!(
-            "could not open {vol_path}: {}",
+            "cannot open volume {vol_path}: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -439,7 +529,10 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
         )
     };
     if ok == 0 {
-        return Err("volume is not NTFS or did not return NTFS metadata".into());
+        return Err(format!(
+            "not an NTFS volume or FSCTL_GET_NTFS_VOLUME_DATA failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
 
     let bps = vol_data.BytesPerSector as usize;
@@ -454,13 +547,28 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
     // Read MFT record 0 to get the full runlist of $MFT.
     let read0_len = rec_size.max(bps);
     let mut rec0 = vec![0u8; read0_len];
-    read_exact_at(handle.0, mft_start * bpc, &mut rec0)?;
-    if !apply_fixup(&mut rec0[..rec_size], bps) {
+    let rec0_off = mft_start
+        .checked_mul(bpc)
+        .ok_or("MFT start offset overflow")?;
+    read_exact_at(handle.0, rec0_off, &mut rec0)?;
+    if !apply_fixup(&mut rec0[..rec_size], USA_STRIDE) {
         return Err("MFT record 0 fixup failed".into());
     }
-    let runs = mft_data_runs(&rec0[..rec_size]).ok_or("could not decode $MFT runlist")?;
+    let runs = mft_data_runs(&rec0[..rec_size])?;
     if runs.is_empty() {
         return Err("$MFT runlist is empty".into());
+    }
+    let covered_bytes = runs.iter().try_fold(0u64, |acc, &(_, clusters)| {
+        clusters.checked_mul(bpc).and_then(|rb| acc.checked_add(rb))
+    });
+    match covered_bytes {
+        Some(total) if total >= valid_len => {}
+        _ => {
+            return Err(
+                "$MFT runlist does not cover MftValidDataLength; falling back to folder walk"
+                    .into(),
+            )
+        }
     }
 
     let est_records = (valid_len / rec_size as u64) as usize;
@@ -481,17 +589,26 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
         if progress.is_cancelled() || bytes_processed >= valid_len {
             break;
         }
-        let run_bytes = (clusters * bpc).min(valid_len - bytes_processed);
+        let Some(run_total) = clusters.checked_mul(bpc) else {
+            return Err("corrupt $MFT run cluster count overflow".into());
+        };
+        let run_bytes = run_total.min(valid_len - bytes_processed);
         let Some(lcn) = maybe_lcn else {
-            rec_num += run_bytes / rec_size as u64;
-            bytes_processed += run_bytes;
+            rec_num = rec_num.saturating_add(run_bytes / rec_size as u64);
+            bytes_processed = bytes_processed.saturating_add(run_bytes);
             continue;
+        };
+        let Some(lcn_byte_off) = lcn.checked_mul(bpc) else {
+            return Err("corrupt $MFT run LCN offset overflow".into());
         };
         let mut run_off: u64 = 0;
         while run_off < run_bytes && !progress.is_cancelled() {
             let want = ((run_bytes - run_off) as usize).min(chunk_cap);
             let aligned_want = want.div_ceil(bps) * bps;
-            let got = read_exact_at(handle.0, lcn * bpc + run_off, &mut buf[..aligned_want])?;
+            let read_off = lcn_byte_off
+                .checked_add(run_off)
+                .ok_or("$MFT read offset overflow")?;
+            let got = read_exact_at(handle.0, read_off, &mut buf[..aligned_want])?;
             let usable = got.min(want);
             let mut chunk_files = 0u64;
             let mut chunk_dirs = 0u64;
@@ -500,22 +617,26 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
             for chunk in buf[..usable].chunks_exact_mut(rec_size) {
                 let id = rec_num;
                 rec_num += 1;
-                if id != NTFS_ROOT_REC && id < 24 {
-                    continue; // NTFS metadata ($MFT, $LogFile, $Bitmap, ...)
+                if id != NTFS_ROOT_REC && id < 16 {
+                    continue; // NTFS system metadata ($MFT, $LogFile, $Bitmap, ...)
                 }
                 if &chunk[0..4] != b"FILE" {
                     continue;
                 }
-                if !apply_fixup(chunk, bps) {
+                if !apply_fixup(chunk, USA_STRIDE) {
                     continue;
                 }
                 match parse_record(chunk) {
                     Some(Parsed::Entry(e)) => {
+                        // Skip non-extension reserved metadata records 16..23.
+                        if id < 24 && id != NTFS_ROOT_REC {
+                            continue;
+                        }
                         if e.flags & FLAG_DIR != 0 {
                             chunk_dirs += 1;
                         } else {
                             chunk_files += 1;
-                            chunk_bytes += e.alloc;
+                            chunk_bytes = chunk_bytes.saturating_add(e.alloc);
                         }
                         entries.insert(id, e);
                     }
@@ -528,8 +649,8 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
             progress.files.fetch_add(chunk_files, Ordering::Relaxed);
             progress.dirs.fetch_add(chunk_dirs, Ordering::Relaxed);
             progress.bytes.fetch_add(chunk_bytes, Ordering::Relaxed);
-            run_off += usable as u64;
-            bytes_processed += usable as u64;
+            run_off = run_off.saturating_add(usable as u64);
+            bytes_processed = bytes_processed.saturating_add(usable as u64);
             if usable == 0 {
                 break;
             }
@@ -577,15 +698,19 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
         let Some(kids) = by_parent.remove(&mft_id) else {
             continue;
         };
-        let first = nodes.len() as u32;
+        let Ok(first) = u32::try_from(nodes.len()) else {
+            break;
+        };
         let mut added = 0u32;
         for kid_id in kids {
             let Some(e) = entries.remove(&kid_id) else {
                 continue;
             };
+            let Some(idx) = first.checked_add(added) else {
+                break;
+            };
             let is_dir = e.flags & FLAG_DIR != 0;
             let is_link = e.flags & FLAG_LINK != 0;
-            let idx = first + added;
             added += 1;
             if is_dir {
                 dir_count += 1;
@@ -603,7 +728,7 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
                 size: e.size,
                 alloc: e.alloc,
                 modified: e.modified,
-                accessed: 0,
+                accessed: e.accessed,
                 files: 0,
                 flags: e.flags,
             });
@@ -613,7 +738,7 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
         p.child_count = added;
     }
 
-    // Roll up sizes, counts, and newest modified timestamps.
+    // Roll up sizes, counts, and newest modified timestamps with saturating math.
     for i in (1..nodes.len()).rev() {
         let (size, alloc, modified, files, parent) = {
             let n = &nodes[i];
@@ -621,9 +746,9 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
             (n.size, n.alloc, n.modified, files, n.parent)
         };
         let p = &mut nodes[parent as usize];
-        p.size += size;
-        p.alloc += alloc;
-        p.files += files;
+        p.size = p.size.saturating_add(size);
+        p.alloc = p.alloc.saturating_add(alloc);
+        p.files = p.files.saturating_add(files);
         if modified > p.modified {
             p.modified = modified;
         }
@@ -647,29 +772,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decodes_ntfs_runlists() {
+    fn decodes_ntfs_runlists_including_8_byte_negative_delta() {
         // Run 1: 4 clusters at LCN +0x10 (16)
         // Run 2: 2 clusters at delta -4 (LCN 12)
         // Run 3: sparse 3 clusters
-        let runs = [0x11, 0x04, 0x10, 0x11, 0x02, 0xFC, 0x01, 0x03, 0x00];
+        // Run 4: 8-byte negative delta -2 (LCN 10)
+        let runs = [
+            0x11, 0x04, 0x10, 0x11, 0x02, 0xFC, 0x01, 0x03, 0x81, 0x05, 0xFE, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+        ];
         let decoded = decode_runlist(&runs);
-        assert_eq!(decoded, vec![(Some(16), 4), (Some(12), 2), (None, 3)]);
+        assert_eq!(
+            decoded,
+            vec![(Some(16), 4), (Some(12), 2), (None, 3), (Some(10), 5)]
+        );
     }
 
     #[test]
-    fn applies_usa_fixup() {
-        let mut rec = vec![0u8; 1024];
+    fn applies_usa_fixup_512_stride_even_for_4k_records() {
+        let mut rec = vec![0u8; 4096];
         rec[4..6].copy_from_slice(&48u16.to_le_bytes()); // usa_off = 48
-        rec[6..8].copy_from_slice(&3u16.to_le_bytes()); // usa_cnt = 1 + 2 sectors
-        rec[48..50].copy_from_slice(&[0x34, 0x12]); // sequence
-        rec[50..52].copy_from_slice(&[0xAA, 0xBB]); // sector 0 original bytes
-        rec[52..54].copy_from_slice(&[0xCC, 0xDD]); // sector 1 original bytes
-        rec[510..512].copy_from_slice(&[0x34, 0x12]);
-        rec[1022..1024].copy_from_slice(&[0x34, 0x12]);
-
-        assert!(apply_fixup(&mut rec, 512));
-        assert_eq!(&rec[510..512], &[0xAA, 0xBB]);
-        assert_eq!(&rec[1022..1024], &[0xCC, 0xDD]);
+        rec[6..8].copy_from_slice(&9u16.to_le_bytes()); // usa_cnt = 1 + 8 * 512-byte sectors
+        rec[48..50].copy_from_slice(&[0x34, 0x12]);
+        for i in 0..8 {
+            rec[50 + i * 2..52 + i * 2].copy_from_slice(&[(0xA0 + i as u8), (0xB0 + i as u8)]);
+            let end = (i + 1) * 512 - 2;
+            rec[end..end + 2].copy_from_slice(&[0x34, 0x12]);
+        }
+        assert!(apply_fixup(&mut rec, USA_STRIDE));
+        for i in 0..8 {
+            let end = (i + 1) * 512 - 2;
+            assert_eq!(&rec[end..end + 2], &[(0xA0 + i as u8), (0xB0 + i as u8)]);
+        }
     }
 
     #[test]
@@ -679,7 +813,6 @@ mod tests {
         rec[20..22].copy_from_slice(&56u16.to_le_bytes()); // first_attr = 56
         rec[22..24].copy_from_slice(&1u16.to_le_bytes()); // in-use file
 
-        // Attribute 1: $FILE_NAME (0x30) at offset 56, resident.
         let mut off = 56usize;
         let name_u16: Vec<u16> = "demo.bin".encode_utf16().collect();
         let fn_content = 66 + name_u16.len() * 2;
@@ -696,13 +829,16 @@ mod tests {
         }
         off += fn_len;
 
-        // Attribute 2: non-resident $DATA (0x80).
-        let data_len = 64usize;
+        // Non-resident compressed $DATA with MappingPairsOffset == 64 (must NOT read +64).
+        let data_len = 72usize;
         rec[off..off + 4].copy_from_slice(&ATTR_DATA.to_le_bytes());
         rec[off + 4..off + 8].copy_from_slice(&(data_len as u32).to_le_bytes());
         rec[off + 8] = 1; // non-resident
+        rec[off + 12..off + 14].copy_from_slice(&0x8000u16.to_le_bytes()); // sparse flag
+        rec[off + 32..off + 34].copy_from_slice(&64u16.to_le_bytes()); // MappingPairsOffset = 64
         rec[off + 40..off + 48].copy_from_slice(&8192u64.to_le_bytes()); // alloc
         rec[off + 48..off + 56].copy_from_slice(&5000u64.to_le_bytes()); // size
+        rec[off + 64..off + 72].copy_from_slice(&0xDEAD_BEEFu64.to_le_bytes()); // runlist bytes
         off += data_len;
 
         rec[off..off + 4].copy_from_slice(&ATTR_END.to_le_bytes());
@@ -763,6 +899,7 @@ mod tests {
             rec[off..off + 4].copy_from_slice(&ATTR_DATA.to_le_bytes());
             rec[off + 4..off + 8].copy_from_slice(&(len as u32).to_le_bytes());
             rec[off + 8] = 1;
+            rec[off + 32..off + 34].copy_from_slice(&64u16.to_le_bytes());
             rec[off + 40..off + 48].copy_from_slice(&alloc.to_le_bytes());
             rec[off + 48..off + 56].copy_from_slice(&sz.to_le_bytes());
             off += len;

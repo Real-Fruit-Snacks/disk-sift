@@ -9,12 +9,15 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::scan::{ScanMethod, ScanResult};
-use crate::tree::{Node, Tree};
+use crate::tree::{Node, Tree, NO_PARENT};
 
 const MAGIC: &[u8; 8] = b"SIFT0001";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+const MIN_NODE_WIRE_BYTES: u64 = 51; // 3*u32 + 4*u64 + u32 + u8 + u16
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn data_dir() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
@@ -77,13 +80,18 @@ fn read_i64(r: &mut impl Read) -> std::io::Result<i64> {
     Ok(i64::from_le_bytes(b))
 }
 
-/// Writes `result` to `path` atomically.
+fn invalid_data(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
+}
+
+/// Writes `result` to `path` atomically via a unique temp file.
 pub fn write_scan(path: &Path, result: &ScanResult, saved_at: i64) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("sift.tmp");
-    {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("sift.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
         let file = File::create(&tmp)?;
         let mut w = BufWriter::with_capacity(256 * 1024, file);
         w.write_all(MAGIC)?;
@@ -106,7 +114,9 @@ pub fn write_scan(path: &Path, result: &ScanResult, saved_at: i64) -> std::io::R
         let root_b = result.root.as_bytes();
         write_u32(&mut w, root_b.len() as u32)?;
         w.write_all(root_b)?;
-        write_u32(&mut w, result.tree.nodes.len() as u32)?;
+        let count = u32::try_from(result.tree.nodes.len())
+            .map_err(|_| invalid_data("tree exceeds u32 node limit"))?;
+        write_u32(&mut w, count)?;
 
         for n in &result.tree.nodes {
             write_u32(&mut w, n.parent)?;
@@ -115,6 +125,7 @@ pub fn write_scan(path: &Path, result: &ScanResult, saved_at: i64) -> std::io::R
             write_u64(&mut w, n.size)?;
             write_u64(&mut w, n.alloc)?;
             write_u64(&mut w, n.modified)?;
+            write_u64(&mut w, n.accessed)?;
             write_u32(&mut w, n.files)?;
             write_u8(&mut w, n.flags)?;
             let nb = n.name.as_bytes();
@@ -122,30 +133,33 @@ pub fn write_scan(path: &Path, result: &ScanResult, saved_at: i64) -> std::io::R
             write_u16(&mut w, nlen as u16)?;
             w.write_all(&nb[..nlen])?;
         }
-        w.flush()?;
+        w.flush()
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    let _ = fs::remove_file(path);
-    fs::rename(&tmp, path)
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
-/// Reads a saved scan snapshot back into `(ScanResult, saved_at_unix)`.
+/// Reads a saved scan snapshot back into `(ScanResult, saved_at_unix)`,
+/// validating header bounds and tree invariants against corrupt files.
 pub fn read_scan(path: &Path) -> std::io::Result<(ScanResult, i64)> {
     let file = File::open(path)?;
+    let file_len = file.metadata()?.len();
     let mut r = BufReader::with_capacity(256 * 1024, file);
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     if &magic != MAGIC {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid scan cache header",
-        ));
+        return Err(invalid_data("invalid scan cache header"));
     }
     let ver = read_u32(&mut r)?;
     if ver != VERSION {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "unsupported scan cache version",
-        ));
+        return Err(invalid_data("unsupported scan cache version"));
     }
     let saved_at = read_i64(&mut r)?;
     let elapsed_ms = read_u64(&mut r)?;
@@ -161,28 +175,47 @@ pub fn read_scan(path: &Path) -> std::io::Result<(ScanResult, i64)> {
     let cancelled = read_u8(&mut r)? != 0;
     let root_len = read_u32(&mut r)? as usize;
     if root_len > 4096 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "root path too long",
-        ));
+        return Err(invalid_data("root path too long"));
     }
     let mut root_b = vec![0u8; root_len];
     r.read_exact(&mut root_b)?;
     let root = String::from_utf8_lossy(&root_b).into_owned();
 
     let count = read_u32(&mut r)? as usize;
+    let max_possible = (file_len / MIN_NODE_WIRE_BYTES) as usize;
+    if count == 0 || count > max_possible {
+        return Err(invalid_data("corrupt node count in scan cache"));
+    }
     let mut nodes = Vec::with_capacity(count);
     let mut name_buf = Vec::with_capacity(256);
-    for _ in 0..count {
+    for i in 0..count {
         let parent = read_u32(&mut r)?;
         let first_child = read_u32(&mut r)?;
         let child_count = read_u32(&mut r)?;
         let size = read_u64(&mut r)?;
         let alloc = read_u64(&mut r)?;
         let modified = read_u64(&mut r)?;
+        let accessed = read_u64(&mut r)?;
         let n_files = read_u32(&mut r)?;
         let flags = read_u8(&mut r)?;
         let nlen = read_u16(&mut r)? as usize;
+
+        if i == 0 {
+            if parent != NO_PARENT {
+                return Err(invalid_data("corrupt root parent in scan cache"));
+            }
+        } else if (parent as usize) >= i {
+            return Err(invalid_data("corrupt parent index in scan cache"));
+        }
+        if child_count > 0 {
+            let Some(end) = first_child.checked_add(child_count) else {
+                return Err(invalid_data("corrupt child range overflow in scan cache"));
+            };
+            if (end as usize) > count || (first_child as usize) <= i {
+                return Err(invalid_data("corrupt child range in scan cache"));
+            }
+        }
+
         name_buf.resize(nlen, 0);
         r.read_exact(&mut name_buf)?;
         let name: Box<str> = String::from_utf8_lossy(&name_buf).into();
@@ -194,7 +227,7 @@ pub fn read_scan(path: &Path) -> std::io::Result<(ScanResult, i64)> {
             size,
             alloc,
             modified,
-            accessed: 0,
+            accessed,
             files: n_files,
             flags,
         });
@@ -282,7 +315,7 @@ mod tests {
                     size: 1234,
                     alloc: 4096,
                     modified: 100,
-                    accessed: 0,
+                    accessed: 555,
                     files: 1,
                     flags: FLAG_DIR,
                 },
@@ -294,7 +327,7 @@ mod tests {
                     size: 1234,
                     alloc: 4096,
                     modified: 100,
-                    accessed: 0,
+                    accessed: 777,
                     files: 0,
                     flags: 0,
                 },
@@ -321,6 +354,36 @@ mod tests {
         assert_eq!(loaded.method, ScanMethod::Mft);
         assert_eq!(loaded.tree.nodes.len(), 2);
         assert_eq!(&*loaded.tree.get(1).name, "hello.bin");
+        assert_eq!(loaded.tree.get(1).accessed, 777);
         assert_eq!(loaded.tree.get(0).alloc, 4096);
+    }
+
+    #[test]
+    fn rejects_corrupt_cache_counts_and_cycles() {
+        let path = std::env::temp_dir().join(format!("sift-cache-bad-{}.sift", std::process::id()));
+        // Valid header with bogus count = u32::MAX -> must return Err, never OOM.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&VERSION.to_le_bytes());
+        buf.extend_from_slice(&0i64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.push(0);
+        buf.push(0);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(br"C:\");
+        buf.extend_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&path, &buf).unwrap();
+        assert!(read_scan(&path).is_err());
+
+        // Count = 0 -> Err.
+        let len = buf.len();
+        buf[len - 4..].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(&path, &buf).unwrap();
+        assert!(read_scan(&path).is_err());
+        let _ = fs::remove_file(&path);
     }
 }

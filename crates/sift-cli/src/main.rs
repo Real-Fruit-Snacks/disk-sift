@@ -37,7 +37,7 @@ enum Command {
     },
     /// List fixed drives with free space.
     Drives,
-    /// List installed desktop apps with size and last use.
+    /// List installed desktop and Microsoft Store apps with size and last use.
     Apps,
     /// Scan a drive or folder and print removal suggestions. Changes nothing.
     Suggest {
@@ -56,14 +56,22 @@ enum Command {
 
 struct Out {
     color: bool,
+    prev_console_mode: Option<u32>,
 }
 
 impl Out {
     fn new() -> Self {
         let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
             || std::env::var("TERM").is_ok_and(|t| t == "dumb");
-        let color = !no_color && std::io::stdout().is_terminal() && enable_vt();
-        Self { color }
+        let prev_console_mode = if !no_color && std::io::stdout().is_terminal() {
+            enable_vt()
+        } else {
+            None
+        };
+        Self {
+            color: prev_console_mode.is_some(),
+            prev_console_mode,
+        }
     }
     fn tag(&self, tag: &str, rgb: (u8, u8, u8)) -> String {
         if self.color {
@@ -83,7 +91,21 @@ impl Out {
     }
 }
 
-fn enable_vt() -> bool {
+impl Drop for Out {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev_console_mode {
+            use windows_sys::Win32::System::Console::{
+                GetStdHandle, SetConsoleMode, STD_OUTPUT_HANDLE,
+            };
+            unsafe {
+                let h = GetStdHandle(STD_OUTPUT_HANDLE);
+                SetConsoleMode(h, prev);
+            }
+        }
+    }
+}
+
+fn enable_vt() -> Option<u32> {
     use windows_sys::Win32::System::Console::{
         GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
         STD_OUTPUT_HANDLE,
@@ -92,9 +114,13 @@ fn enable_vt() -> bool {
         let h = GetStdHandle(STD_OUTPUT_HANDLE);
         let mut mode = 0u32;
         if GetConsoleMode(h, &mut mode) == 0 {
-            return false;
+            return None;
         }
-        SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+        if SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
+            Some(mode)
+        } else {
+            None
+        }
     }
 }
 
@@ -103,6 +129,10 @@ pub fn human(bytes: u64) -> String {
     let mut v = bytes as f64;
     let mut u = 0;
     while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u > 0 && v >= 1023.95 && u < UNITS.len() - 1 {
         v /= 1024.0;
         u += 1;
     }
