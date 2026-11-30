@@ -624,7 +624,7 @@ function renderFolderRows() {
     ? rows.map((it) => {
         const pct = (it.allocated / max) * 100;
         const kind = it.is_dir ? "folder" : "file";
-        const flags = [it.denied ? badge("warn", "!", "no access") : "", it.link ? badge("steel", "link", "not followed") : "", it.cloud ? badge("steel", "cloud", "online only") : ""].join(" ");
+        const flags = [it.denied ? badge("warn", "!", "no access") : "", it.link ? badge("steel", "link", "not followed") : "", it.cloud ? badge("steel", "cloud", it.is_dir ? "cloud folder" : "online only") : ""].join(" ");
         const name = it.is_dir && it.children > 0
           ? `<button class="dirlink" type="button" data-folder="${it.id}">${icon("folder", "rfs-icon-sm rfs-icon-steel")}<span>${esc(it.name)}</span></button>`
           : `<span class="name">${icon(kind, "rfs-icon-sm rfs-icon-mute")}<span>${esc(it.name)}</span></span>`;

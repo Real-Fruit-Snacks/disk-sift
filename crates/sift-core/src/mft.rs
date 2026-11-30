@@ -111,6 +111,7 @@ pub fn decode_runlist(runs: &[u8]) -> Vec<(Option<u64>, u64)> {
 struct MftEntry {
     parent: u64,
     name: Box<str>,
+    name_is_dos: bool,
     size: u64,
     alloc: u64,
     modified: u64,
@@ -118,14 +119,21 @@ struct MftEntry {
 }
 
 #[derive(Debug)]
+struct ExtRec {
+    base: u64,
+    parent: u64,
+    name: Option<Box<str>>,
+    name_is_dos: bool,
+    saw_data: bool,
+    size: u64,
+    alloc: u64,
+    reparse_tag: u32,
+}
+
+#[derive(Debug)]
 enum Parsed {
     Entry(MftEntry),
-    /// Extension record contributing unnamed `$DATA` size/alloc to a base record.
-    ExtData {
-        base: u64,
-        size: u64,
-        alloc: u64,
-    },
+    Ext(ExtRec),
 }
 
 fn u16_le(b: &[u8], off: usize) -> u16 {
@@ -254,18 +262,22 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
     }
 
     if base_ref != 0 {
-        return saw_data.then_some(Parsed::ExtData {
-            base: base_ref,
-            size,
-            alloc,
-        });
+        if saw_data || name.is_some() || reparse_tag != 0 {
+            return Some(Parsed::Ext(ExtRec {
+                base: base_ref,
+                parent,
+                name: name.map(String::into_boxed_str),
+                name_is_dos,
+                saw_data,
+                size,
+                alloc,
+                reparse_tag,
+            }));
+        }
+        return None;
     }
 
-    let name = name?;
     let mut flags = if is_dir { FLAG_DIR } else { 0 };
-    if file_attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_OPEN | ATTR_RECALL_ON_DATA_ACCESS) != 0 {
-        flags |= FLAG_CLOUD;
-    }
     if reparse_tag != 0 {
         if ntdir::is_cloud_tag(reparse_tag) {
             flags |= FLAG_CLOUD;
@@ -273,14 +285,54 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
             flags |= FLAG_LINK;
         }
     }
+    // In raw $STANDARD_INFORMATION, 0x0004_0000 is FILE_ATTRIBUTE_EA (extended
+    // attributes present), which shares its bit with Win32's RECALL_ON_OPEN.
+    // Never mark directories as cloud from $STANDARD_INFORMATION alone, and
+    // only treat RECALL_ON_OPEN as cloud on unallocated placeholder files.
+    if !is_dir {
+        let offline = file_attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS) != 0;
+        let recall_unalloc = alloc == 0 && size > 0 && file_attrs & ATTR_RECALL_ON_OPEN != 0;
+        if offline || recall_unalloc {
+            flags |= FLAG_CLOUD;
+        }
+    }
+    let has_name = name.is_some();
     Some(Parsed::Entry(MftEntry {
         parent,
-        name: name.into_boxed_str(),
+        name: name.unwrap_or_default().into_boxed_str(),
+        name_is_dos: !has_name || name_is_dos,
         size: if is_dir { 0 } else { size },
         alloc: if is_dir { 0 } else { alloc },
         modified,
         flags,
     }))
+}
+
+fn merge_extensions(entries: &mut HashMap<u64, MftEntry>, ext_recs: Vec<ExtRec>) {
+    for ext in ext_recs {
+        let Some(e) = entries.get_mut(&ext.base) else {
+            continue;
+        };
+        if let Some(ext_name) = ext.name {
+            if e.name.is_empty() || (e.name_is_dos && !ext.name_is_dos) {
+                e.name = ext_name;
+                e.parent = ext.parent;
+                e.name_is_dos = ext.name_is_dos;
+            }
+        }
+        if ext.reparse_tag != 0 {
+            if ntdir::is_cloud_tag(ext.reparse_tag) {
+                e.flags |= FLAG_CLOUD;
+            } else if e.flags & FLAG_DIR != 0 {
+                e.flags |= FLAG_LINK;
+            }
+        }
+        if ext.saw_data && e.flags & FLAG_DIR == 0 && e.size == 0 {
+            e.size = ext.size;
+            e.alloc = ext.alloc;
+        }
+    }
+    entries.retain(|&id, e| id == NTFS_ROOT_REC || !e.name.is_empty());
 }
 
 fn read_exact_at(h: HANDLE, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
@@ -413,7 +465,7 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
 
     let est_records = (valid_len / rec_size as u64) as usize;
     let mut entries: HashMap<u64, MftEntry> = HashMap::with_capacity(est_records / 2);
-    let mut ext_data: HashMap<u64, (u64, u64)> = HashMap::new();
+    let mut ext_recs: Vec<ExtRec> = Vec::new();
 
     // Ensure chunk buffer is aligned to both sector size and record size.
     let align = bps.max(rec_size);
@@ -467,10 +519,8 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
                         }
                         entries.insert(id, e);
                     }
-                    Some(Parsed::ExtData { base, size, alloc }) => {
-                        let slot = ext_data.entry(base).or_insert((0, 0));
-                        slot.0 = slot.0.max(size);
-                        slot.1 = slot.1.max(alloc);
+                    Some(Parsed::Ext(ext)) => {
+                        ext_recs.push(ext);
                     }
                     None => {}
                 }
@@ -486,15 +536,8 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
         }
     }
 
-    // Apply sizes discovered in extension records.
-    for (base, (s, a)) in ext_data {
-        if let Some(e) = entries.get_mut(&base) {
-            if e.flags & FLAG_DIR == 0 && e.size == 0 {
-                e.size = s;
-                e.alloc = a;
-            }
-        }
-    }
+    // Apply names, reparse tags, and sizes discovered in extension records.
+    merge_extensions(&mut entries, ext_recs);
 
     // Group children by parent MFT record id (excluding root self-link and $Extend).
     let mut by_parent: HashMap<u64, Vec<u64>> = HashMap::with_capacity(entries.len() / 8);
@@ -672,5 +715,128 @@ mod tests {
         assert_eq!(e.size, 5000);
         assert_eq!(e.alloc, 8192);
         assert_eq!(e.flags & FLAG_DIR, 0);
+    }
+
+    fn build_record(
+        is_dir: bool,
+        base_ref: u64,
+        std_attrs: Option<u32>,
+        name: Option<(&str, u8, u64)>,
+        data: Option<(u64, u64)>,
+        reparse_tag: Option<u32>,
+    ) -> Vec<u8> {
+        let mut rec = vec![0u8; 1024];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[20..22].copy_from_slice(&56u16.to_le_bytes());
+        let flags = 1u16 | if is_dir { 2u16 } else { 0u16 };
+        rec[22..24].copy_from_slice(&flags.to_le_bytes());
+        rec[32..40].copy_from_slice(&base_ref.to_le_bytes());
+        let mut off = 56usize;
+        if let Some(attrs) = std_attrs {
+            let len = 72usize;
+            rec[off..off + 4].copy_from_slice(&ATTR_STANDARD_INFO.to_le_bytes());
+            rec[off + 4..off + 8].copy_from_slice(&(len as u32).to_le_bytes());
+            rec[off + 16..off + 20].copy_from_slice(&48u32.to_le_bytes());
+            rec[off + 20..off + 22].copy_from_slice(&24u16.to_le_bytes());
+            rec[off + 24 + 32..off + 24 + 36].copy_from_slice(&attrs.to_le_bytes());
+            off += len;
+        }
+        if let Some((nm, ns, parent)) = name {
+            let u16s: Vec<u16> = nm.encode_utf16().collect();
+            let content = 66 + u16s.len() * 2;
+            let len = (24 + content).div_ceil(8) * 8;
+            rec[off..off + 4].copy_from_slice(&ATTR_FILE_NAME.to_le_bytes());
+            rec[off + 4..off + 8].copy_from_slice(&(len as u32).to_le_bytes());
+            rec[off + 16..off + 20].copy_from_slice(&(content as u32).to_le_bytes());
+            rec[off + 20..off + 22].copy_from_slice(&24u16.to_le_bytes());
+            rec[off + 24..off + 32].copy_from_slice(&parent.to_le_bytes());
+            rec[off + 24 + 64] = u16s.len() as u8;
+            rec[off + 24 + 65] = ns;
+            for (k, u) in u16s.iter().enumerate() {
+                rec[off + 24 + 66 + k * 2..off + 24 + 66 + k * 2 + 2]
+                    .copy_from_slice(&u.to_le_bytes());
+            }
+            off += len;
+        }
+        if let Some((sz, alloc)) = data {
+            let len = 64usize;
+            rec[off..off + 4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+            rec[off + 4..off + 8].copy_from_slice(&(len as u32).to_le_bytes());
+            rec[off + 8] = 1;
+            rec[off + 40..off + 48].copy_from_slice(&alloc.to_le_bytes());
+            rec[off + 48..off + 56].copy_from_slice(&sz.to_le_bytes());
+            off += len;
+        }
+        if let Some(tag) = reparse_tag {
+            let len = 40usize;
+            rec[off..off + 4].copy_from_slice(&ATTR_REPARSE_POINT.to_le_bytes());
+            rec[off + 4..off + 8].copy_from_slice(&(len as u32).to_le_bytes());
+            rec[off + 16..off + 20].copy_from_slice(&8u32.to_le_bytes());
+            rec[off + 20..off + 22].copy_from_slice(&24u16.to_le_bytes());
+            rec[off + 24..off + 28].copy_from_slice(&tag.to_le_bytes());
+            off += len;
+        }
+        rec[off..off + 4].copy_from_slice(&ATTR_END.to_le_bytes());
+        rec
+    }
+
+    #[test]
+    fn ea_attribute_bit_does_not_mark_local_dir_or_file_as_cloud() {
+        let dir_rec = build_record(
+            true,
+            0,
+            Some(0x30 | ATTR_RECALL_ON_OPEN),
+            Some(("Profile", 1, NTFS_ROOT_REC)),
+            None,
+            None,
+        );
+        let Some(Parsed::Entry(dir)) = parse_record(&dir_rec) else {
+            panic!("expected dir entry");
+        };
+        assert_eq!(dir.flags & FLAG_CLOUD, 0);
+
+        let local_file = build_record(
+            false,
+            0,
+            Some(0x20 | ATTR_RECALL_ON_OPEN),
+            Some(("local.dat", 1, NTFS_ROOT_REC)),
+            Some((4096, 4096)),
+            None,
+        );
+        let Some(Parsed::Entry(f)) = parse_record(&local_file) else {
+            panic!("expected file entry");
+        };
+        assert_eq!(f.flags & FLAG_CLOUD, 0);
+
+        let cloud_file = build_record(
+            false,
+            0,
+            Some(0x20 | ATTR_RECALL_ON_OPEN),
+            Some(("remote.dat", 1, NTFS_ROOT_REC)),
+            Some((4096, 0)),
+            None,
+        );
+        let Some(Parsed::Entry(cf)) = parse_record(&cloud_file) else {
+            panic!("expected cloud file entry");
+        };
+        assert_ne!(cf.flags & FLAG_CLOUD, 0);
+    }
+
+    #[test]
+    fn merges_long_name_from_extension_record() {
+        let base_rec = build_record(true, 0, Some(0x30), Some(("DOWNLO~1", 2, 100)), None, None);
+        let ext_rec = build_record(true, 42, None, Some(("Downloads", 1, 100)), None, None);
+        let mut entries = HashMap::new();
+        let Some(Parsed::Entry(base)) = parse_record(&base_rec) else {
+            panic!("expected base entry");
+        };
+        entries.insert(42, base);
+        let Some(Parsed::Ext(ext)) = parse_record(&ext_rec) else {
+            panic!("expected ext record");
+        };
+        merge_extensions(&mut entries, vec![ext]);
+        let merged = entries.get(&42).unwrap();
+        assert_eq!(&*merged.name, "Downloads");
+        assert!(!merged.name_is_dos);
     }
 }
