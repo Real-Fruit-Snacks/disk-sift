@@ -52,6 +52,7 @@ impl Session {
             if !same {
                 if let Some(loaded) = cache::load_for_root(&norm) {
                     self.scan = Some(loaded);
+                    self.apps = None;
                 } else {
                     return Err(format!(
                         "no cached scan found for {norm}; call scan_path first"
@@ -130,7 +131,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "root": { "type": "string", "description": "Local drive or folder path (for example C:\\ or C:\\Users\\name\\Downloads)." },
                     "use_cache": { "type": "boolean", "description": "Reuse cached snapshot if available (default true)." },
-                    "save_cache": { "type": "boolean", "description": "Save a fresh scan to the local snapshot cache (default true)." }
+                    "save_cache": { "type": "boolean", "description": "Persist a fresh scan to the local snapshot cache (default false)." }
                 },
                 "required": ["root"],
                 "additionalProperties": false
@@ -297,10 +298,10 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             let Some(raw_root) = args.get("root").and_then(|v| v.as_str()) else {
                 return err_tool("missing required parameter: root");
             };
-            if raw_root.contains('\0') || raw_root.trim().starts_with(r"\\") {
-                return err_tool("only local drive or folder paths are allowed");
-            }
-            let norm = scan::normalize_root(raw_root);
+            let norm = match scan::validate_local_scan_root(raw_root) {
+                Ok(n) => n,
+                Err(e) => return err_tool(e),
+            };
             let use_cache = args
                 .get("use_cache")
                 .and_then(|v| v.as_bool())
@@ -308,7 +309,7 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             let save_cache = args
                 .get("save_cache")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(false);
             if use_cache {
                 if let Some((cached, saved_at)) = cache::load_for_root(&norm) {
                     let out = json!({
@@ -327,6 +328,12 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             }
             let progress = Progress::default();
             let result = scan::scan(&norm, &ScanOptions::default(), &progress);
+            if result.files == 0 && result.dirs == 0 {
+                return err_tool(format!(
+                    "could not scan {} - check the path exists and is a folder",
+                    result.root
+                ));
+            }
             let saved_at = if save_cache && !result.cancelled && result.files > 0 {
                 cache::save_latest(&result).unwrap_or_else(|_| now_unix())
             } else {
@@ -578,10 +585,13 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             let Some(name_q) = args.get("app_name").and_then(|v| v.as_str()) else {
                 return err_tool("missing required parameter: app_name");
             };
+            let q_lower = name_q.trim().to_ascii_lowercase();
+            if q_lower.is_empty() {
+                return err_tool("app_name must not be empty");
+            }
             if session.scan.is_none() {
                 session.scan = cache::load_latest();
             }
-            let q_lower = name_q.trim().to_ascii_lowercase();
             let apps_slice = session.ensure_apps();
             let matched = apps_slice
                 .iter()
@@ -653,6 +663,14 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                     }
                 };
 
+            if !scan::normalize_root(&before_res.root)
+                .eq_ignore_ascii_case(&scan::normalize_root(&after_res.root))
+            {
+                return err_tool(format!(
+                    "cannot diff snapshots from different roots ({} vs {})",
+                    before_res.root, after_res.root
+                ));
+            }
             let rep = diff::diff_trees(
                 &after_res.root,
                 &before_res.tree,
@@ -669,10 +687,36 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
 }
 
 /// Processes a single JSON-RPC 2.0 request object and returns an optional
-/// response (`None` for notifications).
+/// response (`None` for valid notifications).
 pub fn handle_message(session: &mut Session, req: &Value) -> Option<Value> {
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(|v| v.as_str())?;
+    let Some(obj) = req.as_object() else {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": { "code": -32600, "message": "Invalid Request: expected JSON object" }
+        }));
+    };
+    let id = obj.get("id").cloned();
+    if let Some(ref iv) = id {
+        if !(iv.is_string() || iv.is_number() || iv.is_null()) {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request: invalid id type" }
+            }));
+        }
+    }
+    let version_ok = obj.get("jsonrpc").and_then(|v| v.as_str()) == Some("2.0");
+    let method = obj.get("method").and_then(|v| v.as_str());
+
+    if !version_ok || method.is_none() {
+        return Some(json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(Value::Null),
+            "error": { "code": -32600, "message": "Invalid Request" }
+        }));
+    }
+    let method = method.unwrap();
 
     // Notifications carry no `id` and expect no reply.
     if id.is_none() || method.starts_with("notifications/") {
@@ -708,7 +752,13 @@ pub fn handle_message(session: &mut Session, req: &Value) -> Option<Value> {
             }
         })),
         "tools/call" => {
-            let params = req.get("params").unwrap_or(&Value::Null);
+            let Some(params) = obj.get("params").and_then(|v| v.as_object()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Invalid params: expected object" }
+                }));
+            };
             let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
                 return Some(json!({
                     "jsonrpc": "2.0",
@@ -716,7 +766,18 @@ pub fn handle_message(session: &mut Session, req: &Value) -> Option<Value> {
                     "error": { "code": -32602, "message": "missing tool name" }
                 }));
             };
-            let args = params.get("arguments").unwrap_or(&Value::Null);
+            let empty = json!({});
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => &empty,
+                Some(v) if v.is_object() => v,
+                Some(_) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "Invalid params: arguments must be an object" }
+                    }));
+                }
+            };
             let result = call_tool(session, name, args);
             Some(json!({
                 "jsonrpc": "2.0",
@@ -864,5 +925,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unknown["result"]["isError"], true);
+
+        let bad_req = handle_message(&mut session, &json!({"jsonrpc": "2.0", "id": 5})).unwrap();
+        assert_eq!(bad_req["error"]["code"], -32600);
+
+        let bad_args = handle_message(
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "search_files", "arguments": "bad" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_args["error"]["code"], -32602);
+
+        let unc_scan = handle_message(
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "scan_path", "arguments": { "root": "//192.0.2.10/share", "use_cache": false } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(unc_scan["result"]["isError"], true);
+
+        let empty_left = handle_message(
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "app_leftovers", "arguments": { "app_name": "   " } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(empty_left["result"]["isError"], true);
     }
 }

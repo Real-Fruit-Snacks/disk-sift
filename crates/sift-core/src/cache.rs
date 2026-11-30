@@ -297,15 +297,14 @@ pub fn read_scan_meta(path: &Path, id: String) -> std::io::Result<SnapshotMeta> 
     r.read_exact(&mut root_b)?;
     let root = String::from_utf8_lossy(&root_b).into_owned();
     let count = read_u32(&mut r)?;
-    let allocated = if count > 0 {
-        let _parent = read_u32(&mut r)?;
-        let _first_child = read_u32(&mut r)?;
-        let _child_count = read_u32(&mut r)?;
-        let _size = read_u64(&mut r)?;
-        read_u64(&mut r)?
-    } else {
-        0
-    };
+    if count == 0 {
+        return Err(invalid_data("corrupt zero node count in scan cache"));
+    }
+    let _parent = read_u32(&mut r)?;
+    let _first_child = read_u32(&mut r)?;
+    let _child_count = read_u32(&mut r)?;
+    let _size = read_u64(&mut r)?;
+    let allocated = read_u64(&mut r)?;
     Ok(SnapshotMeta {
         id,
         root,

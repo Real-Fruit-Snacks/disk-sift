@@ -413,6 +413,11 @@ fn epic_games_apps(out: &mut Vec<App>) {
             .and_then(|s| s.as_str())
             .unwrap_or(&name)
             .to_string();
+        if let Some(main_game) = v.get("MainGameAppName").and_then(|s| s.as_str()) {
+            if !main_game.is_empty() && !main_game.eq_ignore_ascii_case(&app_name) {
+                continue;
+            }
+        }
         let loc = v
             .get("InstallLocation")
             .and_then(|s| s.as_str())
@@ -428,8 +433,15 @@ fn epic_games_apps(out: &mut Vec<App>) {
             .get("LaunchExecutable")
             .and_then(|s| s.as_str())
             .and_then(|exe| {
-                loc.as_ref()
-                    .map(|l| format!("{l}\\{}", exe.replace('/', "\\")))
+                let rel = exe.trim().replace('/', "\\");
+                if rel.is_empty()
+                    || rel.starts_with('\\')
+                    || rel.contains(':')
+                    || rel.split('\\').any(|seg| seg == "..")
+                {
+                    return None;
+                }
+                loc.as_ref().map(|l| format!("{l}\\{rel}"))
             })
             .filter(|p| Path::new(p).is_file());
         out.push(App {
@@ -767,9 +779,22 @@ pub fn installed_apps() -> Vec<App> {
     let mut game_extras = Vec::new();
     epic_games_apps(&mut game_extras);
     gog_games_apps(&mut game_extras);
-    let existing_names: HashSet<String> = apps.iter().map(|a| a.name.to_lowercase()).collect();
     for g in game_extras {
-        if !existing_names.contains(&g.name.to_lowercase()) {
+        if let Some(existing) = apps
+            .iter_mut()
+            .find(|a| a.name.eq_ignore_ascii_case(&g.name))
+        {
+            existing.is_game = true;
+            if existing.source == "Desktop" {
+                existing.source = g.source;
+            }
+            if existing.install_location.is_none() {
+                existing.install_location = g.install_location;
+            }
+            if existing.icon.is_none() {
+                existing.icon = g.icon;
+            }
+        } else {
             apps.push(g);
         }
     }

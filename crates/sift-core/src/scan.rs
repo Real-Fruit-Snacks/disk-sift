@@ -142,6 +142,35 @@ pub fn normalize_root(root: &str) -> String {
     r
 }
 
+/// Validates that `raw` refers to a non-empty local (non-UNC, non-device,
+/// non-remote) drive or folder path, returning its normalized root.
+pub fn validate_local_scan_root(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("path must not be empty or contain NUL".into());
+    }
+    let slashed = trimmed.replace('/', "\\");
+    if slashed.starts_with(r"\\") {
+        return Err("UNC and device paths are not allowed".into());
+    }
+    let norm = normalize_root(&slashed);
+    let b = norm.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return Err("only local drive or folder paths are allowed".into());
+    }
+    let drive_root: Vec<u16> = format!("{}:\\", (b[0] as char).to_ascii_uppercase())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dtype =
+        unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(drive_root.as_ptr()) };
+    // Reject DRIVE_UNKNOWN (0), DRIVE_NO_ROOT_DIR (1), and DRIVE_REMOTE (4).
+    if matches!(dtype, 0 | 1 | 4) {
+        return Err("only local (non-network) drives are allowed".into());
+    }
+    Ok(norm)
+}
+
 fn join(parent: &str, name: &str) -> String {
     let mut s = String::with_capacity(parent.len() + name.len() + 1);
     s.push_str(parent);
@@ -405,6 +434,11 @@ mod tests {
         assert_eq!(normalize_root("C:\\Users\\"), "C:\\Users");
         assert_eq!(normalize_root(r"C:\Users\a\..\b\."), r"C:\Users\b");
         assert!(!normalize_root("..").contains(r"\.."));
+        assert!(validate_local_scan_root("//192.0.2.10/share").is_err());
+        assert!(validate_local_scan_root(r"/\192.0.2.10/share").is_err());
+        assert!(validate_local_scan_root(r"//./GLOBALROOT/Device").is_err());
+        assert!(validate_local_scan_root("").is_err());
+        assert!(validate_local_scan_root(r"C:\").is_ok());
     }
 
     #[test]

@@ -1148,6 +1148,14 @@ async fn diff_snapshots(
         let state = app.state::<AppState>();
         let scan = state.scan.read().unwrap();
         let data = scan.as_ref().ok_or("no active scan to compare against")?;
+        if !sift_core::scan::normalize_root(&before_res.root)
+            .eq_ignore_ascii_case(&sift_core::scan::normalize_root(&data.result.root))
+        {
+            return Err(format!(
+                "cannot compare snapshots from different roots ({} vs {})",
+                before_res.root, data.result.root
+            ));
+        }
         let after_ts = data.saved_at.unwrap_or_else(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1171,7 +1179,11 @@ async fn diff_snapshots(
 
 /// RFC 4180 CSV cell escaping with spreadsheet formula-injection neutralization.
 fn csv_cell(raw: &str) -> String {
-    let safe = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    let starts_formula = raw.starts_with(['\n', '\t', '\r'])
+        || raw
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .starts_with(['=', '+', '-', '@']);
+    let safe = if starts_formula {
         format!("'{raw}")
     } else {
         raw.to_string()
@@ -1191,6 +1203,20 @@ async fn export_report(
     folder_id: Option<u32>,
     query: Option<String>,
 ) -> Result<Option<String>, String> {
+    // Validate kind and required scan state before opening the native Save dialog.
+    match kind.as_str() {
+        "folder" | "files" | "suggestions" => {
+            let state = app.state::<AppState>();
+            let scan = state.scan.read().unwrap();
+            let data = scan.as_ref().ok_or("no scan yet")?;
+            if kind == "folder" && folder_id.unwrap_or(0) as usize >= data.result.tree.nodes.len() {
+                return Err("unknown folder".into());
+            }
+        }
+        "apps" => {}
+        other => return Err(format!("unsupported export kind: {other}")),
+    }
+
     let is_json = format.eq_ignore_ascii_case("json");
     let ext = if is_json { "json" } else { "csv" };
     let default_name = format!("disk-sift-{kind}.{ext}");
@@ -1260,24 +1286,42 @@ async fn export_report(
                 let data = scan.as_ref().ok_or("no scan yet")?;
                 let tree = &data.result.tree;
                 let q = query.unwrap_or_default().trim().to_ascii_lowercase();
-                let rows: Vec<serde_json::Value> = tree
-                    .top_files(5000)
+                let matched_rows: Vec<(u32, String)> = if q.is_empty() {
+                    tree.top_files(5000)
+                        .into_iter()
+                        .filter(|&i| tree.get(i).alloc > 0)
+                        .map(|i| (i, tree.path(i)))
+                        .collect()
+                } else {
+                    let mut v: Vec<(u32, String)> = (1..tree.nodes.len() as u32)
+                        .filter_map(|i| {
+                            let n = tree.get(i);
+                            if n.is_dir() || n.is_deleted() || n.alloc == 0 {
+                                return None;
+                            }
+                            let p = tree.path(i);
+                            p.to_ascii_lowercase().contains(&q).then_some((i, p))
+                        })
+                        .collect();
+                    if v.len() > 5000 {
+                        v.select_nth_unstable_by(5000, |a, b| {
+                            tree.get(b.0).alloc.cmp(&tree.get(a.0).alloc)
+                        });
+                        v.truncate(5000);
+                    }
+                    v.sort_unstable_by_key(|a| std::cmp::Reverse(tree.get(a.0).alloc));
+                    v
+                };
+                let rows: Vec<serde_json::Value> = matched_rows
                     .into_iter()
-                    .filter_map(|i| {
+                    .map(|(i, p)| {
                         let n = tree.get(i);
-                        if n.alloc == 0 {
-                            return None;
-                        }
-                        let p = tree.path(i);
-                        if !q.is_empty() && !p.to_ascii_lowercase().contains(&q) {
-                            return None;
-                        }
-                        Some(serde_json::json!({
+                        serde_json::json!({
                             "name": &*n.name,
                             "path": p,
                             "allocated_bytes": n.alloc,
                             "modified_unix": sift_core::ntdir::filetime_to_unix(n.modified),
-                        }))
+                        })
                     })
                     .collect();
                 if is_json {
@@ -1408,11 +1452,7 @@ fn parse_initial_scan_arg() -> Option<String> {
     while let Some(a) = args.next() {
         if a == "--scan" {
             let target = args.next()?;
-            let trimmed = target.trim().trim_matches('"');
-            if !trimmed.is_empty() && !trimmed.contains('\0') && !trimmed.starts_with(r"\\") {
-                return Some(trimmed.to_string());
-            }
-            return None;
+            return sift_core::scan::validate_local_scan_root(&target).ok();
         }
     }
     None
@@ -1668,5 +1708,7 @@ mod tests {
         assert_eq!(csv_cell("+1+1"), "'+1+1");
         assert_eq!(csv_cell("-2+3"), "'-2+3");
         assert_eq!(csv_cell("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(csv_cell(" =1+1"), "' =1+1");
+        assert_eq!(csv_cell("\n=1+1"), "\"'\n=1+1\"");
     }
 }

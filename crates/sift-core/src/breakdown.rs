@@ -70,9 +70,8 @@ pub struct BreakdownReport {
 /// canonical category IDs.
 pub fn classify_ext(ext: &str) -> &'static str {
     match ext {
-        "mp4" | "mkv" | "mov" | "avi" | "wmv" | "m4v" | "webm" | "ts" | "flv" | "mpg" | "mpeg" => {
-            "videos"
-        }
+        "mp4" | "mkv" | "mov" | "avi" | "wmv" | "m4v" | "webm" | "mts" | "m2ts" | "flv" | "mpg"
+        | "mpeg" => "videos",
         "vhdx" | "vhd" | "iso" | "img" | "vmdk" | "qcow2" | "wim" | "esd" | "ova" | "vdi" => {
             "vm_images"
         }

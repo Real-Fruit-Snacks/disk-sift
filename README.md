@@ -20,8 +20,8 @@ cargo build --release
 ```
 
 - **Local-first:** Runs on your machine with zero accounts, telemetry or network calls.
-- **Fast scanning and caching:** Walks a fixed drive in parallel (~19 s warm for 2.1M files without admin), switches to direct NTFS `$MFT` reading when elevated, and caches the last scan for instant reopen.
-- **Suggestions, duplicates and apps:** Ranks caches, stale build output, old large files, duplicate files (2-stage SHA-256) and unused desktop or Microsoft Store apps with real execution-based last-used dates.
+- **Fast scanning, history and diffs:** Walks a fixed drive in parallel (~19 s warm for 2.1M files without admin), switches to direct NTFS `$MFT` reading when elevated, caches snapshots for instant reopen, and compares snapshots to show what grew.
+- **Search, breakdown, duplicates and apps:** Instant `Ctrl+K` drive-wide search, file-type breakdown, 2-stage SHA-256 duplicates, ranked cleanup rules (including WSL2, Docker, and model caches), desktop/Store/game libraries, CSV/JSON export, and a strictly read-only `disk-sift-cli mcp` stdio server.
 - **Nothing changes without asking:** Every removal names its exact target in a confirmation dialog. After uninstalling an app, disk-sift prompts before touching any leftover `AppData` folders.
 - **Platforms:** Windows 10 and 11, x64, with the WebView2 runtime (included in Windows 11).
 

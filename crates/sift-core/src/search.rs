@@ -1,12 +1,15 @@
 //! Instant drive-wide search over a scanned in-memory [`Tree`].
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::breakdown::classify_ext;
 use crate::ntdir::filetime_to_unix;
-use crate::tree::{Tree, FLAG_CLOUD, FLAG_LINK};
+use crate::tree::{Tree, FLAG_CLOUD, FLAG_LINK, NO_PARENT};
 
 const DAY: i64 = 86_400;
+const MAX_QUERY_CHARS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -55,15 +58,15 @@ pub struct SearchReport {
     pub items: Vec<SearchHit>,
 }
 
-/// Simple case-insensitive glob matching supporting `*` and `?`.
-fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+/// Unicode-safe glob matching supporting `*` and `?` over scalar chars.
+fn glob_match(pattern: &[char], text: &[char]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
     while ti < text.len() {
-        if pi < pattern.len() && (pattern[pi] == b'?' || pattern[pi] == text[ti]) {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
             pi += 1;
             ti += 1;
-        } else if pi < pattern.len() && pattern[pi] == b'*' {
+        } else if pi < pattern.len() && pattern[pi] == '*' {
             star_p = Some(pi);
             pi += 1;
             star_t = ti;
@@ -75,22 +78,36 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
             return false;
         }
     }
-    while pi < pattern.len() && pattern[pi] == b'*' {
+    while pi < pattern.len() && pattern[pi] == '*' {
         pi += 1;
     }
     pi == pattern.len()
 }
 
+fn fold_case(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_lowercase()
+    }
+}
+
 /// Searches all non-deleted nodes in `tree` and returns the largest `limit`
 /// matching items (default 200, max 1000).
 pub fn search_tree(tree: &Tree, q: &SearchQuery, now_unix: i64) -> SearchReport {
-    let raw_q = q.query.trim().to_ascii_lowercase();
+    let trimmed_q: String = q.query.trim().chars().take(MAX_QUERY_CHARS).collect();
+    let raw_q = fold_case(&trimmed_q);
     let use_glob = raw_q.contains('*') || raw_q.contains('?');
     let match_full_path = raw_q.contains('\\') || raw_q.contains('/');
     let q_norm = if match_full_path {
         raw_q.replace('/', "\\")
     } else {
         raw_q
+    };
+    let q_chars: Vec<char> = if use_glob {
+        q_norm.chars().collect()
+    } else {
+        Vec::new()
     };
     let ext_filter = q
         .ext
@@ -107,6 +124,7 @@ pub fn search_tree(tree: &Tree, q: &SearchQuery, now_unix: i64) -> SearchReport 
     let limit = q.limit.unwrap_or(200).clamp(1, 1000);
 
     let mut matched: Vec<u32> = Vec::new();
+    let mut matched_dirs: HashSet<u32> = HashSet::new();
     let mut total_bytes = 0u64;
 
     for i in 1..tree.nodes.len() as u32 {
@@ -148,12 +166,13 @@ pub fn search_tree(tree: &Tree, q: &SearchQuery, now_unix: i64) -> SearchReport 
         }
         if !q_norm.is_empty() {
             let hay = if match_full_path {
-                tree.path(i).to_ascii_lowercase()
+                fold_case(&tree.path(i))
             } else {
-                n.name.to_ascii_lowercase()
+                fold_case(&n.name)
             };
             let ok = if use_glob {
-                glob_match(q_norm.as_bytes(), hay.as_bytes())
+                let hay_chars: Vec<char> = hay.chars().collect();
+                glob_match(&q_chars, &hay_chars)
             } else {
                 hay.contains(&q_norm)
             };
@@ -162,8 +181,24 @@ pub fn search_tree(tree: &Tree, q: &SearchQuery, now_unix: i64) -> SearchReport 
             }
         }
         matched.push(i);
-        if !n.is_dir() || q.kind == SearchKind::Dirs {
+        let mut ancestor_counted = false;
+        if !matched_dirs.is_empty() {
+            let mut p = n.parent;
+            let mut steps = 0usize;
+            while p != NO_PARENT && steps < tree.nodes.len() {
+                if matched_dirs.contains(&p) {
+                    ancestor_counted = true;
+                    break;
+                }
+                p = tree.get(p).parent;
+                steps += 1;
+            }
+        }
+        if !ancestor_counted {
             total_bytes = total_bytes.saturating_add(n.alloc);
+        }
+        if n.is_dir() {
+            matched_dirs.insert(i);
         }
     }
 
@@ -277,5 +312,80 @@ mod tests {
         );
         assert_eq!(r2.total_matches, 1);
         assert_eq!(r2.items[0].name, "ext4.vhdx");
+
+        // Unicode glob `?` matches 1 scalar char; folder totals count once without double-counting.
+        let nested = Tree {
+            nodes: vec![
+                Node {
+                    name: r"C:\".into(),
+                    parent: NO_PARENT,
+                    first_child: 1,
+                    child_count: 1,
+                    alloc: 500,
+                    size: 500,
+                    files: 1,
+                    modified: new_ft,
+                    accessed: new_ft,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "node_modules".into(),
+                    parent: 0,
+                    first_child: 2,
+                    child_count: 1,
+                    alloc: 500,
+                    size: 500,
+                    files: 1,
+                    modified: new_ft,
+                    accessed: new_ft,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "node_modules".into(),
+                    parent: 1,
+                    first_child: 3,
+                    child_count: 1,
+                    alloc: 500,
+                    size: 500,
+                    files: 1,
+                    modified: new_ft,
+                    accessed: new_ft,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "café.mp4".into(),
+                    parent: 2,
+                    first_child: 0,
+                    child_count: 0,
+                    alloc: 500,
+                    size: 500,
+                    files: 0,
+                    modified: new_ft,
+                    accessed: new_ft,
+                    flags: 0,
+                },
+            ],
+        };
+        let nm = search_tree(
+            &nested,
+            &SearchQuery {
+                query: "node_modules".into(),
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(nm.total_matches, 2);
+        assert_eq!(nm.total_bytes, 500);
+
+        let uni = search_tree(
+            &nested,
+            &SearchQuery {
+                query: "caf?.mp4".into(),
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(uni.total_matches, 1);
+        assert_eq!(uni.items[0].name, "café.mp4");
     }
 }

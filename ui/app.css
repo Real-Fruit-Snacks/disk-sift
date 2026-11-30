@@ -217,7 +217,8 @@ td .acts { display: flex; gap: 0.2rem; justify-content: end; align-items: center
   all: unset; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 0.6rem;
   padding: 0.42rem 0.55rem; border-radius: 4px; font-size: 0.82rem; color: var(--rfs-text);
 }
-.map-menu button:hover, .map-menu button:focus-visible { background: color-mix(in oklab, var(--rfs-steel) 22%, transparent); outline: none; }
+.map-menu button:hover { background: color-mix(in oklab, var(--rfs-steel) 22%, transparent); }
+.map-menu button:focus-visible { background: color-mix(in oklab, var(--rfs-steel) 22%, transparent); outline: 2px solid var(--rfs-focus); outline-offset: -2px; }
 .map-menu button.is-fault { color: var(--rfs-fault); }
 
 /* ---- File-type breakdown ---- */
@@ -231,6 +232,7 @@ td .acts { display: flex; gap: 0.2rem; justify-content: end; align-items: center
   transition: opacity var(--rfs-dur-fast) var(--rfs-ease);
 }
 .breakdown-bar > button:hover { opacity: 0.82; }
+.breakdown-bar > button:focus-visible { outline: 2px solid var(--rfs-focus); outline-offset: -2px; }
 .breakdown-legend { display: flex; flex-wrap: wrap; gap: 0.45rem; }
 .cat-pill {
   all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 0.45rem;
@@ -238,7 +240,8 @@ td .acts { display: flex; gap: 0.2rem; justify-content: end; align-items: center
   border: 1px solid var(--rfs-line); background: var(--rfs-surface);
   font-size: 0.78rem; color: var(--rfs-text);
 }
-.cat-pill:hover, .cat-pill:focus-visible { border-color: var(--rfs-steel-ink); outline: none; }
+.cat-pill:hover { border-color: var(--rfs-steel-ink); }
+.cat-pill:focus-visible { border-color: var(--rfs-steel-ink); outline: 2px solid var(--rfs-focus); outline-offset: 2px; }
 .cat-dot { inline-size: 8px; block-size: 8px; border-radius: 2px; flex: none; }
 
 /* ---- Changes / Diff ---- */

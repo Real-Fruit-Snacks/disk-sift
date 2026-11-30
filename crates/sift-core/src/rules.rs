@@ -258,7 +258,7 @@ fn wsl_distros() -> Vec<(String, String)> {
             .unwrap_or(base.trim())
             .trim_end_matches('\\')
             .to_ascii_lowercase();
-        if !name.trim().is_empty() && !clean_base.is_empty() {
+        if !name.trim().is_empty() && clean_base.len() > 3 {
             out.push((clean_base, name.trim().to_string()));
         }
     }
@@ -556,7 +556,11 @@ impl Builder<'_> {
             let distro = self
                 .wsl
                 .iter()
-                .find(|(base, _)| lower_path.starts_with(base))
+                .find(|(base, _)| {
+                    lower_path.len() > base.len()
+                        && lower_path.starts_with(base.as_str())
+                        && lower_path.as_bytes()[base.len()] == b'\\'
+                })
                 .map(|(_, name)| name.as_str());
             let is_wsl = distro.is_some()
                 || lower_path.contains("wsl")
@@ -753,14 +757,16 @@ pub fn suggest(
         });
     }
 
-    // Drop suggestions nested inside another destructive suggestion's folder.
+    // Drop suggestions nested inside another destructive or review-root folder
+    // (such as .ollama\models or .cache\huggingface) to prevent double counting
+    // and avoid offering raw internal blobs for deletion.
     let mut paths: Vec<String> = out
         .iter()
         .filter(|s| {
             matches!(
                 s.action,
                 Action::ClearContents { .. } | Action::Recycle { .. } | Action::Uninstall { .. }
-            )
+            ) || s.id.starts_with("review:")
         })
         .filter_map(|s| s.path.as_ref().map(|p| p.to_ascii_lowercase() + "\\"))
         .collect();

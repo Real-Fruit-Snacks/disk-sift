@@ -2,6 +2,16 @@
 
 All notable changes to disk-sift. Versions follow SemVer; tags are `vX.Y.Z`.
 
+## 0.2.0
+
+### New Features
+- **Snapshot History & Growth Diffs (`Changes` tab, `disk-sift-cli history` / `diff`):** Keeps a rolling history of up to 8 saved scan snapshots per drive/folder and compares any earlier snapshot against the active scan, attributing growth and shrinkage to the actual folders and root files that changed.
+- **Instant Drive-Wide Search (`Ctrl+K`, `disk-sift-cli search`):** Searches the full in-memory scan tree in milliseconds by substring, Unicode-safe glob (`*` / `?`), file extension, category, minimum size, age, and file/folder kind.
+- **File-Type Category Breakdown (`Overview`, `disk-sift-cli breakdown`):** Single-pass breakdown bar across 8 file categories (`Videos`, `Disk images & VMs`, `Models & data`, `Games & assets`, `Archives & installers`, `Photos & audio`, `Code, docs & logs`, `Other`) plus a stale large-file (`>= 100 MB`, `>= 180 days`) quick filter.
+- **Read-Only MCP Server (`disk-sift-cli mcp`):** Zero-dependency JSON-RPC 2.0 Model Context Protocol server over stdio exposing 11 strictly read-only inspection tools (`list_drives`, `scan_status`, `scan_path`, `list_folder`, `search_files`, `file_breakdown`, `get_suggestions`, `find_duplicates`, `list_apps`, `app_leftovers`, `diff_snapshots`) with zero destructive tools.
+- **Modern Space-Hog Rules & Game Libraries:** Added review-only detection for Hugging Face, Ollama, LM Studio, PyTorch, Conda/Mamba, Rustup toolchains, Docker Desktop WSL, and JetBrains caches; WSL2 `Lxss` registry distro naming for `ext4.vhdx` files; and Steam, Epic Games, GOG, Xbox, and Battle.net game library categorization (`Games` filter on Apps).
+- **Treemap Context Menu, Report Exports & Explorer Integration:** Added a right-click context menu on treemap tiles (Open, Copy, Show in Explorer, Recycle with confirmation), CSV/JSON report export with spreadsheet formula-injection neutralization, an optional per-user Windows Explorer right-click menu toggle (`Scan with disk-sift` via `--scan`), and a Winget 1.6 manifest generator (`tools/make-winget.py`).
+
 ## 0.1.1
 
 ### Security & Safety

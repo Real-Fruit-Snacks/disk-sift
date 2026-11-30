@@ -74,10 +74,10 @@ enum Command {
         #[arg(long)]
         older_than_days: Option<i64>,
         /// Match files only.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dirs_only")]
         files_only: bool,
         /// Match folders only.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "files_only")]
         dirs_only: bool,
         /// Maximum results to show.
         #[arg(long, default_value_t = 30)]
@@ -393,6 +393,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 sift_core::cache::load_snapshot(&prev.id)
                     .ok_or("could not load previous snapshot")?
             };
+            if !sift_core::scan::normalize_root(&before_res.root)
+                .eq_ignore_ascii_case(&sift_core::scan::normalize_root(&after_res.root))
+            {
+                return Err(format!(
+                    "cannot diff snapshots from different roots ({} vs {})",
+                    before_res.root, after_res.root
+                ));
+            }
             let rep = sift_core::diff::diff_trees(
                 &after_res.root,
                 &before_res.tree,
@@ -616,7 +624,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 ));
             }
             if save && !r.cancelled {
-                let _ = sift_core::cache::save_latest(&r);
+                sift_core::cache::save_latest(&r)
+                    .map_err(|e| format!("could not save scan snapshot: {e}"))?;
             }
             let t = &r.tree;
             let files: Vec<_> = t

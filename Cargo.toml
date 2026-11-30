@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/sift-core", "crates/sift-cli", "app"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 authors = ["Real-Fruit-Snacks"]
 license = "MIT"
 edition = "2021"

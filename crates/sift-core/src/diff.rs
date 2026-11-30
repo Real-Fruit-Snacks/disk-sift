@@ -33,16 +33,24 @@ pub struct DiffReport {
     pub shrunk: Vec<DiffEntry>,
 }
 
-fn dir_map(tree: &Tree) -> HashMap<String, (String, u64, u32)> {
+fn tracked_map(tree: &Tree) -> HashMap<String, (String, u64, u32, bool)> {
     let mut map = HashMap::new();
     for i in 1..tree.nodes.len() as u32 {
         let n = tree.get(i);
-        if !n.is_dir() || n.is_deleted() {
+        if n.is_deleted() {
+            continue;
+        }
+        // Track all directories plus direct root-level files (e.g. hiberfil.sys).
+        if !n.is_dir() && n.parent != 0 {
             continue;
         }
         let path = tree.path(i);
-        let key = path.to_ascii_lowercase();
-        map.insert(key, (path, n.alloc, n.files));
+        let key = if path.is_ascii() {
+            path.to_ascii_lowercase()
+        } else {
+            path.to_lowercase()
+        };
+        map.insert(key, (path, n.alloc, n.files, n.is_dir()));
     }
     map
 }
@@ -77,8 +85,8 @@ pub fn diff_trees(
     let before_files = b_root.map(|n| n.files as u64).unwrap_or(0);
     let after_files = a_root.map(|n| n.files as u64).unwrap_or(0);
 
-    let b_dirs = dir_map(before);
-    let a_dirs = dir_map(after);
+    let b_dirs = tracked_map(before);
+    let a_dirs = tracked_map(after);
 
     let mut all_keys: HashSet<String> = HashSet::with_capacity(b_dirs.len() + a_dirs.len());
     all_keys.extend(b_dirs.keys().cloned());
@@ -86,14 +94,14 @@ pub fn diff_trees(
 
     let mut deltas: HashMap<String, DiffEntry> = HashMap::with_capacity(all_keys.len());
     for key in all_keys {
-        let (b_path, b_alloc, b_files) = b_dirs
+        let (b_path, b_alloc, b_files, b_dir) = b_dirs
             .get(&key)
-            .map(|(p, a, f)| (Some(p.as_str()), *a, *f))
-            .unwrap_or((None, 0, 0));
-        let (a_path, a_alloc, a_files) = a_dirs
+            .map(|(p, a, f, d)| (Some(p.as_str()), *a, *f, *d))
+            .unwrap_or((None, 0, 0, false));
+        let (a_path, a_alloc, a_files, a_dir) = a_dirs
             .get(&key)
-            .map(|(p, a, f)| (Some(p.as_str()), *a, *f))
-            .unwrap_or((None, 0, 0));
+            .map(|(p, a, f, d)| (Some(p.as_str()), *a, *f, *d))
+            .unwrap_or((None, 0, 0, false));
         let delta =
             (a_alloc as i128 - b_alloc as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         if delta.unsigned_abs() < min_delta_bytes {
@@ -110,7 +118,7 @@ pub fn diff_trees(
                 before_files: b_files,
                 after_files: a_files,
                 delta_files: a_files as i64 - b_files as i64,
-                is_dir: true,
+                is_dir: a_dir || b_dir,
             },
         );
     }

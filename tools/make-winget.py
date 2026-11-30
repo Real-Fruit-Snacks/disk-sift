@@ -6,9 +6,11 @@ Usage:
 """
 
 import argparse
+import re
 from pathlib import Path
 
 PACKAGE_ID = "Real-Fruit-Snacks.disk-sift"
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 
 
 def main() -> None:
@@ -18,7 +20,9 @@ def main() -> None:
     parser.add_argument("--out", default="packaging/winget", help="Output directory")
     args = parser.parse_args()
 
-    ver = args.version.lstrip("v")
+    ver = args.version.strip().removeprefix("v")
+    if not SEMVER_RE.fullmatch(ver) or ".." in ver:
+        raise SystemExit("error: --version must be a valid SemVer string (e.g. 0.2.0)")
     sha = args.sha256.strip().upper()
     if len(sha) != 64 or any(c not in "0123456789ABCDEF" for c in sha):
         raise SystemExit("error: --sha256 must be a 64-character hex digest")

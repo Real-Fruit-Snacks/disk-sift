@@ -99,7 +99,9 @@ function toast(kind, message) {
   close.onclick = () => removeToast(t);
   t.append(msg, close);
   region.append(t);
-  if (!region.matches(":popover-open")) region.showPopover();
+  // Re-promote toast popover above any currently open modal <dialog>.
+  if (region.matches(":popover-open")) region.hidePopover();
+  region.showPopover();
   setTimeout(() => removeToast(t), kind === "fail" ? 10000 : 5500);
 }
 
@@ -829,6 +831,9 @@ function hideMapMenu() {
 document.addEventListener("click", (e) => {
   if (!e.target.closest("#map-menu")) hideMapMenu();
 });
+document.addEventListener("contextmenu", (e) => {
+  if (!e.target.closest(".treemap, #map-menu")) hideMapMenu();
+});
 $("#page-scroll").addEventListener("scroll", hideMapMenu, { passive: true });
 window.addEventListener("blur", hideMapMenu);
 
@@ -883,8 +888,31 @@ function wireMap(canvas, getRects, getBasePath) {
     const y = Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 10);
     menu.style.left = `${Math.max(8, x)}px`;
     menu.style.top = `${Math.max(8, y)}px`;
+    const firstBtn = menu.querySelector('button[role="menuitem"]');
+    if (firstBtn) firstBtn.focus();
   });
 }
+$("#map-menu").addEventListener("keydown", (e) => {
+  const items = [...$("#map-menu").querySelectorAll('button[role="menuitem"]')];
+  if (!items.length) return;
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    items[(idx + 1) % items.length].focus();
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    items[(idx - 1 + items.length) % items.length].focus();
+  } else if (e.key === "Home") {
+    e.preventDefault();
+    items[0].focus();
+  } else if (e.key === "End") {
+    e.preventDefault();
+    items[items.length - 1].focus();
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    hideMapMenu();
+  }
+});
 $("#map-menu").addEventListener("click", (e) => {
   const openBtn = e.target.closest("[data-map-open]");
   if (openBtn) {
@@ -1065,16 +1093,21 @@ let leftoverSession = 0;
 const leftoverSelected = new Set();
 const pendingLeftovers = [];
 
+function anyModalOpen() {
+  return Boolean(document.querySelector("dialog[open]"));
+}
+
 function drainPendingLeftovers() {
-  const dlg = $("#leftovers-dlg");
-  if (dlg.open || $("#confirm").open || pendingLeftovers.length === 0) return;
+  if (anyModalOpen() || pendingLeftovers.length === 0) return;
   const next = pendingLeftovers.shift();
   openLeftoversPrompt(next);
 }
 
-$("#leftovers-dlg").addEventListener("close", () => {
-  setTimeout(drainPendingLeftovers, 50);
-});
+for (const dlgId of ["#leftovers-dlg", "#confirm", "#search-dlg", "#settings-dlg", "#elevate-dlg"]) {
+  $(dlgId).addEventListener("close", () => {
+    setTimeout(drainPendingLeftovers, 50);
+  });
+}
 
 function syncLeftoverButtons() {
   const chosen = leftoverItems.filter((it) => it.can_recycle && leftoverSelected.has(it.path));
@@ -1228,7 +1261,7 @@ listen("uninstall-finished", async ({ payload: ev }) => {
   if (!ev.still_installed) {
     if (ev.leftovers && ev.leftovers.length > 0) {
       const prompt = { name: ev.app_name, items: ev.leftovers, postUninstall: true };
-      if ($("#leftovers-dlg").open || $("#confirm").open) {
+      if (anyModalOpen()) {
         pendingLeftovers.push(prompt);
       } else {
         openLeftoversPrompt(prompt);
@@ -1311,7 +1344,7 @@ async function loadBreakdown() {
     if (!rep || !rep.categories || !rep.categories.length) { sec.hidden = true; return; }
     sec.hidden = false;
     $("#breakdown-bar").innerHTML = rep.categories
-      .map((c) => `<button type="button" style="flex:${Math.max(c.share_pct, 0.5).toFixed(2)};background:${CAT_COLORS[c.id] || CAT_COLORS.other}" data-open-cat="${esc(c.id)}" title="${esc(c.label)}: ${bytes(c.bytes)} (${c.share_pct.toFixed(1)}%)"></button>`)
+      .map((c) => `<button type="button" tabindex="-1" aria-hidden="true" style="flex:${Math.max(c.share_pct, 0.5).toFixed(2)};background:${CAT_COLORS[c.id] || CAT_COLORS.other}" data-open-cat="${esc(c.id)}" title="${esc(c.label)}: ${bytes(c.bytes)} (${c.share_pct.toFixed(1)}%)"></button>`)
       .join("");
     $("#breakdown-legend").innerHTML = rep.categories
       .map((c) => `<button type="button" class="cat-pill" data-open-cat="${esc(c.id)}">
@@ -1360,9 +1393,8 @@ async function loadSnapshots() {
     const snaps = await invoke("list_snapshots", { root: state.summary.root });
     const currentTs = state.summary.saved_at || 0;
     const earlier = snaps.filter((s) => !currentTs || s.saved_at < currentTs);
-    const list = earlier.length ? earlier : snaps;
     sel.replaceChildren(
-      ...list.map((s) => {
+      ...earlier.map((s) => {
         const o = document.createElement("option");
         o.value = s.id;
         const dt = new Date(s.saved_at * 1000).toLocaleString();
@@ -1370,9 +1402,10 @@ async function loadSnapshots() {
         return o;
       }),
     );
-    $("#diff-run-btn").disabled = list.length === 0;
+    $("#diff-run-btn").disabled = earlier.length === 0;
     if (earlier.length === 0) {
-      body.innerHTML = `<div class="rfs-state-box is-empty">${badge("steel", "ready", "1 snapshot saved")}<p>Run another scan of <span class="mono">${esc(state.summary.root)}</span> later to see exactly which folders grew or shrank.</p></div>`;
+      const countLabel = snaps.length === 0 ? "0 snapshots saved" : "1 snapshot saved";
+      body.innerHTML = `<div class="rfs-state-box is-empty">${badge("steel", "ready", countLabel)}<p>Run another full scan of <span class="mono">${esc(state.summary.root)}</span> later to see exactly which folders grew or shrank.</p></div>`;
       return;
     }
     await runDiff();
@@ -1397,8 +1430,8 @@ async function runDiff() {
         <span class="mute mono">now ${bytes(entry.after_bytes)}</span>
         <div class="acts">
           <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-jump="${esc(entry.path)}" title="View in Folders" aria-label="View ${esc(entry.path)} in Folders">${icon("search", "rfs-icon-sm")}</button>
-          <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-copy="${esc(entry.path)}" title="Copy path" aria-label="Copy path">${icon("copy", "rfs-icon-sm")}</button>
-          <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(entry.path)}" title="Show in Explorer" aria-label="Show in Explorer">${icon("folder", "rfs-icon-sm")}</button>
+          <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-copy="${esc(entry.path)}" title="Copy path" aria-label="Copy path of ${esc(entry.path)}">${icon("copy", "rfs-icon-sm")}</button>
+          <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(entry.path)}" title="Show in Explorer" aria-label="Show ${esc(entry.path)} in Explorer">${icon("folder", "rfs-icon-sm")}</button>
         </div>
       </div>`;
     };
@@ -1478,8 +1511,8 @@ async function runSearch() {
             <td class="mute">${ago(h.modified)}</td>
             <td><div class="acts">
               <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-jump="${esc(h.path)}" title="View in Folders" aria-label="View ${esc(h.name)} in Folders">${icon("search", "rfs-icon-sm")}</button>
-              <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-copy="${esc(h.path)}" title="Copy path" aria-label="Copy path">${icon("copy", "rfs-icon-sm")}</button>
-              <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(h.path)}" title="Show in Explorer" aria-label="Show in Explorer">${icon("folder", "rfs-icon-sm")}</button>
+              <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-copy="${esc(h.path)}" title="Copy path" aria-label="Copy path of ${esc(h.name)}">${icon("copy", "rfs-icon-sm")}</button>
+              <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(h.path)}" title="Show in Explorer" aria-label="Show ${esc(h.name)} in Explorer">${icon("folder", "rfs-icon-sm")}</button>
               <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-recycle="${esc(h.path)}" data-name="${esc(h.name)}" data-size="${bytes(h.allocated)}" title="Move to Recycle Bin" aria-label="Move ${esc(h.name)} to the Recycle Bin">${icon("trash", "rfs-icon-sm rfs-icon-fail")}</button>
             </div></td></tr>`;
         }).join("")
@@ -1541,31 +1574,46 @@ $("#shell-menu-toggle").addEventListener("click", async () => {
 });
 $("#copy-mcp-btn").addEventListener("click", () => copyText($("#mcp-cmd-text").textContent));
 
+function hasBlockingModal() {
+  return ["#confirm", "#leftovers-dlg", "#settings-dlg", "#elevate-dlg"].some((sel) => $(sel).open);
+}
+
 // ---------- keyboard shortcuts ----------
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") hideMapMenu();
+  if (e.key === "Escape") {
+    hideMapMenu();
+    if (e.target.matches('input[type="search"]') && e.target.value) {
+      e.preventDefault();
+      e.target.value = "";
+      e.target.dispatchEvent(new Event("input"));
+      return;
+    }
+  }
+  if (hasBlockingModal()) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
-    openSearchDialog();
-    return;
-  }
-  if (e.key === "F5") {
-    e.preventDefault();
-    if (!state.scanning) {
-      const root = state.summary?.root;
-      const isDrive = root && state.drives.some((d) => d.root.toLowerCase() === root.toLowerCase());
-      startScan(root && !isDrive ? root : undefined);
-    }
+    if (!$("#search-dlg").open) openSearchDialog();
+    else { $("#search-q").focus(); $("#search-q").select(); }
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+    if ($("#search-dlg").open) {
+      e.preventDefault();
+      $("#search-q").focus();
+      $("#search-q").select();
+      return;
+    }
     const map = { folders: "#folder-filter", files: "#file-filter", apps: "#app-filter" };
     const input = map[activeTab] && $(map[activeTab]);
     if (input) { e.preventDefault(); input.focus(); input.select(); }
     return;
   }
-  if (e.key === "Escape" && e.target.matches('input[type="search"]')) {
-    if (e.target.value) { e.target.value = ""; e.target.dispatchEvent(new Event("input")); }
+  if ($("#search-dlg").open) return;
+  if (e.key === "F5") {
+    e.preventDefault();
+    if (!state.scanning) {
+      startScan(state.summary?.root || undefined);
+    }
     return;
   }
   if ((e.key === "Backspace" || (e.altKey && e.key === "ArrowLeft")) && activeTab === "folders") {
