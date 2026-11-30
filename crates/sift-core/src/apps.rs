@@ -82,6 +82,10 @@ pub struct App {
     pub per_user: bool,
     /// True for Microsoft Store / MSIX packages.
     pub store: bool,
+    /// True when the app belongs to a detected game library (Steam, Epic, GOG, Battle.net, Xbox).
+    pub is_game: bool,
+    /// Origin label: `"Desktop"`, `"Microsoft Store"`, `"Steam"`, `"Epic Games"`, `"GOG"`, `"Xbox"`, or `"Battle.net"`.
+    pub source: &'static str,
     /// Full package name for Store apps (`Remove-AppxPackage` target).
     pub package_full_name: Option<String>,
 }
@@ -312,6 +316,8 @@ fn read_hive(
             .filter(|s| s.len() > 3 && !is_shared_dir(s))
             .or_else(|| infer_install_location(&name, icon.as_deref()));
 
+        let (source, is_game) =
+            classify_desktop_source(&sub, install_location.as_deref(), uninstall.as_deref());
         out.push(App {
             id: format!("{hive}\\{view}\\{sub}"),
             name,
@@ -332,6 +338,164 @@ fn read_hive(
             icon_index,
             per_user,
             store: false,
+            is_game,
+            source,
+            package_full_name: None,
+        });
+    }
+}
+
+fn classify_desktop_source(
+    subkey: &str,
+    install_location: Option<&str>,
+    uninstall: Option<&str>,
+) -> (&'static str, bool) {
+    if subkey.starts_with("Steam App ") {
+        return ("Steam", true);
+    }
+    let loc = install_location.unwrap_or("").to_ascii_lowercase();
+    let un = uninstall.unwrap_or("").to_ascii_lowercase();
+    if loc.contains(r"\steamapps\common\") || un.contains("steam://uninstall/") {
+        return ("Steam", true);
+    }
+    if loc.contains(r"\epic games\") || un.contains("com.epicgames.launcher://") {
+        return ("Epic Games", true);
+    }
+    if subkey.ends_with("_is1") && loc.contains(r"\gog galaxy\games\")
+        || loc.contains(r"\gog games\")
+    {
+        return ("GOG", true);
+    }
+    if loc.contains(r"\xboxgames\") {
+        return ("Xbox", true);
+    }
+    if un.contains("battle.net") && !subkey.eq_ignore_ascii_case("battle.net") {
+        return ("Battle.net", true);
+    }
+    ("Desktop", false)
+}
+
+fn epic_games_apps(out: &mut Vec<App>) {
+    let Ok(pd) = std::env::var("ProgramData") else {
+        return;
+    };
+    let dir = PathBuf::from(pd)
+        .join("Epic")
+        .join("EpicGamesLauncher")
+        .join("Data")
+        .join("Manifests");
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("item") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if v.get("bIsIncompleteInstall").and_then(|b| b.as_bool()) == Some(true) {
+            continue;
+        }
+        let Some(name) = v.get("DisplayName").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let app_name = v
+            .get("AppName")
+            .and_then(|s| s.as_str())
+            .unwrap_or(&name)
+            .to_string();
+        let loc = v
+            .get("InstallLocation")
+            .and_then(|s| s.as_str())
+            .map(|s| s.replace('/', "\\").trim_end_matches('\\').to_string())
+            .filter(|s| s.len() > 3 && !is_shared_dir(s));
+        let size = v.get("InstallSize").and_then(|n| n.as_u64()).unwrap_or(0);
+        let version = v
+            .get("AppVersionString")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let icon = v
+            .get("LaunchExecutable")
+            .and_then(|s| s.as_str())
+            .and_then(|exe| {
+                loc.as_ref()
+                    .map(|l| format!("{l}\\{}", exe.replace('/', "\\")))
+            })
+            .filter(|p| Path::new(p).is_file());
+        out.push(App {
+            id: format!("EPIC\\{app_name}"),
+            name,
+            version,
+            publisher: "Epic Games".into(),
+            installed: None,
+            install_location: loc,
+            size,
+            size_measured: false,
+            last_used: None,
+            last_used_source: None,
+            launch_count: None,
+            uninstall: None,
+            quiet_uninstall: None,
+            icon,
+            icon_index: 0,
+            per_user: false,
+            store: false,
+            is_game: true,
+            source: "Epic Games",
+            package_full_name: None,
+        });
+    }
+}
+
+fn gog_games_apps(out: &mut Vec<App>) {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(parent) =
+        hklm.open_subkey_with_flags(r"SOFTWARE\GOG.com\Games", KEY_READ | KEY_WOW64_32KEY)
+    else {
+        return;
+    };
+    for sub in parent.enum_keys().flatten() {
+        let Ok(k) = parent.open_subkey_with_flags(&sub, KEY_READ | KEY_WOW64_32KEY) else {
+            continue;
+        };
+        let Some(name) = get_str(&k, "gameName") else {
+            continue;
+        };
+        let loc = get_str(&k, "path")
+            .map(|s| s.trim_matches('"').trim_end_matches('\\').to_string())
+            .filter(|s| s.len() > 3 && !is_shared_dir(s));
+        let uninstall = get_str(&k, "uninstallCommand");
+        let exe = get_str(&k, "exe").filter(|p| Path::new(p).is_file());
+        out.push(App {
+            id: format!("GOG\\{sub}"),
+            name,
+            version: get_str(&k, "ver").unwrap_or_default(),
+            publisher: "GOG".into(),
+            installed: None,
+            install_location: loc,
+            size: 0,
+            size_measured: false,
+            last_used: None,
+            last_used_source: None,
+            launch_count: None,
+            uninstall,
+            quiet_uninstall: None,
+            icon: exe,
+            icon_index: 0,
+            per_user: false,
+            store: false,
+            is_game: true,
+            source: "GOG",
             package_full_name: None,
         });
     }
@@ -541,6 +705,7 @@ fn store_apps(out: &mut Vec<App>) {
             .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| format_unix_date(d.as_secs() as i64));
 
+        let is_xbox_game = root_str.to_ascii_lowercase().contains(r"\xboxgames\");
         out.push(App {
             id: format!("STORE\\{full_name}"),
             name,
@@ -559,6 +724,12 @@ fn store_apps(out: &mut Vec<App>) {
             icon_index: 0,
             per_user: true,
             store: true,
+            is_game: is_xbox_game,
+            source: if is_xbox_game {
+                "Xbox"
+            } else {
+                "Microsoft Store"
+            },
             package_full_name: Some(full_name),
         });
     }
@@ -592,6 +763,16 @@ pub fn installed_apps() -> Vec<App> {
     let mut store = Vec::new();
     store_apps(&mut store);
     apps.extend(store);
+
+    let mut game_extras = Vec::new();
+    epic_games_apps(&mut game_extras);
+    gog_games_apps(&mut game_extras);
+    let existing_names: HashSet<String> = apps.iter().map(|a| a.name.to_lowercase()).collect();
+    for g in game_extras {
+        if !existing_names.contains(&g.name.to_lowercase()) {
+            apps.push(g);
+        }
+    }
 
     let mut seen = HashSet::new();
     apps.retain(|a| {

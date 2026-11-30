@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod icons;
+mod shell_menu;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,9 +13,12 @@ use rayon::prelude::*;
 use serde::Serialize;
 use sift_core::actions::{self, Outcome};
 use sift_core::apps::{self, App, Leftover};
-use sift_core::cache;
+use sift_core::breakdown::{self, BreakdownReport};
+use sift_core::cache::{self, SnapshotMeta};
+use sift_core::diff::{self, DiffReport};
 use sift_core::dupes::{self, DuplicateReport};
 use sift_core::rules::{self, Action, Env, Suggestion};
+use sift_core::search::{self, SearchQuery, SearchReport};
 use sift_core::tree::{Tree, FLAG_CLOUD, FLAG_DELETED, FLAG_DENIED, FLAG_LINK};
 use sift_core::{drives, elevate, Progress, ScanMethod, ScanOptions, ScanResult};
 use tauri::{Emitter, Manager, State};
@@ -39,6 +43,8 @@ struct AppState {
     icon_cache: RwLock<HashMap<(String, i32), Option<String>>>,
     progress: Mutex<Option<Arc<Progress>>>,
     dupe_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    /// Optional target folder passed via `--scan <PATH>` (for Explorer context menu).
+    initial_scan: Mutex<Option<String>>,
     scanning: AtomicBool,
 }
 
@@ -880,7 +886,7 @@ fn persist_cache_async(handle: &tauri::AppHandle) {
         let scan = state.scan.read().unwrap();
         if let Some(data) = scan.as_ref() {
             if !data.result.cancelled && !data.result.tree.nodes.is_empty() {
-                let _ = cache::save_latest(&data.result);
+                let _ = cache::update_latest_in_place(&data.result);
             }
         }
     });
@@ -1077,6 +1083,295 @@ async fn reveal(path: String) -> Outcome {
 }
 
 #[tauri::command]
+fn take_initial_scan(state: State<'_, AppState>) -> Option<String> {
+    state.initial_scan.lock().unwrap().take()
+}
+
+#[tauri::command]
+async fn search_scan(app: tauri::AppHandle, query: SearchQuery) -> Result<SearchReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let scan = state.scan.read().unwrap();
+        let data = scan.as_ref().ok_or("no scan yet")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Ok(search::search_tree(&data.result.tree, &query, now))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn category_breakdown(app: tauri::AppHandle) -> Result<BreakdownReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let scan = state.scan.read().unwrap();
+        let data = scan.as_ref().ok_or("no scan yet")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Ok(breakdown::compute(&data.result.tree, now))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn list_snapshots(
+    app: tauri::AppHandle,
+    root: Option<String>,
+) -> Result<Vec<SnapshotMeta>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let filter_root = root.or_else(|| {
+            let state = app.state::<AppState>();
+            let scan = state.scan.read().unwrap();
+            scan.as_ref().map(|d| d.result.root.clone())
+        });
+        Ok(cache::list_snapshots(filter_root.as_deref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn diff_snapshots(
+    app: tauri::AppHandle,
+    from_id: String,
+    min_mb: Option<u64>,
+) -> Result<DiffReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (before_res, before_ts) =
+            cache::load_snapshot(&from_id).ok_or("could not load selected snapshot")?;
+        let state = app.state::<AppState>();
+        let scan = state.scan.read().unwrap();
+        let data = scan.as_ref().ok_or("no active scan to compare against")?;
+        let after_ts = data.saved_at.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        });
+        let min_bytes = min_mb.unwrap_or(5).saturating_mul(1024 * 1024);
+        Ok(diff::diff_trees(
+            &data.result.root,
+            &before_res.tree,
+            before_ts,
+            &data.result.tree,
+            after_ts,
+            min_bytes,
+            100,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// RFC 4180 CSV cell escaping with spreadsheet formula-injection neutralization.
+fn csv_cell(raw: &str) -> String {
+    let safe = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+#[tauri::command]
+async fn export_report(
+    app: tauri::AppHandle,
+    kind: String,
+    format: String,
+    folder_id: Option<u32>,
+    query: Option<String>,
+) -> Result<Option<String>, String> {
+    let is_json = format.eq_ignore_ascii_case("json");
+    let ext = if is_json { "json" } else { "csv" };
+    let default_name = format!("disk-sift-{kind}.{ext}");
+    let out_path = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Export disk-sift report")
+            .set_file_name(&default_name)
+            .add_filter(if is_json { "JSON" } else { "CSV" }, &[ext])
+            .save_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(path) = out_path else {
+        return Ok(None);
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let content: String = match kind.as_str() {
+            "folder" => {
+                let scan = state.scan.read().unwrap();
+                let data = scan.as_ref().ok_or("no scan yet")?;
+                let tree = &data.result.tree;
+                let id = folder_id.unwrap_or(0);
+                if id as usize >= tree.nodes.len() {
+                    return Err("unknown folder".into());
+                }
+                let q = query.unwrap_or_default().trim().to_ascii_lowercase();
+                let rows: Vec<serde_json::Value> = tree
+                    .sorted_children(id)
+                    .into_iter()
+                    .filter(|&i| q.is_empty() || tree.get(i).name.to_ascii_lowercase().contains(&q))
+                    .map(|i| {
+                        let n = tree.get(i);
+                        serde_json::json!({
+                            "name": &*n.name,
+                            "path": tree.path(i),
+                            "type": if n.is_dir() { "folder" } else { "file" },
+                            "allocated_bytes": n.alloc,
+                            "files": n.files,
+                            "modified_unix": sift_core::ntdir::filetime_to_unix(n.modified),
+                        })
+                    })
+                    .collect();
+                if is_json {
+                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                } else {
+                    let mut out =
+                        String::from("name,path,type,allocated_bytes,files,modified_unix\n");
+                    for r in rows {
+                        out.push_str(&format!(
+                            "{},{},{},{},{},{}\n",
+                            csv_cell(r["name"].as_str().unwrap_or("")),
+                            csv_cell(r["path"].as_str().unwrap_or("")),
+                            csv_cell(r["type"].as_str().unwrap_or("")),
+                            r["allocated_bytes"],
+                            r["files"],
+                            r["modified_unix"]
+                        ));
+                    }
+                    out
+                }
+            }
+            "files" => {
+                let scan = state.scan.read().unwrap();
+                let data = scan.as_ref().ok_or("no scan yet")?;
+                let tree = &data.result.tree;
+                let q = query.unwrap_or_default().trim().to_ascii_lowercase();
+                let rows: Vec<serde_json::Value> = tree
+                    .top_files(5000)
+                    .into_iter()
+                    .filter_map(|i| {
+                        let n = tree.get(i);
+                        if n.alloc == 0 {
+                            return None;
+                        }
+                        let p = tree.path(i);
+                        if !q.is_empty() && !p.to_ascii_lowercase().contains(&q) {
+                            return None;
+                        }
+                        Some(serde_json::json!({
+                            "name": &*n.name,
+                            "path": p,
+                            "allocated_bytes": n.alloc,
+                            "modified_unix": sift_core::ntdir::filetime_to_unix(n.modified),
+                        }))
+                    })
+                    .collect();
+                if is_json {
+                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
+                } else {
+                    let mut out = String::from("name,path,allocated_bytes,modified_unix\n");
+                    for r in rows {
+                        out.push_str(&format!(
+                            "{},{},{},{}\n",
+                            csv_cell(r["name"].as_str().unwrap_or("")),
+                            csv_cell(r["path"].as_str().unwrap_or("")),
+                            r["allocated_bytes"],
+                            r["modified_unix"]
+                        ));
+                    }
+                    out
+                }
+            }
+            "apps" => {
+                let apps = state.apps.read().unwrap().clone();
+                if is_json {
+                    serde_json::to_string_pretty(&apps).map_err(|e| e.to_string())?
+                } else {
+                    let mut out = String::from(
+                        "name,publisher,source,version,size_bytes,installed,last_used_unix,install_location\n",
+                    );
+                    for a in apps {
+                        out.push_str(&format!(
+                            "{},{},{},{},{},{},{},{}\n",
+                            csv_cell(&a.name),
+                            csv_cell(&a.publisher),
+                            csv_cell(a.source),
+                            csv_cell(&a.version),
+                            a.size,
+                            csv_cell(a.installed.as_deref().unwrap_or("")),
+                            a.last_used.map(|v| v.to_string()).unwrap_or_default(),
+                            csv_cell(a.install_location.as_deref().unwrap_or("")),
+                        ));
+                    }
+                    out
+                }
+            }
+            "suggestions" => {
+                let scan = state.scan.read().unwrap();
+                let data = scan.as_ref().ok_or("no scan yet")?;
+                let ignored = state.ignored.read().unwrap();
+                let active: Vec<&Suggestion> = data
+                    .suggestions
+                    .iter()
+                    .filter(|s| !ignored.contains(&s.id))
+                    .collect();
+                if is_json {
+                    serde_json::to_string_pretty(&active).map_err(|e| e.to_string())?
+                } else {
+                    let mut out = String::from("risk,category,title,bytes,path,reason\n");
+                    for s in active {
+                        let risk = match s.risk {
+                            rules::Risk::Safe => "safe",
+                            rules::Risk::Review => "review",
+                            rules::Risk::Info => "info",
+                        };
+                        out.push_str(&format!(
+                            "{},{},{},{},{},{}\n",
+                            risk,
+                            csv_cell(s.category),
+                            csv_cell(&s.title),
+                            s.bytes,
+                            csv_cell(s.path.as_deref().unwrap_or("")),
+                            csv_cell(&s.reason),
+                        ));
+                    }
+                    out
+                }
+            }
+            other => return Err(format!("unsupported export kind: {other}")),
+        };
+        std::fs::write(&path, content).map_err(|e| format!("could not write report: {e}"))?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn shell_menu_status() -> bool {
+    shell_menu::is_installed()
+}
+
+#[tauri::command]
+fn set_shell_menu(enable: bool) -> Result<bool, String> {
+    shell_menu::set_installed(enable)
+}
+
+#[tauri::command]
 fn restart_elevated(app: tauri::AppHandle) -> Result<(), String> {
     elevate::relaunch_elevated("--elevated")?;
     app.exit(0);
@@ -1108,56 +1403,77 @@ fn paint_caption(window: &tauri::WebviewWindow, light: bool) {
     }
 }
 
+fn parse_initial_scan_arg() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--scan" {
+            let target = args.next()?;
+            let trimmed = target.trim().trim_matches('"');
+            if !trimmed.is_empty() && !trimmed.contains('\0') && !trimmed.starts_with(r"\\") {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
 fn main() {
     if (std::env::args().any(|a| a == "--elevated") || elevate::is_elevated())
         && elevate::enable_backup_privilege()
     {
         sift_core::ntdir::set_backup_intent(true);
     }
+    let initial_scan = parse_initial_scan_arg();
+    let skip_cache_autoload = initial_scan.is_some();
     let state = AppState {
         ignored: RwLock::new(cache::load_ignored()),
+        initial_scan: Mutex::new(initial_scan),
         ..Default::default()
     };
     tauri::Builder::default()
         .manage(state)
-        .setup(|app| {
+        .setup(move |app| {
             if let Some(w) = app.get_webview_window("main") {
                 paint_caption(&w, false);
             }
-            // Restore the previous scan snapshot asynchronously so startup stays instant.
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                if let Some((result, saved_at)) = cache::load_latest() {
-                    let apps = load_apps(Some(&result.tree));
-                    let (bin, _) = actions::recycle_bin_size();
-                    let suggestions =
-                        rules::suggest(Some(&result.tree), &apps, bin, &Env::from_process());
-                    let data = ScanData {
-                        result,
-                        suggestions,
-                        saved_at: Some(saved_at),
-                        cached: true,
-                    };
-                    let state = handle.state::<AppState>();
-                    // Don't overwrite if the user already started a fresh scan.
-                    if state.scanning.load(Ordering::Relaxed)
-                        || state.scan.read().unwrap().is_some()
-                    {
-                        return;
+            if !skip_cache_autoload {
+                // Restore the previous scan snapshot asynchronously so startup stays instant.
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    if let Some((result, saved_at)) = cache::load_latest() {
+                        let apps = load_apps(Some(&result.tree));
+                        let (bin, _) = actions::recycle_bin_size();
+                        let suggestions =
+                            rules::suggest(Some(&result.tree), &apps, bin, &Env::from_process());
+                        let data = ScanData {
+                            result,
+                            suggestions,
+                            saved_at: Some(saved_at),
+                            cached: true,
+                        };
+                        let state = handle.state::<AppState>();
+                        // Don't overwrite if the user already started a fresh scan.
+                        if state.scanning.load(Ordering::Relaxed)
+                            || state.scan.read().unwrap().is_some()
+                        {
+                            return;
+                        }
+                        let sum = {
+                            let ignored = state.ignored.read().unwrap();
+                            summary(&data, &ignored)
+                        };
+                        *state.apps.write().unwrap() = apps;
+                        *state.scan.write().unwrap() = Some(data);
+                        let _ = handle.emit("cache-loaded", sum);
                     }
-                    let sum = {
-                        let ignored = state.ignored.read().unwrap();
-                        summary(&data, &ignored)
-                    };
-                    *state.apps.write().unwrap() = apps;
-                    *state.scan.write().unwrap() = Some(data);
-                    let _ = handle.emit("cache-loaded", sum);
-                }
-            });
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             status,
+            take_initial_scan,
             list_drives,
             pick_folder,
             start_scan,
@@ -1165,6 +1481,13 @@ fn main() {
             children,
             find_path,
             top_files,
+            search_scan,
+            category_breakdown,
+            list_snapshots,
+            diff_snapshots,
+            export_report,
+            shell_menu_status,
+            set_shell_menu,
             suggestions,
             dismiss_suggestion,
             restore_suggestion,
@@ -1335,5 +1658,15 @@ mod tests {
         assert_eq!(data.result.tree.get(0).alloc, 0);
         assert_eq!(data.result.files, 0);
         assert!(data.result.tree.top_files(10).is_empty());
+    }
+
+    #[test]
+    fn csv_cell_escapes_quotes_and_neutralizes_formulas() {
+        assert_eq!(csv_cell("plain.txt"), "plain.txt");
+        assert_eq!(csv_cell("a,b"), "\"a,b\"");
+        assert_eq!(csv_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_cell("+1+1"), "'+1+1");
+        assert_eq!(csv_cell("-2+3"), "'-2+3");
+        assert_eq!(csv_cell("@SUM(A1)"), "'@SUM(A1)");
     }
 }

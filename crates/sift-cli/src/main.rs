@@ -34,10 +34,13 @@ enum Command {
         /// Worker threads (0 = one per logical CPU).
         #[arg(long, default_value_t = 0)]
         threads: usize,
+        /// Save this scan snapshot to the local cache and history.
+        #[arg(long)]
+        save: bool,
     },
     /// List fixed drives with free space.
     Drives,
-    /// List installed desktop and Microsoft Store apps with size and last use.
+    /// List installed desktop, Microsoft Store, and game library apps with size and last use.
     Apps,
     /// Scan a drive or folder and print removal suggestions. Changes nothing.
     Suggest {
@@ -52,6 +55,66 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         min_mb: u64,
     },
+    /// Instant search across the cached scan (or a fresh scan of a path).
+    Search {
+        /// Substring or glob pattern (supports * and ?).
+        query: String,
+        /// Optional drive or folder root (defaults to latest cached scan).
+        root: Option<String>,
+        /// Filter by file extension without leading dot (e.g. vhdx, iso, log).
+        #[arg(long)]
+        ext: Option<String>,
+        /// Filter by category (videos, vm_images, models_data, games_assets, archives, media_audio, code_docs, other).
+        #[arg(long)]
+        category: Option<String>,
+        /// Minimum size in MiB.
+        #[arg(long)]
+        min_mb: Option<u64>,
+        /// Minimum age in days since last modified/accessed.
+        #[arg(long)]
+        older_than_days: Option<i64>,
+        /// Match files only.
+        #[arg(long)]
+        files_only: bool,
+        /// Match folders only.
+        #[arg(long)]
+        dirs_only: bool,
+        /// Maximum results to show.
+        #[arg(long, default_value_t = 30)]
+        top: usize,
+        /// Run a fresh scan instead of reading the cache.
+        #[arg(long)]
+        fresh: bool,
+    },
+    /// Show file-type category breakdown and stale large-file totals.
+    Breakdown {
+        /// Optional drive or folder root (defaults to latest cached scan).
+        root: Option<String>,
+        /// Run a fresh scan instead of reading the cache.
+        #[arg(long)]
+        fresh: bool,
+    },
+    /// List saved scan snapshots for change tracking.
+    History {
+        /// Optional drive or folder root to filter.
+        root: Option<String>,
+    },
+    /// Compare two saved scan snapshots to see which folders grew or shrank.
+    Diff {
+        /// Optional drive or folder root (defaults to latest cached scan).
+        root: Option<String>,
+        /// Earlier snapshot ID from `history` (defaults to the previous snapshot).
+        #[arg(long)]
+        since: Option<String>,
+        /// Minimum change in MiB to include.
+        #[arg(long, default_value_t = 10)]
+        min_mb: u64,
+        /// Maximum grown/shrunk folders to list.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+    /// Run a strictly read-only Model Context Protocol (MCP) server over stdio.
+    Mcp,
 }
 
 struct Out {
@@ -158,10 +221,228 @@ fn trunc(s: &str, n: usize) -> String {
     }
 }
 
+fn load_or_scan(root: Option<&str>, fresh: bool) -> Result<(sift_core::ScanResult, i64), String> {
+    if !fresh {
+        if let Some(r) = root {
+            if let Some(cached) = sift_core::cache::load_for_root(r) {
+                return Ok(cached);
+            }
+        } else if let Some(cached) = sift_core::cache::load_latest() {
+            return Ok(cached);
+        } else {
+            return Err(
+                "no cached scan found; pass a drive/folder path or run `scan --save`".into(),
+            );
+        }
+    }
+    let Some(r) = root else {
+        return Err("pass a drive or folder path when using --fresh".into());
+    };
+    let progress = Progress::default();
+    let res = scan(r, &ScanOptions::default(), &progress);
+    if res.files == 0 && res.dirs == 0 {
+        return Err(format!(
+            "could not list {} - check the path exists and is a folder",
+            res.root
+        ));
+    }
+    Ok((res, now()))
+}
+
+fn signed_human(delta: i64) -> String {
+    let sign = if delta >= 0 { "+" } else { "-" };
+    format!("{sign}{}", human(delta.unsigned_abs()))
+}
+
 fn run(cli: Cli) -> Result<(), String> {
+    if matches!(cli.command, Command::Mcp) {
+        return sift_core::mcp::run_stdio().map_err(|e| e.to_string());
+    }
     let out = Out::new();
     let mut stdout = std::io::stdout().lock();
     match cli.command {
+        Command::Mcp => unreachable!(),
+        Command::Search {
+            query,
+            root,
+            ext,
+            category,
+            min_mb,
+            older_than_days,
+            files_only,
+            dirs_only,
+            top,
+            fresh,
+        } => {
+            let (r, _) = load_or_scan(root.as_deref(), fresh)?;
+            let kind = if files_only {
+                sift_core::search::SearchKind::Files
+            } else if dirs_only {
+                sift_core::search::SearchKind::Dirs
+            } else {
+                sift_core::search::SearchKind::All
+            };
+            let q = sift_core::search::SearchQuery {
+                query,
+                ext,
+                category,
+                min_bytes: min_mb.map(|m| m.saturating_mul(1024 * 1024)),
+                min_age_days: older_than_days,
+                kind,
+                limit: Some(top),
+            };
+            let rep = sift_core::search::search_tree(&r.tree, &q, now());
+            if cli.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&rep).unwrap()).ok();
+            } else {
+                for h in &rep.items {
+                    let kind_tag = if h.is_dir { "dir " } else { "file" };
+                    writeln!(
+                        stdout,
+                        "{} {:>10}  [{kind_tag}]  {}",
+                        out.info(),
+                        human(h.allocated),
+                        h.path
+                    )
+                    .ok();
+                }
+                writeln!(
+                    stdout,
+                    "{} {} matches ({} total)",
+                    out.ok(),
+                    rep.total_matches,
+                    human(rep.total_bytes)
+                )
+                .ok();
+            }
+        }
+        Command::Breakdown { root, fresh } => {
+            let (r, _) = load_or_scan(root.as_deref(), fresh)?;
+            let rep = sift_core::breakdown::compute(&r.tree, now());
+            if cli.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&rep).unwrap()).ok();
+            } else {
+                for c in &rep.categories {
+                    writeln!(
+                        stdout,
+                        "{} {:>10}  {:>5.1}%  {:<22}  ({} files)",
+                        out.info(),
+                        human(c.bytes),
+                        c.share_pct,
+                        c.label,
+                        c.files
+                    )
+                    .ok();
+                }
+                writeln!(
+                    stdout,
+                    "{} total {} across {} files; {} in {} stale large files (>=100 MB, >=180d)",
+                    out.ok(),
+                    human(rep.total_bytes),
+                    rep.total_files,
+                    human(rep.stale_large_bytes),
+                    rep.stale_large_files
+                )
+                .ok();
+            }
+        }
+        Command::History { root } => {
+            let snaps = sift_core::cache::list_snapshots(root.as_deref());
+            if cli.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&snaps).unwrap()).ok();
+            } else if snaps.is_empty() {
+                writeln!(
+                    stdout,
+                    "{} no saved snapshots yet (run a scan in the desktop app or `disk-sift-cli scan <path> --save`)",
+                    out.info()
+                )
+                .ok();
+            } else {
+                let ts = now();
+                for s in &snaps {
+                    writeln!(
+                        stdout,
+                        "{} {:<28}  {:>10}  {:>9} files  {}  ({})",
+                        out.info(),
+                        s.id,
+                        human(s.allocated),
+                        s.files,
+                        s.root,
+                        sift_core::rules::age(ts, s.saved_at)
+                    )
+                    .ok();
+                }
+            }
+        }
+        Command::Diff {
+            root,
+            since,
+            min_mb,
+            top,
+        } => {
+            let (after_res, after_ts) = load_or_scan(root.as_deref(), false)?;
+            let (before_res, before_ts) = if let Some(id) = since {
+                sift_core::cache::load_snapshot(&id)
+                    .ok_or_else(|| format!("snapshot not found: {id}"))?
+            } else {
+                let hist = sift_core::cache::list_snapshots(Some(&after_res.root));
+                let prev = hist
+                    .iter()
+                    .find(|m| m.saved_at < after_ts)
+                    .ok_or("need at least two saved snapshots for this root to compute a diff")?;
+                sift_core::cache::load_snapshot(&prev.id)
+                    .ok_or("could not load previous snapshot")?
+            };
+            let rep = sift_core::diff::diff_trees(
+                &after_res.root,
+                &before_res.tree,
+                before_ts,
+                &after_res.tree,
+                after_ts,
+                min_mb.saturating_mul(1024 * 1024),
+                top,
+            );
+            if cli.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&rep).unwrap()).ok();
+            } else {
+                writeln!(
+                    stdout,
+                    "{} {} net {} ({} -> {})",
+                    out.ok(),
+                    rep.root,
+                    signed_human(rep.net_bytes),
+                    human(rep.before_bytes),
+                    human(rep.after_bytes)
+                )
+                .ok();
+                if !rep.grown.is_empty() {
+                    writeln!(stdout, "\n{} grew most", out.warn()).ok();
+                    for g in &rep.grown {
+                        writeln!(
+                            stdout,
+                            "  {:>11}  {}  (now {})",
+                            signed_human(g.delta_bytes),
+                            g.path,
+                            human(g.after_bytes)
+                        )
+                        .ok();
+                    }
+                }
+                if !rep.shrunk.is_empty() {
+                    writeln!(stdout, "\n{} freed most", out.info()).ok();
+                    for s in &rep.shrunk {
+                        writeln!(
+                            stdout,
+                            "  {:>11}  {}  (now {})",
+                            signed_human(s.delta_bytes),
+                            s.path,
+                            human(s.after_bytes)
+                        )
+                        .ok();
+                    }
+                }
+            }
+        }
         Command::Apps => {
             let mut apps = sift_core::apps::installed_apps();
             let signals = sift_core::usage::Signals::collect();
@@ -313,7 +594,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 .ok();
             }
         }
-        Command::Scan { root, top, threads } => {
+        Command::Scan {
+            root,
+            top,
+            threads,
+            save,
+        } => {
             let progress = Progress::default();
             let r = scan(
                 &root,
@@ -328,6 +614,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     "could not list {} - check the path exists and is a folder",
                     r.root
                 ));
+            }
+            if save && !r.cancelled {
+                let _ = sift_core::cache::save_latest(&r);
             }
             let t = &r.tree;
             let files: Vec<_> = t

@@ -5,14 +5,18 @@
 
 pub mod actions;
 pub mod apps;
+pub mod breakdown;
 pub mod cache;
+pub mod diff;
 pub mod drives;
 pub mod dupes;
 pub mod elevate;
+pub mod mcp;
 pub mod mft;
 pub mod ntdir;
 pub mod rules;
 pub mod scan;
+pub mod search;
 pub mod tree;
 pub mod usage;
 

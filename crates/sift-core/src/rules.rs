@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+use winreg::RegKey;
 
 use crate::apps::App;
 use crate::tree::{Tree, FLAG_CLOUD, FLAG_LINK};
@@ -150,9 +152,18 @@ const KNOWN: &[Known] = &[
     Known { rel: r".nuget\packages", base: profile, category: "Package caches", title: "NuGet packages", reason: "Downloaded .NET packages, restored again by the next build.", min: GB },
 ];
 
-/// Large optional developer data folders that need user review before removal.
+/// Large optional developer and model data folders that need user review before removal.
 const REVIEW_KNOWN: &[Known] = &[
     Known { rel: r"pnpm\store", base: local, category: "Package caches", title: "pnpm content store", reason: "Hard-linked into pnpm projects. Run `pnpm store prune` to free unreferenced packages without breaking active projects.", min: 500 * MB },
+    Known { rel: r".cache\huggingface", base: profile, category: "Model caches", title: "Hugging Face model cache", reason: "Downloaded ML model weights and datasets. Remove unused models with `huggingface-cli delete-cache` or inspect the hub folder.", min: GB },
+    Known { rel: r".ollama\models", base: profile, category: "Model caches", title: "Ollama local models", reason: "Downloaded local language models. List with `ollama list` and remove unused ones with `ollama rm <model>`.", min: GB },
+    Known { rel: r".lmstudio\models", base: profile, category: "Model caches", title: "LM Studio local models", reason: "Downloaded GGUF/MLX model files. Remove models you no longer run from LM Studio or Explorer.", min: GB },
+    Known { rel: r".cache\torch", base: profile, category: "Model caches", title: "PyTorch cache", reason: "Cached PyTorch weights and compiled kernels. Re-downloaded on demand when a script needs them.", min: 500 * MB },
+    Known { rel: r".conda\pkgs", base: profile, category: "Package caches", title: "Conda package cache", reason: "Cached Conda tarballs and unpacked packages. Run `conda clean --all` to prune unused packages safely.", min: 500 * MB },
+    Known { rel: r"mamba\pkgs", base: local, category: "Package caches", title: "Mamba package cache", reason: "Cached Mamba packages. Run `mamba clean --all` to reclaim unused archives.", min: 500 * MB },
+    Known { rel: r".rustup\toolchains", base: profile, category: "Developer toolchains", title: "Rustup toolchains", reason: "Installed Rust compiler toolchains. Run `rustup toolchain list` and remove older ones with `rustup toolchain uninstall <name>`.", min: GB },
+    Known { rel: r"Docker\wsl", base: local, category: "Virtual disks", title: "Docker Desktop WSL data", reason: "Docker images, layers, and build cache. Run `docker system df` and `docker system prune` to reclaim space.", min: 2 * GB },
+    Known { rel: "JetBrains", base: local, category: "IDE caches", title: "JetBrains IDE caches", reason: "Caches and indexes for JetBrains IDEs, including older versions. Remove caches for versions you no longer use.", min: GB },
     Known { rel: r"Android\Sdk\system-images", base: local, category: "Emulator images", title: "Android emulator system images", reason: "Android Virtual Device OS images. Remove images you no longer test against, or manage them in Android Studio.", min: GB },
     Known { rel: r".android\avd", base: profile, category: "Emulator images", title: "Android virtual devices (AVD)", reason: "Virtual device disks and snapshots. Deleting removes emulator state.", min: GB },
 ];
@@ -223,9 +234,41 @@ fn is_system_area(path: &str, env: &Env) -> bool {
         || lower.ends_with(r"\appdata")
 }
 
+/// Reads WSL2 distro `BasePath -> DistributionName` from the current user's registry.
+fn wsl_distros() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(lxss) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Lxss", KEY_READ)
+    else {
+        return out;
+    };
+    for sub in lxss.enum_keys().flatten() {
+        let Ok(k) = lxss.open_subkey_with_flags(&sub, KEY_READ) else {
+            continue;
+        };
+        let Ok(name) = k.get_value::<String, _>("DistributionName") else {
+            continue;
+        };
+        let Ok(base) = k.get_value::<String, _>("BasePath") else {
+            continue;
+        };
+        let clean_base = base
+            .trim()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(base.trim())
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if !name.trim().is_empty() && !clean_base.is_empty() {
+            out.push((clean_base, name.trim().to_string()));
+        }
+    }
+    out
+}
+
 struct Builder<'a> {
     tree: &'a Tree,
     env: &'a Env,
+    wsl: Vec<(String, String)>,
     out: Vec<Suggestion>,
 }
 
@@ -509,21 +552,32 @@ impl Builder<'_> {
         // that Windows only reclaims after compaction (check even under AppData).
         if e == "vhdx" && n.alloc >= 4 * GB {
             let modified = unix(n.modified);
-            let is_wsl = path.to_ascii_lowercase().contains("wsl")
+            let lower_path = path.to_ascii_lowercase();
+            let distro = self
+                .wsl
+                .iter()
+                .find(|(base, _)| lower_path.starts_with(base))
+                .map(|(_, name)| name.as_str());
+            let is_wsl = distro.is_some()
+                || lower_path.contains("wsl")
                 || n.name.eq_ignore_ascii_case("ext4.vhdx");
             let cmd = if is_wsl {
                 "Run `wsl --shutdown`, then compact with `Optimize-VHD -Path \"<file>\" -Mode Full` (or `diskpart` -> `select vdisk file=\"<file>\"` -> `compact vdisk`)."
             } else {
                 "Shut down the VM, then reclaim unused space with `Optimize-VHD -Path \"<file>\" -Mode Full` (or `diskpart` `compact vdisk`)."
             };
-            self.push(Suggestion {
-                id: format!("vhdx:{path}"),
-                category: "Virtual disks",
-                title: format!(
+            let label = match distro {
+                Some(d) => format!("{} (WSL: {d})", n.name),
+                None => format!(
                     "{} ({})",
                     n.name,
                     path.rsplit('\\').nth(1).unwrap_or("virtual disk")
                 ),
+            };
+            self.push(Suggestion {
+                id: format!("vhdx:{path}"),
+                category: "Virtual disks",
+                title: label,
                 bytes: n.alloc,
                 reason: format!("Virtual disk image. {cmd}"),
                 risk: Risk::Info,
@@ -674,6 +728,7 @@ pub fn suggest(
         let mut b = Builder {
             tree,
             env,
+            wsl: wsl_distros(),
             out: Vec::new(),
         };
         b.known_folders();

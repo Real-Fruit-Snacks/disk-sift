@@ -206,6 +206,64 @@ td .acts { display: flex; gap: 0.2rem; justify-content: end; align-items: center
 
 .treemap { display: block; inline-size: 100%; border: 1px solid var(--rfs-line); border-radius: var(--rfs-radius-md); background: var(--rfs-code-bg); }
 .map-tip { position: fixed; z-index: var(--rfs-z-popover); pointer-events: none; padding: 0.35rem 0.55rem; border-radius: 4px; border: 1px solid var(--rfs-line-strong); background: var(--rfs-raised); font-size: 0.76rem; max-inline-size: 32rem; }
+.map-menu {
+  position: fixed; z-index: var(--rfs-z-popover); min-inline-size: 13.5rem;
+  display: grid; gap: 0.15rem; padding: 0.35rem;
+  border-radius: var(--rfs-radius-md); border: 1px solid var(--rfs-line-strong);
+  background: var(--rfs-raised); box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+.map-menu-head { padding: 0.35rem 0.55rem; font-size: 0.74rem; color: var(--rfs-mute); border-bottom: 1px solid var(--rfs-line); margin-bottom: 0.15rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 18rem; }
+.map-menu button {
+  all: unset; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 0.6rem;
+  padding: 0.42rem 0.55rem; border-radius: 4px; font-size: 0.82rem; color: var(--rfs-text);
+}
+.map-menu button:hover, .map-menu button:focus-visible { background: color-mix(in oklab, var(--rfs-steel) 22%, transparent); outline: none; }
+.map-menu button.is-fault { color: var(--rfs-fault); }
+
+/* ---- File-type breakdown ---- */
+.breakdown-box { display: grid; gap: 0.65rem; }
+.breakdown-bar {
+  display: flex; height: 14px; border-radius: 4px; overflow: hidden;
+  border: 1px solid var(--rfs-line); background: var(--rfs-code-bg); gap: 1px;
+}
+.breakdown-bar > button {
+  all: unset; cursor: pointer; display: block; height: 100%; min-inline-size: 3px;
+  transition: opacity var(--rfs-dur-fast) var(--rfs-ease);
+}
+.breakdown-bar > button:hover { opacity: 0.82; }
+.breakdown-legend { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.cat-pill {
+  all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 0.45rem;
+  padding: 0.32rem 0.6rem; border-radius: var(--rfs-radius-sm);
+  border: 1px solid var(--rfs-line); background: var(--rfs-surface);
+  font-size: 0.78rem; color: var(--rfs-text);
+}
+.cat-pill:hover, .cat-pill:focus-visible { border-color: var(--rfs-steel-ink); outline: none; }
+.cat-dot { inline-size: 8px; block-size: 8px; border-radius: 2px; flex: none; }
+
+/* ---- Changes / Diff ---- */
+.diff-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.85rem; margin-bottom: 1rem; }
+.diff-list { display: grid; gap: 0.45rem; }
+.diff-row {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 0.75rem;
+  padding: 0.6rem 0.85rem; border: 1px solid var(--rfs-line); border-radius: var(--rfs-radius-md); background: var(--rfs-surface);
+}
+.diff-delta { font: 600 0.86rem/1 var(--rfs-font-mono); min-inline-size: 6.5rem; }
+.diff-delta.is-up { color: var(--rfs-fault); }
+.diff-delta.is-down { color: var(--rfs-signal); }
+.diff-row .path { font-size: 0.82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- Search & Tools dialogs ---- */
+.search-dlg { inline-size: min(64rem, 94vw); max-inline-size: 94vw; }
+.search-controls { display: grid; grid-template-columns: minmax(14rem, 2fr) repeat(4, minmax(7.5rem, 1fr)); gap: 0.5rem; }
+.search-results { max-block-size: 52vh; overflow: auto; }
+#search-table { table-layout: fixed; }
+#search-table th:nth-child(1) { inline-size: 24%; }
+#search-table th:nth-child(3) { inline-size: 6.8rem; }
+#search-table th:nth-child(4) { inline-size: 7.5rem; }
+#search-table th:nth-child(5) { inline-size: 9.2rem; }
+.tool-block { padding: 0.75rem 0.9rem; border: 1px solid var(--rfs-line); border-radius: var(--rfs-radius-md); background: var(--rfs-code-bg); display: grid; gap: 0.35rem; }
+.mcp-cmd-row { padding: 0.4rem 0.6rem; border: 1px solid var(--rfs-line); border-radius: 4px; background: var(--rfs-surface); }
 
 /* ---- Dialogs ---- */
 .confirm-list { margin: 0; padding: 0.6rem 0.8rem; list-style: none; max-block-size: 14rem; overflow-y: auto; border: 1px solid var(--rfs-line); border-radius: 4px; background: var(--rfs-code-bg); font-size: 0.76rem; display: grid; gap: 0.3rem; }

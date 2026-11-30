@@ -131,7 +131,7 @@ function confirmAction({ title, copy, items = [], confirmLabel, kind = "destruct
 }
 
 // ---------- tabs ----------
-const tabs = ["overview", "suggest", "folders", "files", "dupes", "apps"];
+const tabs = ["overview", "suggest", "folders", "files", "dupes", "changes", "apps"];
 let activeTab = "overview";
 function showTab(name) {
   activeTab = name;
@@ -147,6 +147,7 @@ function showTab(name) {
   if (name === "files" && state.summary && !state.filesLoaded) loadFiles();
   if (name === "folders" && state.summary && !state.folder) loadFolder(0);
   if (name === "dupes") renderDupes();
+  if (name === "changes") loadSnapshots();
   if (name === "folders") requestAnimationFrame(() => drawFolderMap());
   if (name === "overview") requestAnimationFrame(() => drawOverviewMap());
 }
@@ -327,9 +328,11 @@ async function applySummary(s) {
   }
 
   await loadSuggestions();
+  await loadBreakdown();
   const top = await invoke("children", { id: 0, limit: 80 });
   state.overviewItems = top.items;
   drawOverviewMap();
+  if (activeTab === "changes") loadSnapshots();
   state.appsLoaded = false;
   if (!$("#panel-apps").hidden) loadApps();
   await loadDrives();
@@ -503,8 +506,10 @@ async function refreshAfterChange() {
   }
   state.files = [];
   state.filesLoaded = false;
+  await loadBreakdown();
   if (activeTab === "files" && state.summary) await loadFiles();
   if (state.folder) await loadFolder(state.folder.id, true);
+  if ($("#search-dlg").open) await runSearch();
   const top = await invoke("children", { id: 0, limit: 80 }).catch(() => null);
   if (top) { state.overviewItems = top.items; drawOverviewMap(); }
   await loadDrives();
@@ -535,12 +540,29 @@ document.addEventListener("click", async (e) => {
     toast("ok", "Suggestion restored.");
     return;
   }
+  const ex = e.target.closest("[data-export]");
+  if (ex) {
+    const kind = ex.dataset.export;
+    const format = ex.dataset.fmt || "csv";
+    const folderId = kind === "folder" && state.folder ? state.folder.id : null;
+    const query = kind === "folder"
+      ? $("#folder-filter").value.trim()
+      : kind === "files"
+        ? $("#file-filter").value.trim()
+        : null;
+    try {
+      const saved = await invoke("export_report", { kind, format, folderId, query });
+      if (saved) toast("ok", `Saved report to ${saved}`);
+    } catch (err) { toast("fail", String(err)); }
+    return;
+  }
   const cp = e.target.closest("[data-copy]");
   if (cp) { copyText(cp.dataset.copy); return; }
   const jp = e.target.closest("[data-jump]");
   if (jp) {
     const id = await invoke("find_path", { path: jp.dataset.jump });
     if (id === null || id === undefined) { toast("warn", "Path is not in the current scan."); return; }
+    if ($("#search-dlg").open) $("#search-dlg").close();
     showTab("folders");
     await loadFolder(id);
     return;
@@ -800,7 +822,17 @@ function drawMap(canvas, items, onRects) {
   onRects(rects);
 }
 
-function wireMap(canvas, getRects) {
+function hideMapMenu() {
+  const menu = $("#map-menu");
+  if (!menu.hidden) menu.hidden = true;
+}
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#map-menu")) hideMapMenu();
+});
+$("#page-scroll").addEventListener("scroll", hideMapMenu, { passive: true });
+window.addEventListener("blur", hideMapMenu);
+
+function wireMap(canvas, getRects, getBasePath) {
   const tip = $("#map-tip");
   const hit = (e) => {
     const b = canvas.getBoundingClientRect();
@@ -821,6 +853,7 @@ function wireMap(canvas, getRects) {
     canvas.style.cursor = "default";
   });
   canvas.addEventListener("click", (e) => {
+    hideMapMenu();
     const r = hit(e);
     if (r && r.is_dir && r.children > 0) {
       tip.hidden = true;
@@ -828,12 +861,45 @@ function wireMap(canvas, getRects) {
       loadFolder(r.id);
     }
   });
+  canvas.addEventListener("contextmenu", (e) => {
+    const r = hit(e);
+    const base = getBasePath();
+    if (!r || !base) return;
+    e.preventDefault();
+    tip.hidden = true;
+    const fullPath = `${base.replace(/\\$/, "")}\\${r.name}`;
+    const menu = $("#map-menu");
+    const items = [];
+    items.push(`<div class="map-menu-head mono" title="${esc(fullPath)}">${esc(r.name)} · ${bytes(r.allocated)}</div>`);
+    if (r.is_dir && r.children > 0) {
+      items.push(`<button type="button" role="menuitem" data-map-open="${r.id}"><span>Open folder</span></button>`);
+    }
+    items.push(`<button type="button" role="menuitem" data-copy="${esc(fullPath)}"><span>Copy path</span></button>`);
+    items.push(`<button type="button" role="menuitem" data-reveal="${esc(fullPath)}"><span>Show in Explorer</span></button>`);
+    items.push(`<button type="button" role="menuitem" class="is-fault" data-recycle="${esc(fullPath)}" data-name="${esc(r.name)}" data-size="${bytes(r.allocated)}"><span>Move to Recycle Bin...</span></button>`);
+    menu.innerHTML = items.join("");
+    menu.hidden = false;
+    const x = Math.min(e.clientX, window.innerWidth - menu.offsetWidth - 10);
+    const y = Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 10);
+    menu.style.left = `${Math.max(8, x)}px`;
+    menu.style.top = `${Math.max(8, y)}px`;
+  });
 }
+$("#map-menu").addEventListener("click", (e) => {
+  const openBtn = e.target.closest("[data-map-open]");
+  if (openBtn) {
+    hideMapMenu();
+    showTab("folders");
+    loadFolder(Number(openBtn.dataset.mapOpen));
+    return;
+  }
+  hideMapMenu();
+});
 
 function drawOverviewMap() { drawMap($("#overview-map"), state.overviewItems, (r) => { state.overviewRects = r; }); }
 function drawFolderMap() { drawMap($("#folder-map"), state.folderMapItems || state.folder?.items, (r) => { state.folderRects = r; }); }
-wireMap($("#overview-map"), () => state.overviewRects);
-wireMap($("#folder-map"), () => state.folderRects);
+wireMap($("#overview-map"), () => state.overviewRects, () => state.summary?.root || "");
+wireMap($("#folder-map"), () => state.folderRects, () => state.folder?.path || "");
 new ResizeObserver(() => { drawOverviewMap(); drawFolderMap(); }).observe($("#page-scroll"));
 
 // ---------- large files ----------
@@ -1192,9 +1258,10 @@ function renderApps() {
   const kind = $("#app-kind").value;
   const sort = $("#app-sort").value;
   let rows = state.apps.filter((a) => {
-    if (kind === "desktop" && a.store) return false;
+    if (kind === "desktop" && (a.store || a.is_game)) return false;
     if (kind === "store" && !a.store) return false;
-    return !q || `${a.name} ${a.publisher}`.toLowerCase().includes(q);
+    if (kind === "games" && !a.is_game) return false;
+    return !q || `${a.name} ${a.publisher} ${a.source || ""}`.toLowerCase().includes(q);
   });
   if (sort === "size") rows.sort((a, b) => b.size - a.size);
   if (sort === "unused") {
@@ -1202,8 +1269,12 @@ function renderApps() {
   }
   if (sort === "name") rows.sort((a, b) => a.name.localeCompare(b.name));
   $("#app-table tbody").innerHTML = rows.length
-    ? rows.map((a) => `<tr>
-        <td><span class="name">${appGlyph(a)}<span title="${esc(a.name)}">${esc(a.name)}</span>${a.store ? '<span class="rfs-badge b-steel"><span class="k">[store]</span></span>' : ""}</span></td>
+    ? rows.map((a) => {
+        const srcTag = a.source && a.source !== "Desktop"
+          ? `<span class="rfs-badge ${a.is_game ? "b-beacon" : "b-steel"}"><span class="k">[${esc(a.source.toLowerCase())}]</span></span>`
+          : "";
+        return `<tr>
+        <td><span class="name">${appGlyph(a)}<span title="${esc(a.name)}">${esc(a.name)}</span>${srcTag}</span></td>
         <td class="mute" title="${esc(a.publisher)}">${esc(a.publisher)}</td>
         <td class="num">${a.size ? bytes(a.size) : "—"} ${a.size && !a.size_measured ? '<span class="mute">[est]</span>' : ""}</td>
         <td class="mute mono">${esc(a.installed || "—")}</td>
@@ -1211,16 +1282,273 @@ function renderApps() {
         <td><div class="acts">
           <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-leftovers="${esc(a.id)}" data-name="${esc(a.name)}" title="Check AppData folders" aria-label="Check app data folders for ${esc(a.name)}">${icon("archive", "rfs-icon-sm")}</button>
           ${a.install_location ? `<button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(a.install_location)}" title="Show install folder" aria-label="Show ${esc(a.name)} install folder">${icon("folder", "rfs-icon-sm")}</button>` : ""}
-          <button class="rfs-btn rfs-btn-fault-outline rfs-btn-sm" type="button" data-uninstall="${esc(a.id)}" data-name="${esc(a.name)}">Uninstall</button>
-        </div></td></tr>`).join("")
+          ${a.uninstall || a.quiet_uninstall ? `<button class="rfs-btn rfs-btn-fault-outline rfs-btn-sm" type="button" data-uninstall="${esc(a.id)}" data-name="${esc(a.name)}">Uninstall</button>` : ""}
+        </div></td></tr>`;
+      }).join("")
     : `<tr><td colspan="6" class="mute">[empty] no apps match the filter</td></tr>`;
 }
 $("#app-filter").addEventListener("input", renderApps);
 $("#app-kind").addEventListener("change", renderApps);
 $("#app-sort").addEventListener("change", renderApps);
 
+// ---------- file-type breakdown ----------
+const CAT_COLORS = {
+  videos: "var(--rfs-beacon)",
+  vm_images: "var(--rfs-fault)",
+  models_data: "var(--rfs-warn)",
+  games_assets: "var(--rfs-steel)",
+  archives: "var(--rfs-steel-ink)",
+  media_audio: "var(--rfs-signal)",
+  code_docs: "var(--rfs-viz-4, #8896a8)",
+  other: "var(--rfs-viz-6, #5a6472)",
+};
+
+async function loadBreakdown() {
+  const sec = $("#breakdown-section");
+  if (!state.summary) { sec.hidden = true; return; }
+  try {
+    const rep = await invoke("category_breakdown");
+    if (!rep || !rep.categories || !rep.categories.length) { sec.hidden = true; return; }
+    sec.hidden = false;
+    $("#breakdown-bar").innerHTML = rep.categories
+      .map((c) => `<button type="button" style="flex:${Math.max(c.share_pct, 0.5).toFixed(2)};background:${CAT_COLORS[c.id] || CAT_COLORS.other}" data-open-cat="${esc(c.id)}" title="${esc(c.label)}: ${bytes(c.bytes)} (${c.share_pct.toFixed(1)}%)"></button>`)
+      .join("");
+    $("#breakdown-legend").innerHTML = rep.categories
+      .map((c) => `<button type="button" class="cat-pill" data-open-cat="${esc(c.id)}">
+        <span class="cat-dot" style="background:${CAT_COLORS[c.id] || CAT_COLORS.other}"></span>
+        <span>${esc(c.label)}</span>
+        <span class="mono mute">${bytes(c.bytes)} (${c.share_pct.toFixed(0)}%)</span>
+      </button>`)
+      .join("");
+    const staleBtn = $("#stale-pill-btn");
+    if (rep.stale_large_files > 0) {
+      staleBtn.hidden = false;
+      staleBtn.textContent = `Stale >= 100 MB (180d+): ${bytes(rep.stale_large_bytes)} (${num(rep.stale_large_files)} files)`;
+    } else {
+      staleBtn.hidden = true;
+    }
+  } catch {
+    sec.hidden = true;
+  }
+}
+
+document.addEventListener("click", (e) => {
+  const cat = e.target.closest("[data-open-cat]");
+  if (cat) {
+    openSearchDialog({ category: cat.dataset.openCat, kind: "files" });
+  }
+});
+$("#stale-pill-btn").addEventListener("click", () => {
+  openSearchDialog({ minMb: "100", minAge: "180", kind: "files" });
+});
+
+// ---------- changes / snapshot diff ----------
+function signedBytes(delta) {
+  const sign = delta >= 0 ? "+" : "-";
+  return `${sign}${bytes(Math.abs(delta))}`;
+}
+
+async function loadSnapshots() {
+  const body = $("#diff-body");
+  const sel = $("#diff-snap");
+  if (!state.summary) {
+    sel.replaceChildren();
+    body.innerHTML = `<div class="rfs-state-box is-empty">${badge("steel", "empty", "no scan yet")}<p>Scan a drive or folder first to track growth over time.</p></div>`;
+    return;
+  }
+  try {
+    const snaps = await invoke("list_snapshots", { root: state.summary.root });
+    const currentTs = state.summary.saved_at || 0;
+    const earlier = snaps.filter((s) => !currentTs || s.saved_at < currentTs);
+    const list = earlier.length ? earlier : snaps;
+    sel.replaceChildren(
+      ...list.map((s) => {
+        const o = document.createElement("option");
+        o.value = s.id;
+        const dt = new Date(s.saved_at * 1000).toLocaleString();
+        o.textContent = `${dt} (${shortAgo(s.saved_at)} · ${bytes(s.allocated)})`;
+        return o;
+      }),
+    );
+    $("#diff-run-btn").disabled = list.length === 0;
+    if (earlier.length === 0) {
+      body.innerHTML = `<div class="rfs-state-box is-empty">${badge("steel", "ready", "1 snapshot saved")}<p>Run another scan of <span class="mono">${esc(state.summary.root)}</span> later to see exactly which folders grew or shrank.</p></div>`;
+      return;
+    }
+    await runDiff();
+  } catch (e) {
+    body.innerHTML = `<div class="rfs-state-box is-empty">${badge("fail", "x", "error")}<p>${esc(String(e))}</p></div>`;
+  }
+}
+
+async function runDiff() {
+  const fromId = $("#diff-snap").value;
+  if (!fromId || !state.summary) return;
+  const minMb = Number($("#diff-min").value) || 5;
+  const body = $("#diff-body");
+  body.innerHTML = `<div class="rfs-skeleton" style="block-size:4rem" aria-label="Comparing snapshots"></div>`;
+  try {
+    const rep = await invoke("diff_snapshots", { fromId, minMb });
+    const rowHtml = (entry) => {
+      const up = entry.delta_bytes >= 0;
+      return `<div class="diff-row">
+        <span class="diff-delta ${up ? "is-up" : "is-down"}">${signedBytes(entry.delta_bytes)}</span>
+        <span class="path mono" title="${esc(entry.path)}">${esc(entry.path)}</span>
+        <span class="mute mono">now ${bytes(entry.after_bytes)}</span>
+        <div class="acts">
+          <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-jump="${esc(entry.path)}" title="View in Folders" aria-label="View ${esc(entry.path)} in Folders">${icon("search", "rfs-icon-sm")}</button>
+          <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-copy="${esc(entry.path)}" title="Copy path" aria-label="Copy path">${icon("copy", "rfs-icon-sm")}</button>
+          <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(entry.path)}" title="Show in Explorer" aria-label="Show in Explorer">${icon("folder", "rfs-icon-sm")}</button>
+        </div>
+      </div>`;
+    };
+    const netCls = rep.net_bytes > 0 ? "is-up" : rep.net_bytes < 0 ? "is-down" : "";
+    body.innerHTML = `<div class="diff-summary">
+      <div class="rfs-card stat">
+        <span class="rfs-badge b-steel"><span class="k">[net]</span> change</span>
+        <strong class="big mono ${netCls}">${signedBytes(rep.net_bytes)}</strong>
+        <span class="mute">${bytes(rep.before_bytes)} → ${bytes(rep.after_bytes)}</span>
+      </div>
+      <div class="rfs-card stat">
+        <span class="rfs-badge b-warn"><span class="k">[+]</span> grew</span>
+        <strong class="big mono">${rep.grown.length}</strong>
+        <span class="mute">Folders above ${minMb} MB threshold</span>
+      </div>
+      <div class="rfs-card stat">
+        <span class="rfs-badge b-ok"><span class="k">[-]</span> freed</span>
+        <strong class="big mono">${rep.shrunk.length}</strong>
+        <span class="mute">Folders above ${minMb} MB threshold</span>
+      </div>
+    </div>
+    ${rep.grown.length ? `<div class="section-head"><h2>Grew most</h2></div><div class="diff-list">${rep.grown.map(rowHtml).join("")}</div>` : ""}
+    ${rep.shrunk.length ? `<div class="section-head"><h2>Freed most</h2></div><div class="diff-list">${rep.shrunk.map(rowHtml).join("")}</div>` : ""}
+    ${!rep.grown.length && !rep.shrunk.length ? `<div class="rfs-state-box is-empty">${badge("ok", "ok", "no large changes")}<p>No folder changed by at least ${minMb} MB between these snapshots.</p></div>` : ""}`;
+  } catch (e) {
+    toast("fail", String(e));
+    body.innerHTML = `<div class="rfs-state-box is-empty">${badge("fail", "x", "error")}<p>${esc(String(e))}</p></div>`;
+  }
+}
+$("#diff-run-btn").addEventListener("click", runDiff);
+$("#diff-snap").addEventListener("change", runDiff);
+$("#diff-min").addEventListener("change", runDiff);
+
+// ---------- drive-wide search (Ctrl+K) ----------
+let searchReq = 0;
+let searchTimer = null;
+
+function openSearchDialog(preset = {}) {
+  if (!state.summary) { toast("warn", "Scan a drive or folder first."); return; }
+  const dlg = $("#search-dlg");
+  $("#search-q").value = preset.query || "";
+  $("#search-cat").value = preset.category || "";
+  $("#search-min").value = preset.minMb || "0";
+  $("#search-age").value = preset.minAge || "0";
+  $("#search-kind").value = preset.kind || "all";
+  if (!dlg.open) dlg.showModal();
+  $("#search-q").focus();
+  $("#search-q").select();
+  runSearch();
+}
+
+async function runSearch() {
+  if (!state.summary) return;
+  const req = ++searchReq;
+  const minMb = Number($("#search-min").value) || 0;
+  const minAge = Number($("#search-age").value) || 0;
+  const query = {
+    query: $("#search-q").value.trim(),
+    category: $("#search-cat").value || null,
+    min_bytes: minMb > 0 ? minMb * 1024 * 1024 : null,
+    min_age_days: minAge > 0 ? minAge : null,
+    kind: $("#search-kind").value || "all",
+    limit: 250,
+  };
+  try {
+    const rep = await invoke("search_scan", { query });
+    if (req !== searchReq) return;
+    $("#search-meta").textContent = `${num(rep.total_matches)} matches · ${bytes(rep.total_bytes)}`;
+    $("#search-table tbody").innerHTML = rep.items.length
+      ? rep.items.map((h) => {
+          let folder = h.path.slice(0, h.path.lastIndexOf("\\"));
+          if (folder.endsWith(":")) folder += "\\";
+          return `<tr>
+            <td><span class="name">${icon(h.is_dir ? "folder" : "file", "rfs-icon-sm rfs-icon-mute")}<span title="${esc(h.name)}">${esc(h.name)}</span></span></td>
+            <td><div class="folder" title="${esc(folder)}">${esc(folder)}</div></td>
+            <td class="num">${bytes(h.allocated)}</td>
+            <td class="mute">${ago(h.modified)}</td>
+            <td><div class="acts">
+              <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-jump="${esc(h.path)}" title="View in Folders" aria-label="View ${esc(h.name)} in Folders">${icon("search", "rfs-icon-sm")}</button>
+              <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-copy="${esc(h.path)}" title="Copy path" aria-label="Copy path">${icon("copy", "rfs-icon-sm")}</button>
+              <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(h.path)}" title="Show in Explorer" aria-label="Show in Explorer">${icon("folder", "rfs-icon-sm")}</button>
+              <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-recycle="${esc(h.path)}" data-name="${esc(h.name)}" data-size="${bytes(h.allocated)}" title="Move to Recycle Bin" aria-label="Move ${esc(h.name)} to the Recycle Bin">${icon("trash", "rfs-icon-sm rfs-icon-fail")}</button>
+            </div></td></tr>`;
+        }).join("")
+      : `<tr><td colspan="5" class="mute">[empty] no matching items</td></tr>`;
+  } catch (e) {
+    toast("fail", String(e));
+  }
+}
+
+$("#search-open-btn").addEventListener("click", () => openSearchDialog());
+$("#search-close-btn").addEventListener("click", () => $("#search-dlg").close());
+$("#search-q").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(runSearch, 140);
+});
+for (const sel of ["#search-cat", "#search-min", "#search-age", "#search-kind"]) {
+  $(sel).addEventListener("change", runSearch);
+}
+document.addEventListener("click", (e) => {
+  const p = e.target.closest("[data-search-preset]");
+  if (!p) return;
+  const k = p.dataset.searchPreset;
+  if (k === "vhdx") openSearchDialog({ query: "*.vhdx", kind: "files" });
+  else if (k === "iso") openSearchDialog({ query: "*.iso", kind: "files" });
+  else if (k === "log") openSearchDialog({ query: "*.log", kind: "files" });
+  else if (k === "stale") openSearchDialog({ minMb: "100", minAge: "180", kind: "files" });
+});
+
+// ---------- tools / Explorer menu / MCP dialog ----------
+let shellMenuEnabled = false;
+async function syncShellMenuBtn() {
+  const btn = $("#shell-menu-toggle");
+  try {
+    shellMenuEnabled = await invoke("shell_menu_status");
+    btn.textContent = shellMenuEnabled ? "Remove menu entry" : "Add to Explorer menu";
+  } catch {
+    btn.textContent = "Unavailable";
+  }
+}
+$("#settings-btn").addEventListener("click", async () => {
+  const dlg = $("#settings-dlg");
+  if (!dlg.open) dlg.showModal();
+  await syncShellMenuBtn();
+});
+$("#shell-menu-toggle").addEventListener("click", async () => {
+  const btn = $("#shell-menu-toggle");
+  btn.disabled = true;
+  try {
+    shellMenuEnabled = await invoke("set_shell_menu", { enable: !shellMenuEnabled });
+    toast("ok", shellMenuEnabled
+      ? 'Added "Scan with disk-sift" to the Explorer right-click menu.'
+      : "Removed Explorer right-click menu entry.");
+    await syncShellMenuBtn();
+  } catch (e) {
+    toast("fail", String(e));
+  } finally {
+    btn.disabled = false;
+  }
+});
+$("#copy-mcp-btn").addEventListener("click", () => copyText($("#mcp-cmd-text").textContent));
+
 // ---------- keyboard shortcuts ----------
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") hideMapMenu();
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    openSearchDialog();
+    return;
+  }
   if (e.key === "F5") {
     e.preventDefault();
     if (!state.scanning) {
@@ -1273,5 +1601,10 @@ $("#elevate-btn").addEventListener("click", askElevate);
   await loadDrives();
   renderSuggestions();
   renderDupes();
-  if (st.summary) await applySummary(st.summary);
+  const initialScan = await invoke("take_initial_scan").catch(() => null);
+  if (initialScan) {
+    startScan(initialScan);
+  } else if (st.summary) {
+    await applySummary(st.summary);
+  }
 })();
