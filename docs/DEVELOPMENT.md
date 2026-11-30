@@ -35,7 +35,7 @@ Tests build throwaway folder trees under `%TEMP%` and read the real registry; th
 python tools\make-icon.py
 ```
 
-`tools/make-icon.py` regenerates the disk-sift logo across `ui/assets/mark.svg`, `docs/assets/icon.svg`, `docs/favicon.ico`, `docs/apple-touch-icon.png`, `docs/assets/icon-{192,512}.png`, and `app/icons/*`.
+`tools/make-icon.py` regenerates the disk-sift logo across `ui/assets/mark.svg`, `docs/assets/icon.svg`, `docs/favicon.ico`, `docs/apple-touch-icon.png`, `docs/assets/icon-{192,512}.png`, and `app/icons/*`. `tools/make-winget.py` generates Winget 1.6 manifests from a published release version and SHA-256 hash.
 
 With `rfs-brand` cloned next to this repository:
 

@@ -13,7 +13,7 @@ Start `disk-sift.exe`. It opens on the **Overview** tab with one card per fixed 
 7. **Changes** compares the active scan against any earlier saved snapshot (up to 8 retained per drive/folder) to pinpoint which folders grew or shrank.
 8. **Apps** lists desktop, Microsoft Store (MSIX), and game library (Steam, Epic Games, GOG, Xbox, Battle.net) apps with extracted icons, measured sizes, install date, real last-used time, **Reload**, **Export CSV**, associated-folder inspection, and **Uninstall**. When an uninstaller finishes and removes the app, disk-sift checks for leftover folders (`AppData`, `ProgramData`, profile dotfiles, Store package data, and remaining install files) and prompts you to keep them or move selected ones to the Recycle Bin—nothing is removed automatically.
 9. **Search (`Ctrl+K`)** searches the entire in-memory scan tree in milliseconds by substring or glob (`*.vhdx`, `*.iso`, `node_modules`), category, minimum size, and age.
-10. **Tools** in the header lets you toggle the optional per-user Windows Explorer right-click menu (`Scan with disk-sift`, no admin needed) and copy the read-only `disk-sift-cli.exe mcp` command.
+10. The **gear button** in the header opens **Tools** to toggle the optional per-user Windows Explorer right-click menu (`Scan with disk-sift`, no admin needed) and copy the read-only `disk-sift-cli.exe mcp` command.
 
 Keyboard shortcuts: `Ctrl+K` drive-wide search, `F5` rescan, `Ctrl+F` focus current filter, `Esc` clear filter or close dialog, `Backspace` / `Alt+Left` up one folder.
 
@@ -33,7 +33,7 @@ Whatever the UI sends, the Rust side refuses to remove a drive root, anything un
 
 ### Admin mode
 
-disk-sift never needs admin rights. **Run as administrator** restarts it through the normal Windows prompt. Elevated, it:
+disk-sift never needs admin rights. **Admin mode** on the right side of the tab bar restarts it through the normal Windows prompt. Elevated, it:
 
 - reads the NTFS Master File Table (`$MFT`) directly on fixed NTFS drives for multi-second scans with accurate hard-link accounting (falling back to the folder walk with `SeBackupPrivilege` if needed);
 - reads `C:\Windows\Prefetch`, so apps launched outside Explorer still get a "last used" date;

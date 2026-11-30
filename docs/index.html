@@ -272,7 +272,7 @@
                 </tr>
                 <tr data-risk="safe">
                   <td>Package caches</td>
-                  <td>npm, pip, Yarn, pnpm, Go, Cargo (cache + unpacked src), uv, Gradle, NuGet</td>
+                  <td>npm, pip, Yarn, Go, Cargo (cache + unpacked src), uv, Gradle, NuGet</td>
                   <td class="mono">200 MB–1 GB</td>
                   <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
                   <td>Empty folder</td>
@@ -292,11 +292,18 @@
                   <td>Empty Recycle Bin</td>
                 </tr>
                 <tr data-risk="review">
-                  <td>Active builds &amp; venvs</td>
-                  <td>Recently modified build folders and Python <code>.venv</code> / <code>venv</code></td>
-                  <td class="mono">100 MB</td>
+                  <td>Active builds, stores &amp; IDEs</td>
+                  <td>Active build folders, Python <code>.venv</code>, pnpm store, Conda/Mamba, Rustup toolchains, JetBrains caches</td>
+                  <td class="mono">100 MB–1 GB</td>
                   <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
-                  <td>Recycle</td>
+                  <td>Recycle / empty</td>
+                </tr>
+                <tr data-risk="review">
+                  <td>Model caches</td>
+                  <td>Hugging Face, Ollama, LM Studio, and PyTorch model weight caches</td>
+                  <td class="mono">500 MB–1 GB</td>
+                  <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
+                  <td>Empty folder</td>
                 </tr>
                 <tr data-risk="review">
                   <td>Emulators &amp; disk images</td>
@@ -314,15 +321,15 @@
                 </tr>
                 <tr data-risk="review">
                   <td>Unused apps</td>
-                  <td>Desktop and Store apps unused 120+ days, or no record and installed 180+ days ago (1 GB+)</td>
+                  <td>Desktop, Store, and game library apps unused 120+ days, or no record and installed 180+ days ago (1 GB+)</td>
                   <td class="mono">300 MB</td>
                   <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
                   <td>Uninstall + prompt</td>
                 </tr>
                 <tr data-risk="info">
                   <td>Virtual disks &amp; OS files</td>
-                  <td>WSL / Hyper-V <code>.vhdx</code> compaction hints, <code>hiberfil.sys</code>, <code>Windows.old</code></td>
-                  <td class="mono">4 GB+ / OS</td>
+                  <td>WSL2 (distro-named via Lxss) / Docker Desktop / Hyper-V <code>.vhdx</code> compaction hints, <code>hiberfil.sys</code>, <code>Windows.old</code></td>
+                  <td class="mono">2–4 GB+ / OS</td>
                   <td><span class="rfs-badge b-steel"><span class="k">[i]</span> info</span></td>
                   <td>Guidance only</td>
                 </tr>
@@ -342,7 +349,7 @@
               </div>
               <div>
                 <dt>Move to Recycle Bin</dt>
-                <dd>Uses <code>SHFileOperationW</code> with <code>FOF_ALLOWUNDO</code> and <code>FOF_WANTNUKEWARNING</code> so Windows warns if an item exceeds the bin limit.</dd>
+                <dd>Uses COM <code>IFileOperation</code> with <code>FOFX_ADDUNDORECORD</code> and <code>FOFX_RECYCLEONDELETE</code> so long paths work reliably and Windows warns if an item exceeds the bin limit.</dd>
               </div>
               <div>
                 <dt>Uninstall &amp; leftover prompt</dt>
