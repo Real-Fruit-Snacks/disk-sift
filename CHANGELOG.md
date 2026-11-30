@@ -2,6 +2,11 @@
 
 All notable changes to disk-sift. Versions follow SemVer; tags are `vX.Y.Z`.
 
+## 0.2.1
+
+- Redesigned the desktop header into a balanced 2-tier layout with a joined Drive + **Scan** control, quiet **Folder** action, recessed **Search scan… (`Ctrl K`)** command trigger, gear **Tools** button, unified control height, and mode/admin controls docked on the right side of the navigation rail.
+- Prevented header buttons from shrinking below their label width when resizing the window.
+
 ## 0.2.0
 
 ### New Features
