@@ -68,11 +68,11 @@
             <div class="hero-rule" aria-hidden="true"></div>
             <p class="lede">Find large files, duplicate copies, caches, stale build output, and unused desktop or Microsoft Store apps on Windows drives. Runs without admin rights by default, switches to direct NTFS <code>$MFT</code> reading when elevated, and never deletes anything without asking.</p>
             <div class="row">
-              <a class="rfs-btn rfs-btn-horizon" href="https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.1.1/disk-sift-v0.1.1-x86_64-pc-windows-msvc.zip">Download v0.1.1 (.zip)</a>
+              <a class="rfs-btn rfs-btn-horizon" href="https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.2.0/disk-sift-v0.2.0-x86_64-pc-windows-msvc.zip">Download v0.2.0 (.zip)</a>
               <a class="rfs-btn rfs-btn-outline" href="https://github.com/Real-Fruit-Snacks/disk-sift/releases">Releases</a>
               <a class="rfs-btn rfs-btn-ghost" href="https://github.com/Real-Fruit-Snacks/disk-sift">GitHub</a>
             </div>
-            <p class="release-meta">v0.1.1 · portable archive (<code>disk-sift.exe</code> + <code>disk-sift-cli.exe</code>) · <a href="https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.1.1/SHA256SUMS.txt">SHA256SUMS.txt</a> · MIT</p>
+            <p class="release-meta">v0.2.0 · portable archive (<code>disk-sift.exe</code> + <code>disk-sift-cli.exe</code>) · <a href="https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.2.0/SHA256SUMS.txt">SHA256SUMS.txt</a> · MIT</p>
           </div>
 
           <div class="specimen" aria-label="Interactive drive breakdown preview">
@@ -431,10 +431,11 @@
           </div>
 
           <dl class="spec-list">
-            <div><dt><code>disk-sift-cli scan &lt;root&gt; [--top N] [--threads N] [--json]</code></dt><dd>Scans a fixed drive or folder and prints the largest folders and files by allocated bytes on disk.</dd></div>
-            <div><dt><code>disk-sift-cli suggest &lt;root&gt; [--json]</code></dt><dd>Runs the full suggestion rule set and app inventory without changing anything on disk.</dd></div>
-            <div><dt><code>disk-sift-cli dupes &lt;root&gt; [--min-mb N] [--json]</code></dt><dd>Finds exact-content duplicate files with 2-stage SHA-256 and groups them by wasted space.</dd></div>
-            <div><dt><code>disk-sift-cli apps [--json]</code> · <code>disk-sift-cli drives [--json]</code></dt><dd>Lists installed desktop and Store apps with last-used timestamps, or lists fixed local drives with free space. Respects <code>NO_COLOR</code>; exit codes <code>0</code> ok, <code>1</code> runtime error, <code>2</code> usage error.</dd></div>
+            <div><dt><code>disk-sift-cli scan &lt;root&gt; [--top N] [--threads N] [--save] [--json]</code></dt><dd>Scans a fixed drive or folder, prints the largest folders and files by allocated bytes on disk, and optionally saves a snapshot to history.</dd></div>
+            <div><dt><code>disk-sift-cli search &lt;query&gt; [root]</code> · <code>breakdown [root]</code></dt><dd>Searches the scan tree by substring, glob (<code>*.vhdx</code>), category, size, or age, or prints a single-pass file-type breakdown with stale large-file totals.</dd></div>
+            <div><dt><code>disk-sift-cli history [root]</code> · <code>diff [root] [--since ID]</code></dt><dd>Lists rolling scan snapshots (up to 8 per drive/folder) and reports which folders grew or shrank most since an earlier snapshot.</dd></div>
+            <div><dt><code>disk-sift-cli suggest &lt;root&gt;</code> · <code>dupes &lt;root&gt; [--min-mb N]</code></dt><dd>Runs the full suggestion rule set (including WSL2, Docker, and model caches) or 2-stage SHA-256 duplicate detection without modifying disk.</dd></div>
+            <div><dt><code>disk-sift-cli apps</code> · <code>drives</code> · <code>mcp</code></dt><dd>Lists desktop, Store, and game library apps or fixed drives, or starts a strictly read-only Model Context Protocol (MCP) JSON-RPC server over stdio. Respects <code>NO_COLOR</code>; exit codes <code>0</code> ok, <code>1</code> error, <code>2</code> usage.</dd></div>
           </dl>
         </section>
 
@@ -459,7 +460,7 @@
         </section>
 
         <footer>
-          <p><strong>disk-sift 0.1.1</strong> · MIT License · an <a href="https://real-fruit-snacks.github.io/">RFS</a> tool</p>
+          <p><strong>disk-sift 0.2.0</strong> · MIT License · an <a href="https://real-fruit-snacks.github.io/">RFS</a> tool</p>
           <div class="foot-links">
             <a href="https://github.com/Real-Fruit-Snacks/disk-sift">Source</a>
             <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/USAGE.md">Usage</a>
