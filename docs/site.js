@@ -58,32 +58,81 @@
     syncTheme();
   }
 
+  const tileInfo = {
+    users: {
+      path: "C:\\Users\\me",
+      note: "Browser caches, package stores, Downloads, and project builds",
+      badgeClass: "b-ok",
+      badgeK: "[ok]",
+      badgeText: "24.8 GB safe",
+    },
+    projects: {
+      path: "C:\\Users\\me\\Projects",
+      note: "Stale Rust target/ and node_modules untouched 14+ days",
+      badgeClass: "b-ok",
+      badgeK: "[ok]",
+      badgeText: "18.4 GB reclaimable",
+    },
+    programs: {
+      path: "C:\\Program Files",
+      note: "Protected system path — apps removed only via their own uninstaller",
+      badgeClass: "b-steel",
+      badgeK: "[i]",
+      badgeText: "protected",
+    },
+    windows: {
+      path: "C:\\Windows",
+      note: "Hard-protected except Temp, SoftwareDistribution\\Download, and Minidump",
+      badgeClass: "b-warn",
+      badgeK: "[!]",
+      badgeText: "admin for caches",
+    },
+  };
+
+  const tiles = document.querySelectorAll("[data-tile]");
+  const rPath = document.getElementById("spec-path");
+  const rNote = document.getElementById("spec-note");
+  const rBadge = document.getElementById("spec-badge");
+  tiles.forEach((tile) => {
+    tile.addEventListener("click", () => {
+      const info = tileInfo[tile.dataset.tile];
+      if (!info) return;
+      tiles.forEach((t) => t.setAttribute("aria-pressed", String(t === tile)));
+      if (rPath) rPath.textContent = info.path;
+      if (rNote) rNote.textContent = info.note;
+      if (rBadge) {
+        rBadge.className = `rfs-badge ${info.badgeClass}`;
+        rBadge.innerHTML = `<span class="k">${info.badgeK}</span> ${info.badgeText}`;
+      }
+    });
+  });
+
   const modeData = {
     standard: {
       svgScan1: "NtQueryDirectoryFile",
       svgScan2: "28 threads · ~19 s warm",
       svgRank2: "PCA / Steam / UserAssist",
       scanner: "NtQueryDirectoryFile + relative NtOpenFile",
-      scannerNote: "Parallel rayon pool (one thread per logical CPU). About 19 s warm / 55 s cold on 2.14M files. Never follows junctions or hydrates OneDrive files.",
+      scannerNote: "Parallel rayon pool (one thread per logical CPU). About 19 s warm or 55 s cold on 2.14M files. Never follows junctions or hydrates OneDrive files.",
       links: "Counted per directory entry",
-      linksNote: "Hard-linked OS folders such as C:\\Windows\\WinSxS read larger than physical disk usage until elevated.",
+      linksNote: "Hard-linked OS folders such as <code>C:\\Windows\\WinSxS</code> read larger than physical disk usage until elevated.",
       usage: "Processes, Windows PCA, Steam, UserAssist",
-      usageNote: "Matches running processes, Windows 11 PCA launch logs, Steam manifests and localconfig.vdf, and Explorer UserAssist across desktop and Store apps.",
+      usageNote: "Matches running processes, Windows 11 PCA launch logs, Steam manifests and <code>localconfig.vdf</code>, and Explorer UserAssist across desktop and Store apps.",
       cleanup: "User temp, caches, build folders, Recycle Bin, uninstallers",
-      cleanupNote: "System-owned caches (C:\\Windows\\Temp and SoftwareDistribution\\Download) stay read-only until elevated.",
+      cleanupNote: "System-owned caches (<code>C:\\Windows\\Temp</code> and <code>SoftwareDistribution\\Download</code>) stay read-only until elevated.",
     },
     admin: {
       svgScan1: "Direct NTFS $MFT",
       svgScan2: "2 MiB chunks · deduplicated",
       svgRank2: "PCA / Steam / Prefetch",
       scanner: "Direct NTFS $MFT sequential reader (2 MiB chunks)",
-      scannerNote: "Reads the Master File Table straight from the volume handle in seconds, falling back to folder walk with SeBackupPrivilege if needed.",
+      scannerNote: "Reads the Master File Table straight from the volume handle in seconds, falling back to folder walk with <code>SeBackupPrivilege</code> if needed.",
       links: "Deduplicated by MFT file record",
-      linksNote: "Each file record is counted once, so C:\\Windows\\WinSxS reflects actual allocated bytes on disk.",
+      linksNote: "Each file record is counted once, so <code>C:\\Windows\\WinSxS</code> reflects actual allocated bytes on disk.",
       usage: "All standard signals + Windows Prefetch",
-      usageNote: "Adds %windir%\\Prefetch\\*.pf modified times so background or CLI-launched apps also report last-used dates.",
+      usageNote: "Adds <code>%windir%\\Prefetch\\*.pf</code> modified times so background or CLI-launched apps also report last-used dates.",
       cleanup: "Everything in standard mode + Windows temp & update cache",
-      cleanupNote: "Can empty C:\\Windows\\Temp and C:\\Windows\\SoftwareDistribution\\Download while keeping the same hard protected-path guard.",
+      cleanupNote: "Can empty <code>C:\\Windows\\Temp</code> and <code>C:\\Windows\\SoftwareDistribution\\Download</code> while keeping the same hard protected-path guard.",
     },
   };
 
@@ -119,21 +168,25 @@
   wireSegmented(document.getElementById("mode-seg"), (btn) => {
     const d = modeData[btn.dataset.mode];
     if (!d) return;
-    const set = (id, text) => {
+    const setText = (id, text) => {
       const el = document.getElementById(id);
       if (el) el.textContent = text;
     };
-    set("svg-scan-1", d.svgScan1);
-    set("svg-scan-2", d.svgScan2);
-    set("svg-rank-2", d.svgRank2);
-    set("m-scanner", d.scanner);
-    set("m-scanner-note", d.scannerNote);
-    set("m-links", d.links);
-    set("m-links-note", d.linksNote);
-    set("m-usage", d.usage);
-    set("m-usage-note", d.usageNote);
-    set("m-cleanup", d.cleanup);
-    set("m-cleanup-note", d.cleanupNote);
+    const setHtml = (id, html) => {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = html;
+    };
+    setText("svg-scan-1", d.svgScan1);
+    setText("svg-scan-2", d.svgScan2);
+    setText("svg-rank-2", d.svgRank2);
+    setText("m-scanner", d.scanner);
+    setHtml("m-scanner-note", d.scannerNote);
+    setText("m-links", d.links);
+    setHtml("m-links-note", d.linksNote);
+    setText("m-usage", d.usage);
+    setHtml("m-usage-note", d.usageNote);
+    setText("m-cleanup", d.cleanup);
+    setHtml("m-cleanup-note", d.cleanupNote);
   });
 
   const ruleRows = document.querySelectorAll("#rules-body tr");
