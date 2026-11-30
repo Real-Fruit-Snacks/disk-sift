@@ -14,53 +14,62 @@
 </head>
 <body class="rfs-shell">
   <header class="rfs-shell-header hdr">
+    <div class="hdr-beam" aria-hidden="true"></div>
     <div class="hdr-row">
       <div class="brand">
-        <img src="assets/mark.svg" alt="" width="28" height="28">
+        <img src="assets/mark.svg" alt="" width="24" height="24">
         <span>disk-sift</span>
       </div>
+      <span class="hdr-sep" aria-hidden="true"></span>
       <div class="hdr-controls">
-        <label class="visually-hidden" for="drive-select">Drive</label>
-        <select id="drive-select" class="rfs-select" aria-label="Drive to scan"></select>
-        <button id="scan-btn" class="rfs-btn rfs-btn-horizon" type="button" title="Scan selected drive">
-          <svg class="rfs-icon" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-search"/></svg>
-          <span>Scan</span>
-        </button>
-        <button id="pick-folder-btn" class="rfs-btn rfs-btn-outline" type="button" title="Scan a specific folder">
+        <div class="scan-group">
+          <label class="visually-hidden" for="drive-select">Drive</label>
+          <select id="drive-select" class="rfs-select" aria-label="Drive to scan"></select>
+          <button id="scan-btn" class="rfs-btn rfs-btn-horizon" type="button" title="Scan selected drive">
+            <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-search"/></svg>
+            <span>Scan</span>
+          </button>
+        </div>
+        <button id="pick-folder-btn" class="rfs-btn rfs-btn-ghost hdr-ghost" type="button" title="Scan a specific folder">
           <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-folder"/></svg>
           <span>Folder</span>
         </button>
-        <button id="search-open-btn" class="rfs-btn rfs-btn-outline" type="button" title="Search entire scan (Ctrl+K)">
-          <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-search"/></svg>
-          <span>Search</span>
-        </button>
-        <button id="cancel-btn" class="rfs-btn rfs-btn-outline" type="button" hidden>Stop</button>
+        <button id="cancel-btn" class="rfs-btn rfs-btn-fault-outline hdr-stop" type="button" hidden>Stop</button>
       </div>
       <div class="hdr-end">
-        <span id="mode-badge" class="rfs-badge b-steel"><span class="k">[i]</span> standard user</span>
-        <button id="elevate-btn" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">
-          <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-shield"/></svg>
-          <span>Run as administrator</span>
+        <button id="search-open-btn" class="search-trigger" type="button" title="Search entire scan (Ctrl+K)">
+          <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-search"/></svg>
+          <span class="search-trigger-label">Search scan…</span>
+          <kbd class="rfs-kbd">Ctrl K</kbd>
         </button>
-        <button id="settings-btn" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" title="Explorer menu and MCP settings">
-          <span>Tools</span>
+        <button id="settings-btn" class="rfs-btn rfs-btn-ghost hdr-icon-btn" type="button" title="Tools, Explorer menu &amp; MCP" aria-label="Tools, Explorer menu and MCP">
+          <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-settings"/></svg>
         </button>
         <button id="theme-btn" class="theme-toggle" type="button" aria-pressed="false" aria-label="Switch between LX 263 Dark and LX 512 Light">
           <span class="sw" aria-hidden="true"></span>
-          <span class="t-dark">LX 263 Dark</span>
-          <span class="t-light">LX 512 Light</span>
+          <span class="t-dark">LX 263</span>
+          <span class="t-light">LX 512</span>
         </button>
       </div>
     </div>
-    <nav class="rfs-tablist" role="tablist" aria-label="Views">
-      <button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">Overview</button>
-      <button role="tab" id="tab-suggest" aria-controls="panel-suggest" aria-selected="false" tabindex="-1">Suggestions <span class="count" id="suggest-count"></span></button>
-      <button role="tab" id="tab-folders" aria-controls="panel-folders" aria-selected="false" tabindex="-1">Folders</button>
-      <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="false" tabindex="-1">Large files</button>
-      <button role="tab" id="tab-dupes" aria-controls="panel-dupes" aria-selected="false" tabindex="-1">Duplicates <span class="count" id="dupes-count"></span></button>
-      <button role="tab" id="tab-changes" aria-controls="panel-changes" aria-selected="false" tabindex="-1">Changes</button>
-      <button role="tab" id="tab-apps" aria-controls="panel-apps" aria-selected="false" tabindex="-1">Apps <span class="count" id="apps-count"></span></button>
-    </nav>
+    <div class="hdr-nav-row">
+      <nav class="rfs-tablist" role="tablist" aria-label="Views">
+        <button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">Overview</button>
+        <button role="tab" id="tab-suggest" aria-controls="panel-suggest" aria-selected="false" tabindex="-1">Suggestions <span class="count" id="suggest-count"></span></button>
+        <button role="tab" id="tab-folders" aria-controls="panel-folders" aria-selected="false" tabindex="-1">Folders</button>
+        <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="false" tabindex="-1">Large files</button>
+        <button role="tab" id="tab-dupes" aria-controls="panel-dupes" aria-selected="false" tabindex="-1">Duplicates <span class="count" id="dupes-count"></span></button>
+        <button role="tab" id="tab-changes" aria-controls="panel-changes" aria-selected="false" tabindex="-1">Changes</button>
+        <button role="tab" id="tab-apps" aria-controls="panel-apps" aria-selected="false" tabindex="-1">Apps <span class="count" id="apps-count"></span></button>
+      </nav>
+      <div class="hdr-status">
+        <span id="mode-badge" class="rfs-badge b-steel"><span class="k">[i]</span> standard user</span>
+        <button id="elevate-btn" class="rfs-btn rfs-btn-ghost rfs-btn-sm hdr-elevate" type="button" title="Restart as administrator for direct NTFS $MFT scans">
+          <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-shield"/></svg>
+          <span>Admin mode</span>
+        </button>
+      </div>
+    </div>
   </header>
 
   <div class="rfs-scroll-region" id="page-scroll" tabindex="-1">

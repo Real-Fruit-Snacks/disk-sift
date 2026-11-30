@@ -17,29 +17,168 @@ body { margin: 0; background: var(--rfs-bg); color: var(--rfs-text); }
 
 /* ---- Header ---- */
 .rfs-btn { flex-shrink: 0; white-space: nowrap; }
-.hdr { background: var(--rfs-rail); border-bottom: 1px solid var(--rfs-line); padding-inline: clamp(1rem, 2.5vw, 1.75rem); }
-.hdr-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.55rem 0.85rem; min-block-size: 3.75rem; padding-block: 0.45rem; }
-.brand { flex: none; display: inline-flex; align-items: center; gap: 0.6rem; font: 800 1.45rem/1 var(--rfs-font-display); letter-spacing: 0.055em; text-transform: uppercase; white-space: nowrap; }
-.hdr-controls { display: flex; align-items: center; gap: 0.45rem; margin-inline-start: 0.5rem; min-inline-size: 0; }
-.hdr-controls .rfs-select { inline-size: auto; min-inline-size: 12rem; max-inline-size: 16.5rem; flex: 0 1 15rem; }
-.hdr-end { display: flex; align-items: center; gap: 0.5rem; margin-inline-start: auto; flex-shrink: 0; }
-.rfs-tablist { border-bottom: 0; }
+.hdr {
+  position: relative;
+  background: var(--rfs-rail);
+  border-bottom: 1px solid var(--rfs-line);
+  padding-inline: clamp(1rem, 2.5vw, 1.75rem);
+}
+.hdr-beam {
+  position: absolute;
+  inset: 0 0 auto 0;
+  block-size: 2px;
+  background: var(--rfs-horizon-rule);
+  opacity: 0.9;
+}
+.hdr-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 0.75rem;
+  min-block-size: 3.6rem;
+  padding-block: 0.6rem 0.45rem;
+}
+.brand {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  font: 800 1.32rem/1 var(--rfs-font-display);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.hdr-sep {
+  flex: none;
+  inline-size: 1px;
+  block-size: 1.35rem;
+  background: var(--rfs-line-strong);
+  margin-inline: 0.15rem;
+}
+.hdr-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-inline-size: 0;
+}
+.scan-group {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: var(--rfs-radius-sm);
+  box-shadow: inset 0 0 0 1px var(--rfs-line-strong);
+  background: var(--rfs-bg);
+}
+.scan-group .rfs-select {
+  inline-size: auto;
+  min-inline-size: 13rem;
+  max-inline-size: 18rem;
+  min-block-size: 2.25rem;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.84rem;
+  border: 0;
+  border-radius: var(--rfs-radius-sm) 0 0 var(--rfs-radius-sm);
+  background: transparent;
+}
+.scan-group .rfs-btn-horizon {
+  min-block-size: 2.25rem;
+  padding: 0.35rem 1.05rem;
+  font-size: 0.84rem;
+  border-radius: 0 var(--rfs-radius-sm) var(--rfs-radius-sm) 0;
+}
+.hdr-ghost, .hdr-stop {
+  min-block-size: 2.25rem;
+  padding: 0.35rem 0.75rem;
+  font-size: 0.82rem;
+  color: var(--rfs-mute);
+}
+.hdr-ghost:hover { color: var(--rfs-text); }
+.hdr-end {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin-inline-start: auto;
+  flex-shrink: 0;
+}
+.search-trigger {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-block-size: 2.25rem;
+  min-inline-size: 12.5rem;
+  padding: 0.3rem 0.45rem 0.3rem 0.7rem;
+  border-radius: var(--rfs-radius-sm);
+  border: 1px solid var(--rfs-line);
+  background: var(--rfs-bg);
+  color: var(--rfs-mute);
+  font: 500 0.8rem/1 var(--rfs-font-sans);
+  cursor: pointer;
+  transition: border-color var(--rfs-dur-fast) var(--rfs-ease), color var(--rfs-dur-fast) var(--rfs-ease);
+}
+.search-trigger:hover { border-color: var(--rfs-line-strong); color: var(--rfs-text); }
+.search-trigger:focus-visible { outline: 2px solid var(--rfs-focus); outline-offset: 2px; }
+.search-trigger-label { margin-inline-end: auto; }
+.search-trigger .rfs-kbd {
+  font-size: 0.68rem;
+  padding: 0.14em 0.42em;
+  border-bottom-width: 1.5px;
+  color: var(--rfs-mute);
+  background: var(--rfs-surface);
+}
+.hdr-icon-btn {
+  min-block-size: 2.25rem;
+  inline-size: 2.25rem;
+  padding: 0;
+  color: var(--rfs-mute);
+}
+.hdr-icon-btn:hover { color: var(--rfs-text); }
+
+.hdr-nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  border-top: 1px solid color-mix(in oklab, var(--rfs-line) 75%, transparent);
+}
+.hdr-nav-row .rfs-tablist {
+  border-bottom: 0;
+  gap: 0.1rem;
+}
+.hdr-nav-row .rfs-tablist [role="tab"] {
+  min-block-size: 2.45rem;
+  padding: 0.4rem 0.85rem;
+  font-size: 0.84rem;
+}
 .rfs-tablist .count { font: 600 0.72rem/1 var(--rfs-font-mono); color: var(--rfs-beacon-ink); }
+.hdr-status {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+.hdr-status .rfs-badge { font-size: 0.7rem; padding: 0.22rem 0.5rem; }
+.hdr-elevate {
+  min-block-size: 1.85rem;
+  padding: 0.2rem 0.55rem;
+  font-size: 0.75rem;
+  color: var(--rfs-steel-ink);
+}
+.hdr-elevate:hover { color: var(--rfs-text); }
 
 /* Theme toggle and circular view transition */
 .theme-toggle {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  min-block-size: 2.35rem;
-  padding: 0.35rem 0.78rem 0.35rem 0.55rem;
+  gap: 0.48rem;
+  min-block-size: 2.25rem;
+  padding: 0.3rem 0.7rem 0.3rem 0.5rem;
   border-radius: var(--rfs-radius-sm);
-  border: 1px solid var(--rfs-line-strong);
+  border: 1px solid var(--rfs-line);
   background: var(--rfs-surface);
   color: var(--rfs-text);
-  font: 600 0.72rem/1 var(--rfs-font-sans);
-  letter-spacing: 0.08em;
+  font: 600 0.72rem/1 var(--rfs-font-mono);
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   cursor: pointer;
   transition: border-color var(--rfs-dur-fast) var(--rfs-ease);
@@ -280,9 +419,14 @@ td .acts { display: flex; gap: 0.2rem; justify-content: end; align-items: center
 .left-row .path { overflow-wrap: anywhere; }
 
 /* ---- Small screens ---- */
+@media (max-width: 66em) {
+  .hdr-sep { display: none; }
+  .search-trigger { min-inline-size: 9.5rem; }
+}
 @media (max-width: 56em) {
   .hdr-row { flex-wrap: wrap; padding-block: 0.5rem; }
   .hdr-controls { margin-inline-start: 0; }
+  .hdr-nav-row { flex-wrap: wrap; gap: 0.4rem; padding-bottom: 0.35rem; }
   .stat-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sugg { grid-template-columns: auto minmax(0, 1fr); }
   .sugg .size, .sugg .acts { grid-column: 2; justify-self: start; }
