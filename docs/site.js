@@ -26,9 +26,16 @@
   if (themeBtn && meta) {
     const syncTheme = () => {
       const isLight = meta.content === "light";
+      root.setAttribute("data-theme", isLight ? "light" : "dark");
       themeBtn.setAttribute("aria-pressed", String(isLight));
       if (themeColor) themeColor.content = isLight ? "#f5f7f9" : "#050507";
     };
+
+    window.addEventListener("storage", (e) => {
+      if (e.key !== "rfs-theme" && e.key !== "color-scheme") return;
+      meta.content = e.newValue === "light" ? "light" : "dark";
+      syncTheme();
+    });
 
     themeBtn.addEventListener("click", (evt) => {
       const next = meta.content === "light" ? "dark" : "light";
@@ -41,7 +48,7 @@
         } catch {}
         syncTheme();
       };
-      if (!document.startViewTransition) {
+      if (!document.startViewTransition || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
         apply();
         return;
       }

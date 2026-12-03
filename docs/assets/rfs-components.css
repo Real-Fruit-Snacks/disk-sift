@@ -1,4 +1,4 @@
-/* RFS Cyclorama Dawn Drop-In Component Kit v2.3.2 (load after rfs.css).
+/* RFS Cyclorama Dawn Drop-In Component Kit v2.4.0 (load after rfs.css).
    Provides reusable buttons, D · Terminal Token badges, underlines, highlights,
    keycaps, callouts, inputs, syntax roles, stroke icons + opt-in icon motion,
    animated hardware controls (checkboxes, switches, jumping radios, faders),
@@ -2610,6 +2610,24 @@ input[type="range"].rfs-fader::-moz-range-thumb {
 @keyframes rfs-skel-pulse {
   from { opacity: 0.48; }
   to { opacity: 0.92; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rfs-skeleton {
+    animation: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .rfs-btn-sm,
+  .rfs-chip,
+  .rfs-segmented > button {
+    min-block-size: 2.35rem;
+  }
+  .rfs-toast-close {
+    min-block-size: 2.25rem;
+    min-inline-size: 2.25rem;
+  }
 }
 
 @media (forced-colors: active) {
