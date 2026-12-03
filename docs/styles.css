@@ -612,7 +612,7 @@ footer a:hover { text-decoration: underline; }
 
 @media (max-width: 60em) {
   .hero-grid { grid-template-columns: minmax(0, 1fr); }
-  .header-inner { gap: 0.45rem 0.55rem; }
+  .hdr-inner { gap: 0.45rem 0.55rem; }
   .nav { gap: 0.1rem; }
   .nav-link { padding-inline: 0.42rem; font-size: 0.78rem; }
 }
@@ -623,7 +623,7 @@ footer a:hover { text-decoration: underline; }
   .rules-table { min-inline-size: 44rem; }
 }
 @media (max-width: 44em) {
-  .header-inner { padding-block: 0.35rem; gap: 0.25rem 0.55rem; min-block-size: auto; }
+  .hdr-inner { padding-block: 0.35rem; gap: 0.25rem 0.55rem; min-block-size: auto; }
   .nav {
     order: 3;
     flex: 1 0 100%;
