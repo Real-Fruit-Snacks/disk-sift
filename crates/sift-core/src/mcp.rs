@@ -11,7 +11,7 @@
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::process::{Command, Stdio};
+use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::sync::atomic::AtomicBool;
 
 use serde_json::{json, Value};
@@ -641,8 +641,9 @@ fn read_resource(session: &mut Session, uri: &str) -> Result<Value, String> {
             let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
             let (bin, _) = actions::recycle_bin_size();
             let ignored = cache::load_ignored();
+            let pol = policy::load();
             let mut items = rules::suggest(tree, &apps, bin, &Env::from_process());
-            items.retain(|s| !ignored.contains(&s.id));
+            items.retain(|s| !ignored.contains(&s.id) && !pol.blocks_suggestion(s, tree, &apps));
             json!({ "count": items.len(), "suggestions": items })
         }
         "sift://health" => {
@@ -722,6 +723,52 @@ fn focus_running_desktop_window() -> bool {
         }
     }
     false
+}
+
+/// Launches the sibling `disk-sift.exe` GUI completely detached with
+/// `bInheritHandles = FALSE` so the desktop window never inherits the MCP
+/// server's stdin/stdout pipes.
+fn spawn_detached_gui(exe: &std::path::Path, plan_id: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, PROCESS_INFORMATION,
+        STARTUPINFOW,
+    };
+
+    let app = wide_z(&exe.to_string_lossy());
+    let mut cmdline = wide_z(&format!("\"{}\" --plan {plan_id}", exe.display()));
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        CreateProcessW(
+            app.as_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0, // bInheritHandles = FALSE: never leak MCP stdio pipes
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            std::ptr::null(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "CreateProcessW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    unsafe {
+        if !pi.hThread.is_null() {
+            CloseHandle(pi.hThread);
+        }
+        if !pi.hProcess.is_null() {
+            CloseHandle(pi.hProcess);
+        }
+    }
+    Ok(())
 }
 
 fn ok_tool(payload: Value) -> Value {
@@ -955,6 +1002,7 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
             let (bin, _) = actions::recycle_bin_size();
             let ignored = cache::load_ignored();
+            let pol = policy::load();
             let risk_filter = args.get("risk").and_then(|v| v.as_str()).unwrap_or("all");
             let limit = args
                 .get("limit")
@@ -962,7 +1010,7 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                 .unwrap_or(100)
                 .clamp(1, 200) as usize;
             let mut items = rules::suggest(tree, &apps, bin, &Env::from_process());
-            items.retain(|s| !ignored.contains(&s.id));
+            items.retain(|s| !ignored.contains(&s.id) && !pol.blocks_suggestion(s, tree, &apps));
             if risk_filter != "all" {
                 items.retain(|s| {
                     matches!(
@@ -1163,14 +1211,67 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             let os_reason = actions::protected_reason(raw_path);
             let pol_reason = pol.policy_reason(raw_path, tree, true);
             let pol_reason_compress = pol.policy_reason(raw_path, tree, false);
-            let allowed_recycle = os_reason.is_none() && pol_reason.is_none();
-            let allowed_compress = os_reason.is_none() && pol_reason_compress.is_none();
+            let meta = norm
+                .as_deref()
+                .and_then(|lex| std::fs::symlink_metadata(format!(r"\\?\{lex}")).ok());
+            let exists = meta.is_some();
+            let (is_link, is_cloud) = meta
+                .as_ref()
+                .map(|m| {
+                    let ft = m.file_type();
+                    let attrs = m.file_attributes();
+                    let link = ft.is_symlink_dir() || ft.is_symlink_file();
+                    let cloud = attrs
+                        & (crate::ntdir::ATTR_OFFLINE
+                            | crate::ntdir::ATTR_RECALL_ON_DATA_ACCESS
+                            | crate::ntdir::ATTR_RECALL_ON_OPEN)
+                        != 0;
+                    (link, cloud)
+                })
+                .unwrap_or((false, false));
+            let is_ntfs = norm.as_deref().is_some_and(|lex| {
+                let drive_root = format!("{}\\", &lex[..2]);
+                drives::fixed_drives().iter().any(|d| {
+                    d.root.eq_ignore_ascii_case(&drive_root)
+                        && d.filesystem.eq_ignore_ascii_case("NTFS")
+                })
+            });
+            let git_repo_reason = if pol.protect_dirty_git_repos
+                && meta.as_ref().is_some_and(|m| m.is_dir())
+                && !is_link
+            {
+                norm.as_deref()
+                    .and_then(|lex| forensics::inspect_repo_safety(lex).ok())
+                    .filter(|r| {
+                        r.is_git_repo && !r.is_rebuildable_artifact && !r.safe_to_delete_target
+                    })
+                    .map(|r| format!("dirty/unverified Git repo: {}", r.warnings.join("; ")))
+            } else {
+                None
+            };
+            let is_verified_clear = norm
+                .as_deref()
+                .and_then(|lex| rules::is_verified_clear_contents_path(lex, &Env::from_process()))
+                .is_some();
+            let allowed_recycle =
+                exists && os_reason.is_none() && pol_reason.is_none() && git_repo_reason.is_none();
+            let allowed_clear_contents =
+                exists && is_verified_clear && os_reason.is_none() && pol_reason.is_none();
+            let allowed_compress = exists
+                && is_ntfs
+                && !is_link
+                && !is_cloud
+                && os_reason.is_none()
+                && pol_reason_compress.is_none();
             ok_tool(json!({
                 "path": raw_path,
                 "normalized_path": norm,
+                "exists": exists,
                 "os_protected_reason": os_reason,
                 "policy_reason": pol_reason,
+                "git_repo_reason": git_repo_reason,
                 "allowed_recycle": allowed_recycle,
+                "allowed_clear_contents": allowed_clear_contents,
                 "allowed_compress_lzx": allowed_compress,
                 "policy": pol
             }))
@@ -1275,14 +1376,27 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
         }
         "disk_health_report" => {
             let root_arg = args.get("root").and_then(|v| v.as_str());
-            if let Some(r) = root_arg {
-                let _ = session.ensure_scan(Some(r));
-            } else if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
+            let has_matching_scan = if let Some(r) = root_arg {
+                session.ensure_scan(Some(r)).is_ok()
+            } else {
+                if session.scan.is_none() {
+                    session.scan = cache::load_latest();
+                }
+                session.scan.is_some()
+            };
             let apps = session.ensure_apps().to_vec();
-            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
-            let root = root_arg.or_else(|| session.scan.as_ref().map(|(s, _)| s.root.as_str()));
+            let tree = if has_matching_scan {
+                session.scan.as_ref().map(|(s, _)| &s.tree)
+            } else {
+                None
+            };
+            let root = root_arg.or_else(|| {
+                if has_matching_scan {
+                    session.scan.as_ref().map(|(s, _)| s.root.as_str())
+                } else {
+                    None
+                }
+            });
             let pol: Policy = policy::load();
             let rep = optimize::disk_health_report(tree, root, &apps, &pol);
             ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
@@ -1330,16 +1444,29 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                 .get("root")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
+            let has_matching_scan = if let Some(ref r) = root {
+                session.ensure_scan(Some(r)).is_ok()
+            } else {
+                if session.scan.is_none() {
+                    session.scan = cache::load_latest();
+                }
+                session.scan.is_some()
+            };
             let apps = session.ensure_apps().to_vec();
-            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+            let tree = if has_matching_scan {
+                session.scan.as_ref().map(|(s, _)| &s.tree)
+            } else {
+                None
+            };
             let pol = policy::load();
             match plans::stage_plan(
                 title,
                 summary,
-                root.or_else(|| session.scan.as_ref().map(|(s, _)| s.root.clone())),
+                root.or_else(|| {
+                    has_matching_scan
+                        .then(|| session.scan.as_ref().map(|(s, _)| s.root.clone()))
+                        .flatten()
+                }),
                 proposed,
                 tree,
                 &apps,
@@ -1370,10 +1497,10 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                     plan.status
                 ));
             }
-            if let Err(e) = plans::write_open_trigger(plan_id) {
-                return err_tool(e);
-            }
             let opened_method = if is_desktop_app_running() {
+                if let Err(e) = plans::write_open_trigger(plan_id) {
+                    return err_tool(e);
+                }
                 let _ = focus_running_desktop_window();
                 "focused_running_app"
             } else {
@@ -1382,17 +1509,19 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                     .and_then(|p| p.parent().map(|d| d.join("disk-sift.exe")))
                     .filter(|p| p.is_file());
                 if let Some(gui) = sibling_gui {
-                    match Command::new(&gui)
-                        .args(["--plan", plan_id])
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                    {
-                        Ok(_) => "launched_desktop_app",
-                        Err(_) => "staged_trigger_only",
+                    match spawn_detached_gui(&gui, plan_id) {
+                        Ok(()) => "launched_desktop_app",
+                        Err(_) => {
+                            if let Err(e) = plans::write_open_trigger(plan_id) {
+                                return err_tool(e);
+                            }
+                            "staged_trigger_only"
+                        }
                     }
                 } else {
+                    if let Err(e) = plans::write_open_trigger(plan_id) {
+                        return err_tool(e);
+                    }
                     "staged_trigger_only"
                 }
             };
@@ -1439,11 +1568,9 @@ pub fn handle_message(session: &mut Session, req: &Value) -> Option<Value> {
     }
     let method = method.unwrap();
 
-    // Notifications carry no `id` and expect no reply.
-    if id.is_none() || method.starts_with("notifications/") {
-        return None;
-    }
-    let id = id.unwrap();
+    // JSON-RPC 2.0 notifications carry no `id` and expect no reply.
+    // Any message WITH an `id` is a request and must receive a response.
+    let id = id?;
 
     match method {
         "initialize" => Some(json!({
@@ -1847,5 +1974,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bad_plan_open["result"]["isError"], true);
+
+        // True notification (no `id`) returns None; notification method WITH `id` returns -32601.
+        assert!(handle_message(
+            &mut session,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .is_none());
+        let notif_with_id = handle_message(
+            &mut session,
+            &json!({"jsonrpc": "2.0", "id": 99, "method": "notifications/initialized"}),
+        )
+        .unwrap();
+        assert_eq!(notif_with_id["error"]["code"], -32601);
+
+        // check_path_safety must report allowed_recycle=false and allowed_compress_lzx=false for nonexistent paths.
+        let missing =
+            std::env::temp_dir().join(format!("sift-does-not-exist-{}", std::process::id()));
+        let missing_resp = handle_message(
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": { "name": "check_path_safety", "arguments": { "path": missing.to_string_lossy() } }
+            }),
+        )
+        .unwrap();
+        let parsed_missing: Value = serde_json::from_str(
+            missing_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed_missing["exists"], false);
+        assert_eq!(parsed_missing["allowed_recycle"], false);
+        assert_eq!(parsed_missing["allowed_compress_lzx"], false);
     }
 }

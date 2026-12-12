@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::os::windows::process::CommandExt;
@@ -21,6 +22,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use winreg::enums::HKEY_CURRENT_USER;
+use winreg::RegKey;
 
 use crate::actions::{
     measure_path_allocated, normalize_local_path, protected_reason, resolve_final_dos_path,
@@ -232,8 +235,27 @@ fn rm_app_type_label(t: u32) -> &'static str {
     }
 }
 
+fn is_priority_lock_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == "lock"
+        || lower.contains("lock")
+        || lower.contains("singleton")
+        || lower.ends_with(".lck")
+        || lower.ends_with(".pid")
+        || lower.ends_with(".db")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.ends_with("-wal")
+        || lower.ends_with("-shm")
+        || lower.ends_with(".ldb")
+        || lower.ends_with(".log")
+}
+
 /// Queries Windows Restart Manager for active processes holding handles to `target`
-/// (or a bounded sample of files inside `target` when it is a directory).
+/// (or a bounded sample of lock-like and largest files inside `target` when it is a directory).
 pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
     let Ok(lex) = normalize_local_path(target) else {
         return Vec::new();
@@ -250,7 +272,8 @@ pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
     if meta.is_file() {
         files.push(lex);
     } else if meta.is_dir() {
-        let mut candidates: Vec<(u64, String)> = Vec::new();
+        let mut lock_candidates: Vec<(u64, String)> = Vec::new();
+        let mut other_candidates: Vec<(u64, String)> = Vec::new();
         let mut stack = vec![PathBuf::from(&lex)];
         let mut visited = 0usize;
         while let Some(dir) = stack.pop() {
@@ -274,15 +297,30 @@ pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
                         stack.push(ep);
                     }
                 } else if let Some(s) = ep.to_str() {
-                    candidates.push((em.len(), s.to_string()));
+                    if is_priority_lock_file(&ep) {
+                        lock_candidates.push((em.len(), s.to_string()));
+                    } else {
+                        other_candidates.push((em.len(), s.to_string()));
+                    }
                 }
             }
             if visited > MAX_DIR_LOCK_SCAN {
                 break;
             }
         }
-        candidates.sort_unstable_by_key(|(sz, _)| std::cmp::Reverse(*sz));
-        for (_, p) in candidates.into_iter().take(MAX_RM_FILES) {
+        lock_candidates.sort_unstable_by_key(|(sz, _)| std::cmp::Reverse(*sz));
+        other_candidates.sort_unstable_by_key(|(sz, _)| std::cmp::Reverse(*sz));
+        let lock_take = (MAX_RM_FILES / 3).min(lock_candidates.len());
+        for (_, p) in lock_candidates.iter().take(lock_take) {
+            files.push(p.clone());
+        }
+        for (_, p) in other_candidates
+            .into_iter()
+            .chain(lock_candidates.into_iter().skip(lock_take))
+        {
+            if files.len() >= MAX_RM_FILES {
+                break;
+            }
             files.push(p);
         }
     }
@@ -319,6 +357,7 @@ pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
     let mut count = 0u32;
     let mut reboot = 0u32;
     let mut buf: Vec<RmProcessInfo> = Vec::new();
+    let mut got_ok = false;
     for _ in 0..3 {
         let ptr = if buf.is_empty() {
             std::ptr::null_mut()
@@ -328,6 +367,7 @@ pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
         count = buf.len() as u32;
         let rc = unsafe { RmGetList(handle, &mut needed, &mut count, ptr, &mut reboot) };
         if rc == 0 {
+            got_ok = true;
             break;
         }
         if rc == ERROR_MORE_DATA && needed > 0 {
@@ -337,10 +377,14 @@ pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
         }
         return Vec::new();
     }
+    if !got_ok {
+        return Vec::new();
+    }
+    let valid_count = (count as usize).min(buf.len());
 
     let mut seen_pids = HashSet::new();
     let mut out = Vec::new();
-    for info in buf.into_iter().take(count as usize) {
+    for info in buf.into_iter().take(valid_count) {
         let pid = info.process.dw_process_id;
         if pid == std::process::id() || !seen_pids.insert(pid) {
             continue;
@@ -359,6 +403,22 @@ pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
         });
     }
     out
+}
+
+fn slice_within_buf(buf: &[u8], ptr: *const std::ffi::c_void, byte_len: usize) -> Option<&[u8]> {
+    if ptr.is_null() || byte_len == 0 {
+        return None;
+    }
+    let base = buf.as_ptr() as usize;
+    let end = base.checked_add(buf.len())?;
+    let p = ptr as usize;
+    if p < base || p >= end {
+        return None;
+    }
+    let avail = end - p;
+    let clamped = byte_len.min(avail);
+    let off = p - base;
+    buf.get(off..off + clamped)
 }
 
 /// Reads `ProductName`, `CompanyName`, and `FileDescription` from a local PE file.
@@ -397,10 +457,13 @@ fn read_pe_version_info(path: &str) -> (Option<String>, Option<String>, Option<S
         && !trans_ptr.is_null()
         && trans_len >= 4
     {
-        let pairs = (trans_len as usize / 4).min(8);
-        let words = unsafe { std::slice::from_raw_parts(trans_ptr as *const u16, pairs * 2) };
-        for chunk in words.chunks_exact(2) {
-            langs.push((chunk[0], chunk[1]));
+        let byte_len = (trans_len as usize).min(32);
+        if let Some(raw) = slice_within_buf(&buf, trans_ptr, byte_len) {
+            for chunk in raw.chunks_exact(4) {
+                let lang = u16::from_ne_bytes([chunk[0], chunk[1]]);
+                let cp = u16::from_ne_bytes([chunk[2], chunk[3]]);
+                langs.push((lang, cp));
+            }
         }
     }
     langs.push((0x0409, 0x04B0));
@@ -416,8 +479,15 @@ fn read_pe_version_info(path: &str) -> (Option<String>, Option<String>, Option<S
                 && !ptr.is_null()
                 && len > 0
             {
-                let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
-                let s = utf16_z(slice);
+                let byte_len = (len as usize).min(4096).saturating_mul(2);
+                let Some(raw) = slice_within_buf(&buf, ptr, byte_len) else {
+                    continue;
+                };
+                let words: Vec<u16> = raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                    .collect();
+                let s = utf16_z(&words);
                 if !s.is_empty() {
                     return Some(s);
                 }
@@ -484,16 +554,19 @@ fn file_handle_info(lex: &str) -> Option<(u32, u32)> {
     Some((info.nNumberOfLinks, info.dwFileAttributes))
 }
 
+pub(crate) fn file_hard_link_count(lex: &str) -> u32 {
+    file_handle_info(lex).map(|(n, _)| n).unwrap_or(1)
+}
+
 fn eq_or_under_ci(path: &str, root: &str) -> bool {
-    let p = path.trim_end_matches('\\');
-    let r = root.trim_end_matches('\\');
-    if p.eq_ignore_ascii_case(r) {
+    let p = path.trim_end_matches('\\').to_lowercase();
+    let r = root.trim_end_matches('\\').to_lowercase();
+    if p == r {
         return true;
     }
     !r.is_empty()
-        && p.len() > r.len() + 1
-        && p.get(..r.len()).is_some_and(|h| h.eq_ignore_ascii_case(r))
-        && p.as_bytes()[r.len()] == b'\\'
+        && p.strip_prefix(&r)
+            .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// Deep read-only forensic inspection of a single local file or directory.
@@ -567,7 +640,8 @@ pub fn inspect_path_forensics(
     });
     let can_clear_contents = os_prot.is_none()
         && pol_prot.is_none()
-        && matched_rule_entry.is_some_and(|s| matches!(s.action, Action::ClearContents { .. }));
+        && (matched_rule_entry.is_some_and(|s| matches!(s.action, Action::ClearContents { .. }))
+            || rules::is_verified_clear_contents_path(&lex, &env).is_some());
     let can_recycle = exists && os_prot.is_none() && pol_prot.is_none();
 
     let drive_prefix = format!("{}\\", &lex[..2]);
@@ -682,6 +756,21 @@ pub fn inspect_path_forensics(
     })
 }
 
+fn has_dotnet_project(dir: &Path) -> bool {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten().take(128) {
+            if e.path()
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| x.eq_ignore_ascii_case("csproj") || x.eq_ignore_ascii_case("sln"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn detect_manifest_in_dir(dir: &Path) -> Option<(&'static str, &'static str)> {
     let checks: &[(&str, &str)] = &[
         ("package.json", "npm ci"),
@@ -699,18 +788,68 @@ fn detect_manifest_in_dir(dir: &Path) -> Option<(&'static str, &'static str)> {
             return Some((file, cmd));
         }
     }
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten().take(128) {
-            if e.path()
-                .extension()
-                .and_then(|x| x.to_str())
-                .is_some_and(|x| x.eq_ignore_ascii_case("csproj") || x.eq_ignore_ascii_case("sln"))
-            {
-                return Some(("*.csproj", "dotnet build"));
-            }
-        }
+    if has_dotnet_project(dir) {
+        return Some(("*.csproj", "dotnet build"));
     }
     None
+}
+
+/// Matches a known rebuildable build/cache directory name against the specific
+/// project manifest expected in its parent directory so mismatched pairs
+/// (such as `Cargo.toml` next to a hand-written `build/` directory) are never
+/// misclassified as rebuildable artifacts.
+fn match_rebuildable_artifact(
+    leaf_name: &str,
+    parent: &Path,
+) -> Option<(&'static str, &'static str)> {
+    match leaf_name.to_ascii_lowercase().as_str() {
+        "node_modules" | ".next" | ".nuxt" | "dist" | ".parcel-cache" | ".turbo" => parent
+            .join("package.json")
+            .is_file()
+            .then_some(("package.json", "npm ci")),
+        "target" => {
+            if parent.join("Cargo.toml").is_file() {
+                Some(("Cargo.toml", "cargo build"))
+            } else if parent.join("pom.xml").is_file() {
+                Some(("pom.xml", "mvn package"))
+            } else {
+                None
+            }
+        }
+        ".venv" | "venv" | "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => {
+            if parent.join("pyproject.toml").is_file() {
+                Some(("pyproject.toml", "uv sync / pip install -e ."))
+            } else if parent.join("requirements.txt").is_file() {
+                Some(("requirements.txt", "pip install -r requirements.txt"))
+            } else {
+                None
+            }
+        }
+        ".gradle" => {
+            if parent.join("build.gradle.kts").is_file() {
+                Some(("build.gradle.kts", "gradlew build"))
+            } else if parent.join("build.gradle").is_file() {
+                Some(("build.gradle", "gradlew build"))
+            } else {
+                None
+            }
+        }
+        "build" => {
+            if parent.join("build.gradle.kts").is_file() {
+                Some(("build.gradle.kts", "gradlew build"))
+            } else if parent.join("build.gradle").is_file() {
+                Some(("build.gradle", "gradlew build"))
+            } else if parent.join("CMakeLists.txt").is_file() {
+                Some(("CMakeLists.txt", "cmake --build build"))
+            } else if parent.join("package.json").is_file() {
+                Some(("package.json", "npm run build"))
+            } else {
+                None
+            }
+        }
+        "obj" => has_dotnet_project(parent).then_some(("*.csproj", "dotnet build")),
+        _ => None,
+    }
 }
 
 fn is_rebuildable_dir_name(name: &str) -> bool {
@@ -753,35 +892,89 @@ fn find_git_root_upward(start: &Path) -> Option<PathBuf> {
     None
 }
 
-fn find_nested_git_roots(dir: &Path) -> Vec<PathBuf> {
+fn find_nested_git_roots(dir: &Path) -> (Vec<PathBuf>, bool) {
     let mut found = Vec::new();
-    let Ok(rd) = fs::read_dir(dir) else {
-        return found;
-    };
-    for e in rd.flatten().take(128) {
-        let p = e.path();
-        let Ok(m) = fs::symlink_metadata(&p) else {
+    let mut truncated = false;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    const MAX_DEPTH: usize = 4;
+    const MAX_DIRS: usize = 2048;
+
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
             continue;
         };
-        if !m.is_dir() || is_link_or_junction(&m) {
-            continue;
-        }
-        if p.join(".git").exists() {
-            found.push(p);
-            if found.len() >= 8 {
+        for e in rd.flatten() {
+            visited += 1;
+            if visited > MAX_DIRS {
+                truncated = true;
                 break;
+            }
+            let p = e.path();
+            let Ok(m) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if !m.is_dir() || is_link_or_junction(&m) {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if is_rebuildable_dir_name(name) || name.eq_ignore_ascii_case(".git") {
+                    continue;
+                }
+            }
+            if p.join(".git").exists() {
+                found.push(p);
+                if found.len() >= 16 {
+                    truncated = true;
+                    break;
+                }
+            } else if depth + 1 < MAX_DEPTH {
+                stack.push((p, depth + 1));
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+    (found, truncated)
+}
+
+fn read_capped(mut r: impl Read, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = (cap - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..take]);
+                }
+                // Always keep draining remaining bytes so the child process
+                // never blocks on a full Windows pipe buffer.
             }
         }
     }
-    found
+    out
 }
 
-fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String, (bool, String)> {
+/// Runs a read-only `git` command safely with `core.fsmonitor=false` and
+/// concurrent pipe draining so untrusted repos cannot execute commands or
+/// deadlock on large porcelain output.
+fn run_git_bounded(
+    repo_root: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, (bool, String)> {
     let mut child = match Command::new("git")
         .arg("--no-optional-locks")
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "core.untrackedCache=false"])
+        .args(["-c", "safe.bareRepository=explicit"])
+        .args(["-c", "core.hooksPath="])
         .arg("-C")
         .arg(repo_root)
-        .args(["status", "--porcelain=v1", "-b"])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -795,49 +988,103 @@ fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String,
         Err(e) => return Err((true, format!("could not run git: {e}"))),
     };
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|r| read_capped(r, 2 * 1024 * 1024))
+            .unwrap_or_default()
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|r| read_capped(r, 64 * 1024))
+            .unwrap_or_default()
+    });
+
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child
-                    .wait_with_output()
-                    .map_err(|e| (true, format!("git output error: {e}")))?;
-                if !out.status.success() {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    return Err((
-                        true,
-                        if err.is_empty() {
-                            format!("git exited with {}", out.status)
-                        } else {
-                            err
-                        },
-                    ));
-                }
-                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-            }
+            Ok(Some(st)) => break Ok(st),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err((true, "git status timed out after 5s".into()));
+                    break Err((true, "git command timed out".into()));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
                 let _ = child.kill();
-                return Err((true, format!("git wait error: {e}")));
+                let _ = child.wait();
+                break Err((true, format!("git wait error: {e}")));
             }
+        }
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let st = status?;
+    if !st.success() {
+        let err = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        return Err((
+            true,
+            if err.is_empty() {
+                format!("git exited with {st}")
+            } else {
+                err
+            },
+        ));
+    }
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String, (bool, String)> {
+    run_git_bounded(repo_root, &["status", "--porcelain=v1", "-b"], timeout)
+}
+
+fn run_git_has_local_commits(repo_root: &Path, timeout: Duration) -> bool {
+    match run_git_bounded(repo_root, &["rev-list", "--count", "HEAD"], timeout) {
+        Ok(out) => out.trim().parse::<usize>().is_ok_and(|n| n > 0),
+        Err((_, err)) => {
+            // Unborn branch ("ambiguous argument 'HEAD'") has 0 commits;
+            // any other error (timeout/corrupt repo) fails closed as potentially unpushed.
+            let l = err.to_ascii_lowercase();
+            !(l.contains("unknown revision") || l.contains("ambiguous argument"))
         }
     }
 }
 
-fn parse_porcelain_v1(text: &str) -> (Option<String>, usize, usize, usize) {
+/// Checks whether any file under `target` is tracked in `repo_root`.
+/// Fails closed (`Ok(true)`) if the relative path cannot be verified or git fails.
+fn repo_tracks_target(repo_root: &Path, target: &Path) -> Result<bool, String> {
+    let rel = target
+        .strip_prefix(repo_root)
+        .map_err(|_| "target is not beneath repo root".to_string())?;
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    if rel_str.is_empty() {
+        return Ok(true);
+    }
+    match run_git_bounded(
+        repo_root,
+        &["ls-files", "--", &rel_str],
+        Duration::from_secs(3),
+    ) {
+        Ok(out) => Ok(!out.trim().is_empty()),
+        Err((_, err)) => Err(err),
+    }
+}
+
+fn parse_porcelain_v1(text: &str) -> (Option<String>, usize, usize, usize, bool) {
     let mut branch: Option<String> = None;
     let mut dirty = 0usize;
     let mut untracked = 0usize;
     let mut ahead = 0usize;
+    let mut has_upstream = false;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("## ") {
+            if rest.contains("...") {
+                has_upstream = true;
+            }
             let head = rest.split("...").next().unwrap_or(rest).trim();
             if !head.is_empty() {
                 branch = Some(head.to_string());
@@ -857,7 +1104,7 @@ fn parse_porcelain_v1(text: &str) -> (Option<String>, usize, usize, usize) {
             dirty += 1;
         }
     }
-    (branch, dirty, untracked, ahead)
+    (branch, dirty, untracked, ahead, has_upstream)
 }
 
 /// Checks whether a local folder or file is inside (or contains) a Git repository
@@ -870,17 +1117,21 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let is_dir = meta.is_dir();
 
     let leaf_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let parent_manifest = target.parent().and_then(detect_manifest_in_dir);
+    let matched_artifact = if is_dir {
+        target
+            .parent()
+            .and_then(|p| match_rebuildable_artifact(leaf_name, p))
+    } else {
+        None
+    };
     let self_manifest = if is_dir {
         detect_manifest_in_dir(&target)
     } else {
         None
     };
 
-    let is_rebuildable_artifact =
-        is_dir && is_rebuildable_dir_name(leaf_name) && parent_manifest.is_some();
-    let (manifest_found, rebuild_command) = if is_rebuildable_artifact {
-        let (m, cmd) = parent_manifest.unwrap();
+    let mut is_rebuildable_artifact = matched_artifact.is_some();
+    let (manifest_found, rebuild_command) = if let Some((m, cmd)) = matched_artifact {
         (Some(m.to_string()), Some(cmd.to_string()))
     } else if let Some((m, cmd)) = self_manifest {
         (Some(m.to_string()), Some(cmd.to_string()))
@@ -889,10 +1140,13 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     };
 
     let mut repo_roots: Vec<PathBuf> = Vec::new();
+    let mut nested_truncated = false;
     if let Some(up) = find_git_root_upward(&target) {
         repo_roots.push(up);
     } else if is_dir && !is_link_or_junction(&meta) {
-        repo_roots.extend(find_nested_git_roots(&target));
+        let (found, trunc) = find_nested_git_roots(&target);
+        repo_roots.extend(found);
+        nested_truncated = trunc;
     }
 
     if repo_roots.is_empty() {
@@ -929,17 +1183,21 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let mut dirty_files = 0usize;
     let mut untracked_files = 0usize;
     let mut ahead_commits = 0usize;
+    let mut unpushed_no_upstream = false;
 
     for root in &repo_roots {
         match run_git_status_timeout(root, Duration::from_secs(5)) {
             Ok(out) => {
-                let (b, d, u, a) = parse_porcelain_v1(&out);
+                let (b, d, u, a, has_upstream) = parse_porcelain_v1(&out);
                 if branch.is_none() {
                     branch = b;
                 }
                 dirty_files += d;
                 untracked_files += u;
                 ahead_commits += a;
+                if !has_upstream && run_git_has_local_commits(root, Duration::from_secs(3)) {
+                    unpushed_no_upstream = true;
+                }
             }
             Err((avail, err)) => {
                 git_available = avail;
@@ -950,7 +1208,8 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         }
     }
 
-    let has_uncommitted_or_unpushed = dirty_files > 0 || untracked_files > 0 || ahead_commits > 0;
+    let has_uncommitted_or_unpushed =
+        dirty_files > 0 || untracked_files > 0 || ahead_commits > 0 || unpushed_no_upstream;
     let mut warnings = Vec::new();
     if repo_roots.len() > 1 {
         warnings.push(format!(
@@ -958,22 +1217,61 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
             repo_roots.len()
         ));
     }
-    if has_uncommitted_or_unpushed {
+    if nested_truncated {
+        warnings.push(
+            "Nested Git repository scan reached safety bound; verify subfolders manually".into(),
+        );
+    }
+    if dirty_files > 0 || untracked_files > 0 || ahead_commits > 0 {
         warnings.push(format!(
             "Git repository has {dirty_files} modified, {untracked_files} untracked, and {ahead_commits} unpushed commits"
         ));
+    }
+    if unpushed_no_upstream {
+        warnings.push(
+            "Git branch has local commits with no upstream tracking remote (may be unpushed)"
+                .into(),
+        );
     }
     if let Some(ref err) = git_status_error {
         warnings.push(format!("Could not verify Git cleanliness: {err}"));
     }
 
-    // A rebuildable artifact directory (node_modules / target / .venv) next to a manifest
-    // can be regenerated without losing git work. Any other folder inside/containing a
-    // dirty or unverifiable git repo is NOT safe to delete.
+    // If a matched build/artifact directory lives inside a Git repo, verify it has
+    // zero Git-tracked files before treating it as safely rebuildable.
+    let mut tracked_in_artifact = false;
+    if is_rebuildable_artifact && target.starts_with(&primary_root) {
+        match repo_tracks_target(&primary_root, &target) {
+            Ok(true) => {
+                tracked_in_artifact = true;
+                is_rebuildable_artifact = false;
+                warnings.push(
+                    "Directory contains Git-tracked files and cannot be treated as an untracked build artifact"
+                        .into(),
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracked_in_artifact = true;
+                is_rebuildable_artifact = false;
+                warnings.push(format!(
+                    "Could not verify whether directory contains Git-tracked files: {err}"
+                ));
+            }
+        }
+    }
+
+    // A rebuildable artifact directory (node_modules / target / .venv) next to its
+    // matching manifest with no Git-tracked files can be regenerated without losing
+    // Git work. Any other folder inside/containing a dirty or unverifiable repo is
+    // NOT safe to delete.
     let safe_to_delete_target = if is_rebuildable_artifact {
         true
     } else {
-        !has_uncommitted_or_unpushed && git_status_error.is_none()
+        !tracked_in_artifact
+            && !has_uncommitted_or_unpushed
+            && !nested_truncated
+            && git_status_error.is_none()
     };
 
     Ok(RepoSafety {
@@ -1131,6 +1429,74 @@ const ORPHAN_ALLOWLIST: &[&str] = &[
     "windowsdefender",
     "wmi",
     "cryptneturlcache",
+    "chocolatey",
+    "choco",
+    "scoop",
+    "winget",
+    "bun",
+    "deno",
+    "volta",
+    "fnm",
+    "nvm",
+    "pyenv",
+    "mise",
+    "asdf",
+    "obsidian",
+    "zed",
+    "wezterm",
+    "alacritty",
+    "neovim",
+    "nvim",
+    "helix",
+    "starship",
+    "ripgrep",
+    "fzf",
+    "tailscale",
+    "netbird",
+    "1password",
+    "bitwarden",
+    "keepass",
+    "keepassxc",
+    "gpg4win",
+    "githubcli",
+    "terraform",
+    "pulumi",
+    "helm",
+    "podman",
+    "rancher",
+    "vagrant",
+    "virtualbox",
+    "vmware",
+    "wireshark",
+    "postman",
+    "insomnia",
+    "bruno",
+    "dbeaver",
+    "tableplus",
+    "figma",
+    "notion",
+    "linear",
+    "powertoys",
+    "autohotkey",
+    "everything",
+    "voidtools",
+    "7zip",
+    "winrar",
+    "vlc",
+    "mpv",
+    "obsstudio",
+    "handbrake",
+    "ffmpeg",
+    "blender",
+    "gimp",
+    "inkscape",
+    "krita",
+    "audacity",
+    "calibre",
+    "syncthing",
+    "rclone",
+    "restic",
+    "borg",
 ];
 
 fn norm_ident(s: &str) -> String {
@@ -1151,9 +1517,23 @@ fn package_family_name(pfn: &str) -> Option<String> {
     Some(format!("{}_{}", &pfn[..first_under], &pfn[last_under + 1..]).to_ascii_lowercase())
 }
 
+fn collect_all_registered_store_families() -> HashSet<String> {
+    let mut out = HashSet::new();
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let path = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages";
+    if let Ok(key) = hkcu.open_subkey(path) {
+        for pfn in key.enum_keys().flatten() {
+            if let Some(fam) = package_family_name(&pfn) {
+                out.insert(fam);
+            }
+        }
+    }
+    out
+}
+
 fn collect_owned_identifiers(apps: &[App]) -> (HashSet<String>, HashSet<String>) {
     let mut idents = HashSet::new();
-    let mut store_families = HashSet::new();
+    let mut store_families = collect_all_registered_store_families();
     for &a in ORPHAN_ALLOWLIST {
         idents.insert(norm_ident(a));
     }
@@ -1222,7 +1602,8 @@ fn running_process_stems() -> Vec<String> {
     let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
     while ok != 0 {
         let name = utf16_z(&entry.szExeFile);
-        let stem = name.strip_suffix(".exe").unwrap_or(&name);
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
         let n = norm_ident(stem);
         if !n.is_empty() {
             out.push(n);
@@ -1317,7 +1698,16 @@ pub fn find_orphaned_appdata(
             if is_store_packages {
                 let lower = fname.to_ascii_lowercase();
                 if lower.starts_with("microsoft.")
+                    || lower.starts_with("microsoftwindows.")
+                    || lower.starts_with("microsoftcorporationii.")
                     || lower.starts_with("windows.")
+                    || lower.starts_with("inputapp_")
+                    || lower.starts_with("c5e2524a-ea46-4f67-841f-6a9465d9d515_")
+                    || lower.starts_with("nvidiacorp.")
+                    || lower.starts_with("realteksemiconductorcorp.")
+                    || lower.starts_with("intelcorp.")
+                    || lower.starts_with("advancedmicrodevicesinc.")
+                    || lower.starts_with("appup.")
                     || store_families.contains(&lower)
                 {
                     continue;
@@ -1352,26 +1742,41 @@ pub fn find_orphaned_appdata(
             }
 
             let days_stale = modified_unix.map(|ts| (now - ts).max(0) / 86_400);
-            let confidence = match days_stale {
-                Some(d) if d >= 90 => "high",
-                Some(d) if d >= 30 => "medium",
-                _ => "low",
+            // Without a loaded scan tree, NTFS directory mtime only reflects direct
+            // child creation/deletion rather than nested file writes, so cap confidence.
+            let confidence = if tree.is_none() {
+                "low"
+            } else {
+                match days_stale {
+                    Some(d) if d >= 90 => "high",
+                    Some(d) if d >= 30 => "medium",
+                    _ => "low",
+                }
             };
             let pe_hint = find_sample_pe_in_dir(&lex).and_then(|pe| {
                 let (prod, comp, desc) = read_pe_version_info(&pe);
                 prod.or(desc).or(comp)
             });
+            let tree_note = if tree.is_none() {
+                " (scan drive to verify nested timestamps)"
+            } else {
+                ""
+            };
             let reason = match (days_stale, &pe_hint) {
                 (Some(d), Some(hint)) => format!(
-                    "No matching installed app or running process; untouched for {d} days (binary hint: {hint})"
+                    "No matching installed app or running process; untouched for {d} days (binary hint: {hint}){tree_note}"
                 ),
                 (Some(d), None) => format!(
-                    "No matching installed app or running process; untouched for {d} days"
+                    "No matching installed app or running process; untouched for {d} days{tree_note}"
                 ),
                 (None, Some(hint)) => {
-                    format!("No matching installed app or running process (binary hint: {hint})")
+                    format!(
+                        "No matching installed app or running process (binary hint: {hint}){tree_note}"
+                    )
                 }
-                (None, None) => "No matching installed app or running process".into(),
+                (None, None) => {
+                    format!("No matching installed app or running process{tree_note}")
+                }
             };
             seen_paths.insert(
                 lex.to_ascii_lowercase(),
@@ -1465,6 +1870,136 @@ mod tests {
         owned.insert(norm_ident("Discord"));
         assert!(matches_owned(&norm_ident("Microsoft"), &owned));
         assert!(matches_owned(&norm_ident("DiscordPTB"), &owned));
+        assert!(matches_owned(&norm_ident("Scoop"), &owned));
+        assert!(matches_owned(&norm_ident("Obsidian"), &owned));
         assert!(!matches_owned(&norm_ident("OldUninstalledTool99"), &owned));
+    }
+
+    #[test]
+    fn git_inspection_disables_fsmonitor_and_drains_large_status_output() {
+        let base = std::env::temp_dir().join(format!("sift-git-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let git_ok = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&base)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if git_ok {
+            let marker = base.join("fsmonitor-pwned.txt");
+            let hook_cmd = format!("cmd /c echo pwned > \"{}\"", marker.display());
+            let _ = Command::new("git")
+                .args(["config", "core.fsmonitor", &hook_cmd])
+                .current_dir(&base)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+
+            // Create 300 long-named untracked files (> 30 KiB porcelain output) to verify
+            // Windows pipe draining never deadlocks.
+            for i in 0..300 {
+                fs::write(
+                    base.join(format!(
+                        "untracked-long-filename-padding-to-exceed-pipe-buffer-{i:04}.txt"
+                    )),
+                    b"x",
+                )
+                .unwrap();
+            }
+
+            let rep = inspect_repo_safety(base.to_str().unwrap()).unwrap();
+            assert!(!marker.exists(), "core.fsmonitor must never execute");
+            assert!(
+                rep.git_status_error.is_none(),
+                "unexpected git error: {:?}",
+                rep.git_status_error
+            );
+            assert!(rep.untracked_files >= 300);
+            assert!(!rep.safe_to_delete_target);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repo_safety_blocks_tracked_build_dir_unpushed_commits_and_depth2_nested() {
+        let base = std::env::temp_dir().join(format!("sift-git-deep-{}", std::process::id()));
+        let nested = base.join("org").join("project");
+        let build_dir = nested.join("build");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&build_dir).unwrap();
+        fs::write(
+            nested.join("CMakeLists.txt"),
+            "cmake_minimum_required(VERSION 3.20)\n",
+        )
+        .unwrap();
+        fs::write(build_dir.join("tracked.txt"), "important script").unwrap();
+
+        let git_ok = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&nested)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if git_ok {
+            let _ = Command::new("git")
+                .args(["config", "user.email", "test@example.com"])
+                .current_dir(&nested)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["config", "user.name", "Test"])
+                .current_dir(&nested)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["add", "CMakeLists.txt", "build/tracked.txt"])
+                .current_dir(&nested)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["commit", "-q", "-m", "initial"])
+                .current_dir(&nested)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+
+            // Clean working tree with local commit and no upstream must still be protected!
+            let nested_rep = inspect_repo_safety(nested.to_str().unwrap()).unwrap();
+            assert!(nested_rep.is_git_repo);
+            assert!(nested_rep.has_uncommitted_or_unpushed);
+            assert!(!nested_rep.safe_to_delete_target);
+
+            // Tracked file inside `build/` must block rebuildable-artifact bypass!
+            let build_rep = inspect_repo_safety(build_dir.to_str().unwrap()).unwrap();
+            assert!(!build_rep.is_rebuildable_artifact);
+            assert!(!build_rep.safe_to_delete_target);
+
+            // Depth-2 ancestor scan (`base -> org -> project`) must find the nested repo!
+            let parent_rep = inspect_repo_safety(base.to_str().unwrap()).unwrap();
+            assert!(parent_rep.is_git_repo);
+            assert!(!parent_rep.safe_to_delete_target);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pe_version_info_reads_windows_system_binary_and_lock_sampler_prioritizes_lock_files() {
+        let notepad = r"C:\Windows\System32\notepad.exe";
+        if Path::new(notepad).is_file() {
+            let (prod, comp, _desc) = read_pe_version_info(notepad);
+            assert!(
+                comp.as_deref()
+                    .is_some_and(|c| c.to_ascii_lowercase().contains("microsoft")),
+                "expected Microsoft company on notepad.exe, got {comp:?}"
+            );
+            assert!(prod.is_some());
+        }
+
+        assert!(is_priority_lock_file(Path::new(r"C:\tmp\LOCK")));
+        assert!(is_priority_lock_file(Path::new(r"C:\tmp\SingletonLock")));
+        assert!(is_priority_lock_file(Path::new(r"C:\tmp\state.sqlite-wal")));
+        assert!(!is_priority_lock_file(Path::new(r"C:\tmp\photo.png")));
     }
 }

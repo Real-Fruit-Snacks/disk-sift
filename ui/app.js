@@ -611,7 +611,12 @@ document.addEventListener("click", async (e) => {
       toast(out.ok ? "ok" : "fail", out.ok ? `Moved to the Recycle Bin (${bytes(out.freed)}).` : out.message);
       if (out.ok) {
         if (state.dupes) {
-          for (const g of state.dupes.groups) g.files = g.files.filter((f) => f.path !== rc.dataset.recycle);
+          for (const g of state.dupes.groups) {
+            g.files = g.files.filter((f) => f.path !== rc.dataset.recycle);
+            if (g.files.length && !g.files.some((f) => f.keep_recommended)) {
+              g.files[0].keep_recommended = true;
+            }
+          }
           state.dupes.groups = state.dupes.groups.filter((g) => g.files.length >= 2);
           state.dupes.wasted_bytes = state.dupes.groups.reduce((a, g) => a + g.size * (g.files.length - 1), 0);
           renderDupes();
@@ -1328,7 +1333,7 @@ $("#app-sort").addEventListener("change", renderApps);
 const CAT_COLORS = {
   videos: "var(--rfs-beacon)",
   vm_images: "var(--rfs-fault)",
-  models_data: "var(--rfs-warn)",
+  models_data: "var(--rfs-accent)",
   games_assets: "var(--rfs-steel)",
   archives: "var(--rfs-steel-ink)",
   media_audio: "var(--rfs-signal)",
@@ -1589,12 +1594,26 @@ async function copyMcpSnippet(text, label) {
   mcpCopyTimer = setTimeout(() => { status.textContent = ""; }, 2500);
 }
 
-function renderPolicyForm() {
+function renderPolicyPaths() {
   const list = $("#policy-paths-list");
   const paths = currentPolicy.protected_paths || [];
   list.innerHTML = paths.length
     ? paths.map((p, idx) => `<span class="policy-chip mono"><span>${esc(p)}</span><button type="button" data-policy-rm="${idx}" aria-label="Remove ${esc(p)}">x</button></span>`).join("")
     : `<span class="mute">No custom protected paths yet (OS &amp; user profile guards remain active).</span>`;
+}
+
+function renderPolicyForm() {
+  renderPolicyPaths();
+  const errBox = $("#policy-load-error");
+  if (errBox) {
+    if (currentPolicy.load_error) {
+      errBox.textContent = `Policy fail-closed: ${currentPolicy.load_error}. Save a valid policy below to restore normal cleanup actions.`;
+      errBox.hidden = false;
+    } else {
+      errBox.textContent = "";
+      errBox.hidden = true;
+    }
+  }
   $("#policy-ext-input").value = (currentPolicy.protected_extensions || []).join(", ");
   $("#policy-git-check").checked = currentPolicy.protect_dirty_git_repos !== false;
   $("#policy-age-input").value = currentPolicy.min_age_days != null ? String(currentPolicy.min_age_days) : "";
@@ -1756,7 +1775,7 @@ function renderPlanModal() {
       .join("");
     const canReveal = Boolean(it.action?.path);
     return `<div class="plan-item">
-      <div>${isPending ? `<input type="checkbox" data-plan-item="${esc(it.item_id)}" aria-label="Select ${esc(it.title)}" ${planSelected.has(it.item_id) ? "checked" : ""}>` : ""}</div>
+      <div>${isPending ? `<input type="checkbox" class="rfs-check" data-plan-item="${esc(it.item_id)}" aria-label="Select ${esc(it.title)}" ${planSelected.has(it.item_id) ? "checked" : ""}>` : ""}</div>
       <div class="plan-item-main">
         <div class="row" style="flex-wrap:wrap">
           ${riskBadge}
@@ -1791,6 +1810,10 @@ function renderPlanModal() {
 }
 
 async function openCleanupPlanModal(planId) {
+  const dlg = $("#plan-dlg");
+  if (dlg.open && (planExecuting || (activePlan && activePlan.id === planId))) {
+    return;
+  }
   try {
     const plan = await invoke("get_cleanup_plan", { planId });
     activePlan = plan;
@@ -1798,7 +1821,6 @@ async function openCleanupPlanModal(planId) {
     planExecuting = false;
     renderPlanModal();
     if ($("#settings-dlg").open) $("#settings-dlg").close();
-    const dlg = $("#plan-dlg");
     dlg.returnValue = "";
     if (!dlg.open) dlg.showModal();
     $("#plan-cancel-btn").focus();
@@ -1840,14 +1862,14 @@ $("#policy-add-path-btn").addEventListener("click", () => {
   if (!val) return;
   currentPolicy.protected_paths = [...(currentPolicy.protected_paths || []), val];
   inp.value = "";
-  renderPolicyForm();
+  renderPolicyPaths();
 });
 $("#policy-browse-btn").addEventListener("click", async () => {
   try {
     const picked = await invoke("pick_policy_folder");
     if (picked) {
       currentPolicy.protected_paths = [...(currentPolicy.protected_paths || []), picked];
-      renderPolicyForm();
+      renderPolicyPaths();
     }
   } catch (e) {
     toast("fail", String(e));
@@ -1882,6 +1904,7 @@ $("#policy-save-btn").addEventListener("click", async () => {
     renderPolicyForm();
     status.textContent = "Policy saved.";
     toast("ok", "Never-Touch safety policy saved.");
+    await refreshAfterChange();
   } catch (e) {
     status.textContent = String(e);
     toast("fail", String(e));
@@ -1893,7 +1916,7 @@ document.addEventListener("click", (e) => {
   if (rm) {
     const idx = Number(rm.dataset.policyRm);
     currentPolicy.protected_paths = (currentPolicy.protected_paths || []).filter((_, i) => i !== idx);
-    renderPolicyForm();
+    renderPolicyPaths();
     return;
   }
   const openBtn = e.target.closest("[data-open-plan]");

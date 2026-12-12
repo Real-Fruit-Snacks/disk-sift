@@ -240,12 +240,14 @@ fn looks_like_copy_suffix(stem: &str) -> bool {
     if lower.ends_with(" - copy") || lower.ends_with("_copy") || lower.ends_with(" copy") {
         return true;
     }
-    // Matches `name (1)`, `name (2)`, etc.
+    // Matches `name (1)`..`name (99)` without flagging 4-digit years like `Report (2024)`.
     if let Some(open) = lower.rfind('(') {
         if lower.ends_with(')') && open + 1 < lower.len() - 1 {
             let inside = &lower[open + 1..lower.len() - 1];
-            if !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit()) {
-                return true;
+            if let Ok(n) = inside.parse::<u32>() {
+                if (1..=99).contains(&n) {
+                    return true;
+                }
             }
         }
     }
@@ -535,5 +537,11 @@ mod tests {
         assert!(ranked[0].keep_recommended);
         assert!(!ranked[1].keep_recommended);
         assert!(!ranked[2].keep_recommended);
+
+        // Year parentheses like `(2024)` must NOT be penalized as duplicate copy suffixes.
+        assert!(looks_like_copy_suffix("report (1)"));
+        assert!(looks_like_copy_suffix("report (12)"));
+        assert!(!looks_like_copy_suffix("report (2024)"));
+        assert!(!looks_like_copy_suffix("report (0)"));
     }
 }

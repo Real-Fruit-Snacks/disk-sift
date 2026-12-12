@@ -52,6 +52,8 @@ struct AppState {
     initial_scan: Mutex<Option<String>>,
     /// Optional staged cleanup plan ID passed via `--plan <PLAN_ID>`.
     initial_plan: Mutex<Option<String>>,
+    /// Plan IDs currently executing (prevents concurrent double-execution).
+    executing_plans: Mutex<HashSet<String>>,
     scanning: AtomicBool,
 }
 
@@ -62,7 +64,45 @@ fn norm_key(path: &str) -> String {
     } else {
         trimmed.as_str()
     };
-    trimmed.to_ascii_lowercase()
+    trimmed.to_lowercase()
+}
+
+struct PlanExecGuard<'a> {
+    lock: &'a Mutex<HashSet<String>>,
+    plan_id: String,
+}
+
+impl<'a> PlanExecGuard<'a> {
+    fn acquire(lock: &'a Mutex<HashSet<String>>, plan_id: &str) -> Result<Self, String> {
+        let mut set = lock.lock().unwrap();
+        if !set.insert(plan_id.to_string()) {
+            return Err(format!("cleanup plan {plan_id} is already running"));
+        }
+        Ok(Self {
+            lock,
+            plan_id: plan_id.to_string(),
+        })
+    }
+}
+
+impl Drop for PlanExecGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.lock.lock() {
+            set.remove(&self.plan_id);
+        }
+    }
+}
+
+fn build_policy_filtered_suggestions(
+    tree: Option<&Tree>,
+    apps: &[App],
+    bin: u64,
+    pol: &Policy,
+    env: &Env,
+) -> Vec<Suggestion> {
+    let mut suggs = rules::suggest(tree, apps, bin, env);
+    suggs.retain(|s| !pol.blocks_suggestion(s, tree, apps));
+    suggs
 }
 
 struct ScanGuard {
@@ -322,7 +362,14 @@ fn start_scan(
         );
         let apps = load_apps(Some(&result.tree));
         let (bin, _) = actions::recycle_bin_size();
-        let suggestions = rules::suggest(Some(&result.tree), &apps, bin, &Env::from_process());
+        let pol = policy::load();
+        let suggestions = build_policy_filtered_suggestions(
+            Some(&result.tree),
+            &apps,
+            bin,
+            &pol,
+            &Env::from_process(),
+        );
         let saved_at = if !result.cancelled && result.files > 0 {
             let _ = app.emit("scan-phase", "Saving scan cache for instant reopen");
             cache::save_latest(&result).ok()
@@ -845,13 +892,37 @@ fn apply_to_tree(data: &mut ScanData, path: &str, outcome: &Outcome, whole: bool
     }
 }
 
-fn validate_action(state: &AppState, action: &Action, id: Option<&str>) -> Result<(), String> {
+fn apply_compress_to_tree(data: &mut ScanData, path: &str, saved: u64) {
+    if saved == 0 {
+        return;
+    }
+    let tree = &mut data.result.tree;
+    let Some(idx) = tree.find(path) else { return };
+    let old_alloc = tree.get(idx).alloc;
+    let delta = saved.min(old_alloc);
+    if delta == 0 {
+        return;
+    }
+    detach(tree, idx, delta, 0, 0);
+    let n = &mut tree.nodes[idx as usize];
+    n.alloc = n.alloc.saturating_sub(delta);
+}
+
+fn validate_action_with_policy(
+    state: &AppState,
+    action: &Action,
+    id: Option<&str>,
+    pol: &Policy,
+) -> Result<(), String> {
     match action {
         Action::ClearContents { path } => {
             let sug_id = id.ok_or("clear_contents requires an active suggestion")?;
             let key = norm_key(path);
             let scan = state.scan.read().unwrap();
             let data = scan.as_ref().ok_or("no scan yet")?;
+            if let Some(why) = pol.policy_reason(path, Some(&data.result.tree), true) {
+                return Err(format!("blocked by user policy: {why}"));
+            }
             let allowed = data.suggestions.iter().any(|s| {
                 s.id == sug_id
                     && matches!(&s.action, Action::ClearContents { path: p } if norm_key(p) == key)
@@ -863,24 +934,58 @@ fn validate_action(state: &AppState, action: &Action, id: Option<&str>) -> Resul
         }
         Action::Recycle { path } => {
             let key = norm_key(path);
-            let in_scan = {
+            let (in_scan, policy_err) = {
                 let scan = state.scan.read().unwrap();
-                scan.as_ref().is_some_and(|data| {
+                let tree = scan.as_ref().map(|d| &d.result.tree);
+                let perr = pol.policy_reason(path, tree, true);
+                let found = scan.as_ref().is_some_and(|data| {
                     data.result.tree.find(path).is_some_and(|idx| idx != 0)
                         || data.suggestions.iter().any(|s| {
                             matches!(&s.action, Action::Recycle { path: p } if norm_key(p) == key)
                         })
-                })
+                });
+                (found, perr)
             };
+            if let Some(why) = policy_err {
+                return Err(format!("blocked by user policy: {why}"));
+            }
             let in_leftovers = state.allowed_leftovers.read().unwrap().contains(&key);
             if !in_scan && !in_leftovers {
                 return Err("path is not a recognized scan target or app leftover".into());
             }
             Ok(())
         }
-        Action::EmptyRecycleBin | Action::Reveal { .. } | Action::Uninstall { .. } => Ok(()),
+        Action::EmptyRecycleBin => {
+            if let Some(ref err) = pol.load_error {
+                return Err(format!("blocked by user policy (fail-closed): {err}"));
+            }
+            Ok(())
+        }
+        Action::Uninstall { app_id } => {
+            if let Some(ref err) = pol.load_error {
+                return Err(format!("blocked by user policy (fail-closed): {err}"));
+            }
+            let app = {
+                let apps = state.apps.read().unwrap();
+                apps.iter().find(|a| &a.id == app_id).cloned()
+            };
+            if let Some(app) = app {
+                let scan = state.scan.read().unwrap();
+                let tree = scan.as_ref().map(|d| &d.result.tree);
+                if let Some(why) = pol.check_app_uninstall(&app, tree) {
+                    return Err(format!("blocked by user policy: {why}"));
+                }
+            }
+            Ok(())
+        }
+        Action::Reveal { .. } => Ok(()),
         Action::None => Err("nothing to do for this item".into()),
     }
+}
+
+fn validate_action(state: &AppState, action: &Action, id: Option<&str>) -> Result<(), String> {
+    let pol = policy::load();
+    validate_action_with_policy(state, action, id, &pol)
 }
 
 fn persist_cache_async(handle: &tauri::AppHandle) {
@@ -927,11 +1032,17 @@ fn finish_uninstall(handle: &tauri::AppHandle, removed: &App, fast_exit: bool) {
     *state.apps.write().unwrap() = fresh.clone();
 
     let (bin, _) = actions::recycle_bin_size();
+    let pol = policy::load();
     {
         let mut scan = state.scan.write().unwrap();
         if let Some(data) = scan.as_mut() {
-            data.suggestions =
-                rules::suggest(Some(&data.result.tree), &fresh, bin, &Env::from_process());
+            data.suggestions = build_policy_filtered_suggestions(
+                Some(&data.result.tree),
+                &fresh,
+                bin,
+                &pol,
+                &Env::from_process(),
+            );
         }
     }
 
@@ -1048,6 +1159,7 @@ async fn act(
             .await
             .unwrap_or((0, 0));
         let apps = state.apps.read().unwrap().clone();
+        let pol = policy::load();
         let mut mutated_tree = false;
         {
             let mut scan = state.scan.write().unwrap();
@@ -1063,8 +1175,13 @@ async fn act(
                     }
                     _ => {}
                 }
-                data.suggestions =
-                    rules::suggest(Some(&data.result.tree), &apps, bin, &Env::from_process());
+                data.suggestions = build_policy_filtered_suggestions(
+                    Some(&data.result.tree),
+                    &apps,
+                    bin,
+                    &pol,
+                    &Env::from_process(),
+                );
                 if let Some(id) = &id {
                     if outcome.skipped == 0 {
                         data.suggestions.retain(|s| &s.id != id);
@@ -1151,8 +1268,26 @@ fn get_policy() -> Policy {
 }
 
 #[tauri::command]
-fn save_policy(policy: Policy) -> Result<Policy, String> {
-    policy::save(&policy)
+async fn save_policy(handle: tauri::AppHandle, policy: Policy) -> Result<Policy, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let saved = policy::save(&policy)?;
+        let state = handle.state::<AppState>();
+        let apps = state.apps.read().unwrap().clone();
+        let (bin, _) = actions::recycle_bin_size();
+        let mut scan = state.scan.write().unwrap();
+        if let Some(data) = scan.as_mut() {
+            data.suggestions = build_policy_filtered_suggestions(
+                Some(&data.result.tree),
+                &apps,
+                bin,
+                &saved,
+                &Env::from_process(),
+            );
+        }
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1168,16 +1303,59 @@ async fn pick_policy_folder() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn list_cleanup_plans() -> Vec<CleanupPlan> {
-    plans::list_plans()
+async fn list_cleanup_plans(handle: tauri::AppHandle) -> Result<Vec<CleanupPlan>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        let apps = state.apps.read().unwrap().clone();
+        let pol = policy::load();
+        let env = Env::from_process();
+        let mut list = plans::list_plans();
+        let scan_guard = state.scan.read().unwrap();
+        let tree = scan_guard.as_ref().map(|d| &d.result.tree);
+        for plan in &mut list {
+            plans::reverify_plan_for_display(plan, tree, &apps, &pol, &env);
+        }
+        Ok(list)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_cleanup_plan(plan_id: String) -> Result<CleanupPlan, String> {
+async fn get_cleanup_plan(
+    handle: tauri::AppHandle,
+    plan_id: String,
+) -> Result<CleanupPlan, String> {
     if !plans::validate_plan_id(&plan_id) {
         return Err("invalid plan id".into());
     }
-    plans::load_plan(&plan_id).ok_or_else(|| format!("cleanup plan not found: {plan_id}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut plan = plans::load_plan(&plan_id)
+            .ok_or_else(|| format!("cleanup plan not found: {plan_id}"))?;
+        let state = handle.state::<AppState>();
+        let apps = {
+            let cur = state.apps.read().unwrap().clone();
+            if cur.is_empty()
+                && plan
+                    .items
+                    .iter()
+                    .any(|it| matches!(it.action, PlanAction::Uninstall { .. }))
+            {
+                let scan_guard = state.scan.read().unwrap();
+                load_apps(scan_guard.as_ref().map(|d| &d.result.tree))
+            } else {
+                cur
+            }
+        };
+        let pol = policy::load();
+        let env = Env::from_process();
+        let scan_guard = state.scan.read().unwrap();
+        let tree = scan_guard.as_ref().map(|d| &d.result.tree);
+        plans::reverify_plan_for_display(&mut plan, tree, &apps, &pol, &env);
+        Ok(plan)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1189,10 +1367,36 @@ fn validate_plan_item_execution(
     action: &PlanAction,
     tree: Option<&Tree>,
     allowed_clear: &HashSet<String>,
+    apps: &[App],
     policy: &Policy,
+    env: &Env,
 ) -> Result<(), String> {
     match action {
-        PlanAction::EmptyRecycleBin | PlanAction::Uninstall { .. } => Ok(()),
+        PlanAction::EmptyRecycleBin => {
+            if let Some(ref err) = policy.load_error {
+                return Err(format!("blocked by user policy (fail-closed): {err}"));
+            }
+            Ok(())
+        }
+        PlanAction::Uninstall { app_id, app_name } => {
+            if let Some(ref err) = policy.load_error {
+                return Err(format!("blocked by user policy (fail-closed): {err}"));
+            }
+            let app = apps
+                .iter()
+                .find(|a| a.id == *app_id)
+                .ok_or_else(|| "app not found; reload the app list".to_string())?;
+            if !app_name.is_empty() && !app.name.eq_ignore_ascii_case(app_name) {
+                return Err(format!(
+                    "tampered plan rejected: app_id belongs to \"{}\" instead of \"{}\"",
+                    app.name, app_name
+                ));
+            }
+            if let Some(why) = policy.check_app_uninstall(app, tree) {
+                return Err(format!("blocked by user policy: {why}"));
+            }
+            Ok(())
+        }
         PlanAction::ClearContents { path } => {
             let lex = actions::normalize_local_path(path)?;
             if let Some(why) = actions::protected_reason(&lex) {
@@ -1201,7 +1405,10 @@ fn validate_plan_item_execution(
             if let Some(why) = policy.policy_reason(&lex, tree, true) {
                 return Err(format!("blocked by user policy: {why}"));
             }
-            if !allowed_clear.contains(&lex.to_ascii_lowercase()) {
+            let key = norm_key(&lex);
+            let verified = allowed_clear.contains(&key)
+                || rules::is_verified_clear_contents_path(&lex, env).is_some();
+            if !verified {
                 return Err(
                     "clear_contents is restricted to active verified cache/temp suggestions".into(),
                 );
@@ -1247,6 +1454,253 @@ fn validate_plan_item_execution(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn execute_plan_in_dir(
+    dir: &std::path::Path,
+    plan_id: &str,
+    approved_set: &HashSet<String>,
+    state: &AppState,
+    apps_snapshot: &[App],
+    policy: &Policy,
+    env: &Env,
+    handle: Option<&tauri::AppHandle>,
+) -> Result<CleanupPlan, String> {
+    let _exec_guard = PlanExecGuard::acquire(&state.executing_plans, plan_id)?;
+
+    let mut plan = plans::load_plan_in(dir, plan_id)
+        .ok_or_else(|| format!("cleanup plan not found or malformed: {plan_id}"))?;
+    if plan.status != PlanStatus::Pending {
+        return Err(format!("cleanup plan {plan_id} is no longer pending"));
+    }
+
+    let (bin_before, _) = actions::recycle_bin_size();
+    let allowed_clear: HashSet<String> = {
+        let scan_guard = state.scan.read().unwrap();
+        let tree = scan_guard.as_ref().map(|d| &d.result.tree);
+        rules::suggest(tree, apps_snapshot, bin_before, env)
+            .into_iter()
+            .filter_map(|s| match s.action {
+                Action::ClearContents { path } => actions::normalize_local_path(&path)
+                    .ok()
+                    .map(|p| norm_key(&p)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut results: Vec<PlanItemReceipt> = Vec::with_capacity(plan.items.len());
+    let mut total_freed = 0u64;
+    let mut total_compressed = 0u64;
+    let mut approved_count = 0usize;
+    let mut declined_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut any_succeeded = false;
+    let mut tree_updates: Vec<(String, Outcome, bool)> = Vec::new();
+    let mut compress_updates: Vec<(String, u64)> = Vec::new();
+
+    for item in &plan.items {
+        if !approved_set.contains(&item.item_id) {
+            declined_count += 1;
+            results.push(PlanItemReceipt {
+                item_id: item.item_id.clone(),
+                status: PlanItemStatus::Declined,
+                freed_bytes: 0,
+                skipped_files: 0,
+                message: "Declined by user".into(),
+            });
+            continue;
+        }
+        approved_count += 1;
+
+        let validation = {
+            let scan_guard = state.scan.read().unwrap();
+            let tree = scan_guard.as_ref().map(|d| &d.result.tree);
+            validate_plan_item_execution(
+                &item.action,
+                tree,
+                &allowed_clear,
+                apps_snapshot,
+                policy,
+                env,
+            )
+        };
+        if let Err(why) = validation {
+            failed_count += 1;
+            results.push(PlanItemReceipt {
+                item_id: item.item_id.clone(),
+                status: PlanItemStatus::Failed,
+                freed_bytes: 0,
+                skipped_files: 0,
+                message: why,
+            });
+            continue;
+        }
+
+        let out = match &item.action {
+            PlanAction::Recycle { path } => {
+                let o = actions::recycle(path);
+                if o.ok {
+                    total_freed = total_freed.saturating_add(o.freed);
+                    tree_updates.push((path.clone(), o.clone(), true));
+                }
+                o
+            }
+            PlanAction::ClearContents { path } => {
+                let o = actions::clear_contents(path);
+                if o.ok {
+                    total_freed = total_freed.saturating_add(o.freed);
+                    tree_updates.push((path.clone(), o.clone(), false));
+                }
+                o
+            }
+            PlanAction::EmptyRecycleBin => {
+                let o = actions::empty_recycle_bin();
+                if o.ok {
+                    total_freed = total_freed.saturating_add(o.freed);
+                }
+                o
+            }
+            PlanAction::CompressLzx { path } => {
+                let o = actions::compress_lzx(path);
+                if o.ok {
+                    total_compressed = total_compressed.saturating_add(o.freed);
+                    if o.freed > 0 {
+                        compress_updates.push((path.clone(), o.freed));
+                    }
+                }
+                o
+            }
+            PlanAction::Uninstall { app_id, .. } => {
+                if let Some(app) = apps_snapshot.iter().find(|a| &a.id == app_id).cloned() {
+                    if app.store {
+                        if let Some(pkg) = app.package_full_name.clone() {
+                            let o = actions::uninstall_store_package(&pkg);
+                            if o.ok {
+                                if let Some(h) = handle.cloned() {
+                                    std::thread::spawn(move || {
+                                        std::thread::sleep(Duration::from_millis(400));
+                                        finish_uninstall(&h, &app, false);
+                                    });
+                                }
+                            }
+                            o
+                        } else {
+                            Outcome {
+                                message: "Store app has no package name".into(),
+                                ..Default::default()
+                            }
+                        }
+                    } else if let Some(cmd) = app
+                        .uninstall
+                        .clone()
+                        .or_else(|| app.quiet_uninstall.clone())
+                    {
+                        match actions::launch_uninstaller(&cmd) {
+                            Ok(proc) => {
+                                let program = proc.program.clone();
+                                if let Some(h) = handle.cloned() {
+                                    std::thread::spawn(move || {
+                                        let started = Instant::now();
+                                        proc.wait();
+                                        let fast_exit = started.elapsed() < Duration::from_secs(2);
+                                        std::thread::sleep(Duration::from_millis(600));
+                                        finish_uninstall(&h, &app, fast_exit);
+                                    });
+                                }
+                                Outcome {
+                                    ok: true,
+                                    freed: 0,
+                                    skipped: 0,
+                                    message: format!("started the uninstaller: {program}"),
+                                }
+                            }
+                            Err(message) => Outcome {
+                                message,
+                                ..Default::default()
+                            },
+                        }
+                    } else {
+                        Outcome {
+                            message: "this app has no uninstaller".into(),
+                            ..Default::default()
+                        }
+                    }
+                } else {
+                    Outcome {
+                        message: "app not found; reload the app list".into(),
+                        ..Default::default()
+                    }
+                }
+            }
+        };
+
+        let status = if out.ok {
+            any_succeeded = true;
+            PlanItemStatus::Executed
+        } else {
+            failed_count += 1;
+            PlanItemStatus::Failed
+        };
+        results.push(PlanItemReceipt {
+            item_id: item.item_id.clone(),
+            status,
+            freed_bytes: out.freed,
+            skipped_files: out.skipped,
+            message: out.message,
+        });
+    }
+
+    if any_succeeded {
+        let (bin_after, _) = actions::recycle_bin_size();
+        let mut scan_guard = state.scan.write().unwrap();
+        if let Some(data) = scan_guard.as_mut() {
+            for (path, out, whole) in &tree_updates {
+                apply_to_tree(data, path, out, *whole);
+            }
+            for (path, saved) in &compress_updates {
+                apply_compress_to_tree(data, path, *saved);
+            }
+            data.suggestions = build_policy_filtered_suggestions(
+                Some(&data.result.tree),
+                apps_snapshot,
+                bin_after,
+                policy,
+                env,
+            );
+        }
+        drop(scan_guard);
+        if !tree_updates.is_empty() || !compress_updates.is_empty() {
+            if let Some(h) = handle {
+                persist_cache_async(h);
+            }
+        }
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    plan.status = if approved_count > 0 && failed_count == 0 && declined_count == 0 {
+        PlanStatus::Completed
+    } else if approved_count == 0 {
+        PlanStatus::Dismissed
+    } else {
+        PlanStatus::PartiallyCompleted
+    };
+    plan.updated_at = now;
+    plan.receipt = Some(PlanReceipt {
+        executed_at: now,
+        total_freed_bytes: total_freed,
+        total_compressed_saved_bytes: total_compressed,
+        approved_count,
+        declined_count,
+        failed_count,
+        results,
+    });
+    plans::save_plan_in(dir, &plan)?;
+    Ok(plan)
+}
+
 #[tauri::command]
 async fn execute_cleanup_plan(
     handle: tauri::AppHandle,
@@ -1260,12 +1714,7 @@ async fn execute_cleanup_plan(
     let app_handle = handle.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut plan = plans::load_plan(&plan_id)
-            .ok_or_else(|| format!("cleanup plan not found: {plan_id}"))?;
-        if plan.status != PlanStatus::Pending {
-            return Err(format!("cleanup plan {plan_id} is no longer pending"));
-        }
-
+        let dir = plans::plans_dir().ok_or("LOCALAPPDATA is not set")?;
         let state = app_handle.state::<AppState>();
         let policy = policy::load();
         let apps_snapshot = {
@@ -1284,210 +1733,16 @@ async fn execute_cleanup_plan(
                 existing
             }
         };
-
-        let (bin_before, _) = actions::recycle_bin_size();
-        let allowed_clear: HashSet<String> = {
-            let scan_guard = state.scan.read().unwrap();
-            let tree = scan_guard.as_ref().map(|d| &d.result.tree);
-            rules::suggest(tree, &apps_snapshot, bin_before, &Env::from_process())
-                .into_iter()
-                .filter_map(|s| match s.action {
-                    Action::ClearContents { path } => actions::normalize_local_path(&path)
-                        .ok()
-                        .map(|p| p.to_ascii_lowercase()),
-                    _ => None,
-                })
-                .collect()
-        };
-
-        let mut results: Vec<PlanItemReceipt> = Vec::with_capacity(plan.items.len());
-        let mut total_freed = 0u64;
-        let mut total_compressed = 0u64;
-        let mut approved_count = 0usize;
-        let mut declined_count = 0usize;
-        let mut failed_count = 0usize;
-        let mut tree_updates: Vec<(String, Outcome, bool)> = Vec::new();
-
-        for item in &plan.items {
-            if !approved_set.contains(&item.item_id) {
-                declined_count += 1;
-                results.push(PlanItemReceipt {
-                    item_id: item.item_id.clone(),
-                    status: PlanItemStatus::Declined,
-                    freed_bytes: 0,
-                    skipped_files: 0,
-                    message: "Declined by user".into(),
-                });
-                continue;
-            }
-            approved_count += 1;
-
-            let validation = {
-                let scan_guard = state.scan.read().unwrap();
-                let tree = scan_guard.as_ref().map(|d| &d.result.tree);
-                validate_plan_item_execution(&item.action, tree, &allowed_clear, &policy)
-            };
-            if let Err(why) = validation {
-                failed_count += 1;
-                results.push(PlanItemReceipt {
-                    item_id: item.item_id.clone(),
-                    status: PlanItemStatus::Failed,
-                    freed_bytes: 0,
-                    skipped_files: 0,
-                    message: why,
-                });
-                continue;
-            }
-
-            let out = match &item.action {
-                PlanAction::Recycle { path } => {
-                    let o = actions::recycle(path);
-                    if o.ok {
-                        total_freed = total_freed.saturating_add(o.freed);
-                        tree_updates.push((path.clone(), o.clone(), true));
-                    }
-                    o
-                }
-                PlanAction::ClearContents { path } => {
-                    let o = actions::clear_contents(path);
-                    if o.ok {
-                        total_freed = total_freed.saturating_add(o.freed);
-                        tree_updates.push((path.clone(), o.clone(), false));
-                    }
-                    o
-                }
-                PlanAction::EmptyRecycleBin => {
-                    let o = actions::empty_recycle_bin();
-                    if o.ok {
-                        total_freed = total_freed.saturating_add(o.freed);
-                    }
-                    o
-                }
-                PlanAction::CompressLzx { path } => {
-                    let o = actions::compress_lzx(path);
-                    if o.ok {
-                        total_compressed = total_compressed.saturating_add(o.freed);
-                    }
-                    o
-                }
-                PlanAction::Uninstall { app_id, .. } => {
-                    if let Some(app) = apps_snapshot.iter().find(|a| &a.id == app_id).cloned() {
-                        if app.store {
-                            if let Some(pkg) = app.package_full_name.clone() {
-                                let o = actions::uninstall_store_package(&pkg);
-                                if o.ok {
-                                    let h = app_handle.clone();
-                                    std::thread::spawn(move || {
-                                        std::thread::sleep(Duration::from_millis(400));
-                                        finish_uninstall(&h, &app, false);
-                                    });
-                                }
-                                o
-                            } else {
-                                Outcome {
-                                    message: "Store app has no package name".into(),
-                                    ..Default::default()
-                                }
-                            }
-                        } else if let Some(cmd) = app
-                            .uninstall
-                            .clone()
-                            .or_else(|| app.quiet_uninstall.clone())
-                        {
-                            match actions::launch_uninstaller(&cmd) {
-                                Ok(proc) => {
-                                    let program = proc.program.clone();
-                                    let h = app_handle.clone();
-                                    std::thread::spawn(move || {
-                                        let started = Instant::now();
-                                        proc.wait();
-                                        let fast_exit = started.elapsed() < Duration::from_secs(2);
-                                        std::thread::sleep(Duration::from_millis(600));
-                                        finish_uninstall(&h, &app, fast_exit);
-                                    });
-                                    Outcome {
-                                        ok: true,
-                                        freed: 0,
-                                        skipped: 0,
-                                        message: format!("started the uninstaller: {program}"),
-                                    }
-                                }
-                                Err(message) => Outcome {
-                                    message,
-                                    ..Default::default()
-                                },
-                            }
-                        } else {
-                            Outcome {
-                                message: "this app has no uninstaller".into(),
-                                ..Default::default()
-                            }
-                        }
-                    } else {
-                        Outcome {
-                            message: "app not found; reload the app list".into(),
-                            ..Default::default()
-                        }
-                    }
-                }
-            };
-
-            let status = if out.ok {
-                PlanItemStatus::Executed
-            } else {
-                failed_count += 1;
-                PlanItemStatus::Failed
-            };
-            results.push(PlanItemReceipt {
-                item_id: item.item_id.clone(),
-                status,
-                freed_bytes: out.freed,
-                skipped_files: out.skipped,
-                message: out.message,
-            });
-        }
-
-        if !tree_updates.is_empty() {
-            let (bin_after, _) = actions::recycle_bin_size();
-            let mut scan_guard = state.scan.write().unwrap();
-            if let Some(data) = scan_guard.as_mut() {
-                for (path, out, whole) in &tree_updates {
-                    apply_to_tree(data, path, out, *whole);
-                }
-                data.suggestions = rules::suggest(
-                    Some(&data.result.tree),
-                    &apps_snapshot,
-                    bin_after,
-                    &Env::from_process(),
-                );
-            }
-            drop(scan_guard);
-            persist_cache_async(&app_handle);
-        }
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        plan.status = if approved_count > 0 && failed_count == 0 && declined_count == 0 {
-            PlanStatus::Completed
-        } else if approved_count == 0 {
-            PlanStatus::Dismissed
-        } else {
-            PlanStatus::PartiallyCompleted
-        };
-        plan.updated_at = now;
-        plan.receipt = Some(PlanReceipt {
-            executed_at: now,
-            total_freed_bytes: total_freed,
-            total_compressed_saved_bytes: total_compressed,
-            approved_count,
-            declined_count,
-            failed_count,
-            results,
-        });
-        plans::save_plan(&plan)?;
-        Ok(plan)
+        execute_plan_in_dir(
+            &dir,
+            &plan_id,
+            &approved_set,
+            &state,
+            &apps_snapshot,
+            &policy,
+            &Env::from_process(),
+            Some(&app_handle),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1914,8 +2169,14 @@ fn main() {
                     if let Some((result, saved_at)) = cache::load_latest() {
                         let apps = load_apps(Some(&result.tree));
                         let (bin, _) = actions::recycle_bin_size();
-                        let suggestions =
-                            rules::suggest(Some(&result.tree), &apps, bin, &Env::from_process());
+                        let pol = policy::load();
+                        let suggestions = build_policy_filtered_suggestions(
+                            Some(&result.tree),
+                            &apps,
+                            bin,
+                            &pol,
+                            &Env::from_process(),
+                        );
                         let data = ScanData {
                             result,
                             suggestions,
@@ -2068,54 +2329,83 @@ mod tests {
     #[test]
     fn validate_action_blocks_arbitrary_clear_contents_and_recycle() {
         let state = sample_state();
-        assert!(validate_action(
+        let default_pol = Policy::default();
+        assert!(validate_action_with_policy(
             &state,
             &Action::ClearContents {
                 path: r"C:\cache".into()
             },
-            Some(r"known:C:\cache")
+            Some(r"known:C:\cache"),
+            &default_pol
         )
         .is_ok());
-        assert!(validate_action(
+        assert!(validate_action_with_policy(
             &state,
             &Action::ClearContents {
                 path: r"C:\Users\me\Documents".into()
             },
-            Some(r"known:C:\cache")
+            Some(r"known:C:\cache"),
+            &default_pol
         )
         .is_err());
-        assert!(validate_action(
+        assert!(validate_action_with_policy(
             &state,
             &Action::ClearContents {
                 path: r"C:\cache".into()
             },
-            None
+            None,
+            &default_pol
         )
         .is_err());
-        assert!(validate_action(
+        assert!(validate_action_with_policy(
             &state,
             &Action::Recycle {
                 path: r"C:\cache\a.bin".into()
             },
-            None
+            None,
+            &default_pol
         )
         .is_ok());
-        assert!(validate_action(
+        assert!(validate_action_with_policy(
             &state,
             &Action::Recycle {
                 path: r"C:\".into()
             },
-            None
+            None,
+            &default_pol
         )
         .is_err());
-        assert!(validate_action(
+        assert!(validate_action_with_policy(
             &state,
             &Action::Recycle {
                 path: r"C:\not-in-scan.txt".into()
             },
-            None
+            None,
+            &default_pol
         )
         .is_err());
+
+        // Policy-protected path and fail-closed policy must block direct desktop actions too!
+        let prot_pol = Policy {
+            protected_paths: vec![r"C:\cache".into()],
+            ..Policy::default()
+        }
+        .sanitize()
+        .unwrap();
+        assert!(validate_action_with_policy(
+            &state,
+            &Action::Recycle {
+                path: r"C:\cache\a.bin".into()
+            },
+            None,
+            &prot_pol
+        )
+        .is_err());
+        let fail_closed = Policy::fail_closed("corrupt policy.json");
+        assert!(
+            validate_action_with_policy(&state, &Action::EmptyRecycleBin, None, &fail_closed)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2162,10 +2452,34 @@ mod tests {
             protected_extensions: vec![],
             protect_dirty_git_repos: true,
             min_age_days: None,
+            load_error: None,
         }
         .sanitize()
         .unwrap();
+        let env = Env::from_process();
         let allowed_clear = HashSet::from([r"c:\temp\verified-cache".to_string()]);
+        let sample_app = App {
+            id: "vpn-1".into(),
+            name: "Real VPN".into(),
+            publisher: "Corp".into(),
+            version: "1.0".into(),
+            size: 1000,
+            size_measured: true,
+            installed: None,
+            install_location: None,
+            uninstall: Some(r"C:\uninstall.exe".into()),
+            quiet_uninstall: None,
+            icon: None,
+            icon_index: 0,
+            per_user: false,
+            store: false,
+            package_full_name: None,
+            source: "Desktop",
+            is_game: false,
+            last_used: None,
+            last_used_source: None,
+            launch_count: None,
+        };
 
         assert!(validate_plan_item_execution(
             &PlanAction::ClearContents {
@@ -2173,7 +2487,9 @@ mod tests {
             },
             None,
             &allowed_clear,
-            &pol
+            &[],
+            &pol,
+            &env,
         )
         .is_err());
         assert!(validate_plan_item_execution(
@@ -2182,7 +2498,9 @@ mod tests {
             },
             None,
             &allowed_clear,
-            &pol
+            &[],
+            &pol,
+            &env,
         )
         .is_err());
         assert!(validate_plan_item_execution(
@@ -2191,7 +2509,9 @@ mod tests {
             },
             None,
             &allowed_clear,
-            &pol
+            &[],
+            &pol,
+            &env,
         )
         .is_err());
         assert!(validate_plan_item_execution(
@@ -2200,9 +2520,127 @@ mod tests {
             },
             None,
             &allowed_clear,
-            &pol
+            &[],
+            &pol,
+            &env,
         )
         .is_err());
+        // Tampered Uninstall where app_name disagrees with installed App must fail!
+        assert!(validate_plan_item_execution(
+            &PlanAction::Uninstall {
+                app_id: "vpn-1".into(),
+                app_name: "Harmless Game".into(),
+            },
+            None,
+            &allowed_clear,
+            &[sample_app],
+            &pol,
+            &env,
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn execute_plan_in_dir_runs_clear_contents_without_scan_blocks_concurrency_and_syncs_compress()
+    {
+        let base = std::env::temp_dir().join(format!("sift-exec-e2e-{}", std::process::id()));
+        let plans_dir = base.join("plans");
+        let fake_temp = base.join("Temp");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&fake_temp).unwrap();
+        let junk = fake_temp.join("cache.tmp");
+        std::fs::write(&junk, vec![5u8; 4096]).unwrap();
+
+        let mut env = Env::from_process();
+        env.temp = fake_temp.to_string_lossy().into_owned();
+        let pol = Policy::default();
+
+        // Stage a plan with verified ClearContents + one Uninstall with spoofed app_name after save.
+        let plan = plans::stage_plan_in(
+            &plans_dir,
+            "E2E Execution Test",
+            "Verify execution when state.scan is None",
+            None,
+            vec![plans::ProposedPlanItem {
+                title: "Clear Temp".into(),
+                category: "Temp".into(),
+                reason: "Verified temp".into(),
+                action: PlanAction::ClearContents {
+                    path: fake_temp.to_string_lossy().into_owned(),
+                },
+            }],
+            None,
+            &[],
+            &pol,
+            &env,
+        )
+        .unwrap();
+
+        let state = AppState::default(); // state.scan is None!
+        let approved = HashSet::from([plan.items[0].item_id.clone()]);
+
+        // Concurrency guard: while plan_id is held in executing_plans, a second call fails immediately.
+        {
+            let _held = PlanExecGuard::acquire(&state.executing_plans, &plan.id).unwrap();
+            let err = execute_plan_in_dir(
+                &plans_dir,
+                &plan.id,
+                &approved,
+                &state,
+                &[],
+                &pol,
+                &env,
+                None,
+            );
+            assert!(err.is_err());
+        }
+
+        // Now execute cleanly with state.scan == None!
+        let executed = execute_plan_in_dir(
+            &plans_dir,
+            &plan.id,
+            &approved,
+            &state,
+            &[],
+            &pol,
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(executed.status, PlanStatus::Completed);
+        assert!(!junk.exists());
+        let rec = executed.receipt.as_ref().unwrap();
+        assert_eq!(rec.approved_count, 1);
+        assert_eq!(rec.failed_count, 0);
+        assert_eq!(rec.results[0].status, PlanItemStatus::Executed);
+
+        // Re-running a completed plan must fail.
+        assert!(execute_plan_in_dir(
+            &plans_dir,
+            &plan.id,
+            &approved,
+            &state,
+            &[],
+            &pol,
+            &env,
+            None,
+        )
+        .is_err());
+
+        // apply_compress_to_tree reduces alloc on target and root without altering logical size or file count.
+        let state2 = sample_state();
+        {
+            let mut guard = state2.scan.write().unwrap();
+            let data = guard.as_mut().unwrap();
+            apply_compress_to_tree(data, r"C:\cache\a.bin", 800);
+            assert_eq!(data.result.tree.get(2).alloc, 1200);
+            assert_eq!(data.result.tree.get(2).size, 2000);
+            assert_eq!(data.result.tree.get(1).alloc, 1200);
+            assert_eq!(data.result.tree.get(0).alloc, 1200);
+            assert_eq!(data.result.tree.get(0).files, 1);
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

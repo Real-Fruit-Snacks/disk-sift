@@ -414,7 +414,10 @@
             <span id="mcp-copy-status" class="mute mono" role="status"></span>
           </div>
         </div>
-        <pre class="mcp-json-pre mono"><code id="mcp-json-code"></code></pre>
+        <details class="mcp-json-details">
+          <summary>View MCP JSON snippet</summary>
+          <pre class="mcp-json-pre mono"><code id="mcp-json-code"></code></pre>
+        </details>
       </div>
 
       <div class="tool-block">
@@ -431,6 +434,7 @@
           <span class="rfs-badge b-steel"><span class="k">[guard]</span> enforced in Rust</span>
         </div>
         <p class="mute" style="margin:0.1rem 0 0.4rem">Layered on top of OS protected-path guards. Blocks MCP plans and execution from touching pinned folders, protected extensions, or dirty Git repositories.</p>
+        <div id="policy-load-error" class="rfs-callout is-fail" hidden></div>
 
         <div class="policy-field">
           <label for="policy-path-input">Protected folders &amp; files</label>
@@ -452,7 +456,7 @@
 
         <div class="row between policy-row-opts">
           <label class="row policy-check-label" for="policy-git-check">
-            <input id="policy-git-check" type="checkbox" checked>
+            <input id="policy-git-check" class="rfs-check" type="checkbox" checked>
             <span>Block deleting directories with uncommitted or unpushed Git work</span>
           </label>
           <div class="row">
@@ -484,7 +488,7 @@
       <h2 class="rfs-dialog-title" id="plan-h">Review cleanup plan</h2>
       <p class="rfs-dialog-copy mute" id="plan-p"></p>
 
-      <div id="plan-receipt-box" class="rfs-callout is-ok" hidden></div>
+      <div id="plan-receipt-box" class="rfs-callout is-tip" hidden></div>
 
       <div id="plan-sel-bar" class="row between plan-sel-bar">
         <div class="row">

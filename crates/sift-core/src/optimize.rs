@@ -426,6 +426,43 @@ pub fn estimate_compact_savings(raw_path: &str) -> Result<CompactEstimate, Strin
     })
 }
 
+fn escape_ps_single_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => {}
+            // Windows PowerShell 5.1 treats ASCII `'` and Unicode curly single quotes
+            // (U+2018, U+2019, U+201A, U+201B) as single-quoted string delimiters.
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn sanitize_diskpart_path(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !matches!(c, '"' | '\r' | '\n' | '\0'))
+        .collect()
+}
+
+fn match_wsl_distro(path: &str, wsl: &[(String, String)]) -> Option<String> {
+    let lower_path = path.trim_end_matches('\\').to_lowercase();
+    wsl.iter()
+        .find(|(base, _)| {
+            let b = base.trim_end_matches('\\').to_lowercase();
+            !b.is_empty()
+                && (lower_path == b
+                    || lower_path
+                        .strip_prefix(&b)
+                        .is_some_and(|rest| rest.starts_with('\\')))
+        })
+        .map(|(_, name)| name.clone())
+}
+
 /// Inspects WSL2, Docker Desktop, and Hyper-V `.vhdx` virtual disks in `tree`
 /// and produces safe compaction commands.
 pub fn inspect_vhdx_bloat(tree: &Tree, min_bytes: u64) -> VhdxReport {
@@ -444,11 +481,8 @@ pub fn inspect_vhdx_bloat(tree: &Tree, min_bytes: u64) -> VhdxReport {
             continue;
         }
         let path = tree.path(i);
-        let lower_path = path.to_ascii_lowercase();
-        let distro = wsl
-            .iter()
-            .find(|(base, _)| lower_path.starts_with(base.as_str()))
-            .map(|(_, name)| name.clone());
+        let lower_path = path.to_lowercase();
+        let distro = match_wsl_distro(&path, &wsl);
         let kind =
             if lower_path.contains(r"\docker\wsl\") || lower_path.contains("docker_data.vhdx") {
                 "docker_wsl"
@@ -457,13 +491,13 @@ pub fn inspect_vhdx_bloat(tree: &Tree, min_bytes: u64) -> VhdxReport {
             } else {
                 "hyperv_or_vm"
             };
-        let escaped_ps = path.replace('\'', "''");
+        let escaped_ps = escape_ps_single_quoted(&path);
         let compact_powershell = if kind == "hyperv_or_vm" {
             format!("Optimize-VHD -Path '{escaped_ps}' -Mode Full")
         } else {
             format!("wsl --shutdown; Optimize-VHD -Path '{escaped_ps}' -Mode Full")
         };
-        let escaped_dp = path.replace('"', "");
+        let escaped_dp = sanitize_diskpart_path(&path);
         let compact_diskpart = format!(
             "diskpart> select vdisk file=\"{escaped_dp}\" | attach vdisk readonly | compact vdisk | detach vdisk"
         );
@@ -502,6 +536,119 @@ fn classify_growth_category(path: &str) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_growth_anomalies(
+    norm: String,
+    snapshot_count: usize,
+    oldest_tree: &Tree,
+    oldest_ts: i64,
+    prev_tree: &Tree,
+    prev_ts: i64,
+    newest_tree: &Tree,
+    newest_ts: i64,
+    min_delta_bytes: u64,
+    limit: usize,
+    drive_free_bytes: Option<u64>,
+) -> GrowthAnomalyReport {
+    const MIN_EXTRAPOLATION_SPAN_DAYS: f64 = 1.0 / 24.0; // 1 hour minimum span
+    let span_secs = (newest_ts - oldest_ts).max(60) as f64;
+    let span_days = span_secs / 86_400.0;
+    let recent_secs = (newest_ts - prev_ts).max(60) as f64;
+    let recent_days = recent_secs / 86_400.0;
+
+    let full_diff = diff::diff_trees(
+        &norm,
+        oldest_tree,
+        oldest_ts,
+        newest_tree,
+        newest_ts,
+        min_delta_bytes,
+        limit.clamp(1, 200),
+    );
+    let recent_diff = diff::diff_trees(
+        &norm,
+        prev_tree,
+        prev_ts,
+        newest_tree,
+        newest_ts,
+        min_delta_bytes / 2,
+        200,
+    );
+    let recent_map: HashMap<String, i64> = recent_diff
+        .grown
+        .into_iter()
+        .map(|e| (e.path.to_lowercase(), e.delta_bytes))
+        .collect();
+
+    let net_delta_bytes = full_diff.net_bytes;
+    let bytes_per_day = net_delta_bytes as f64 / span_days;
+    let bytes_per_week = bytes_per_day * 7.0;
+
+    let estimated_days_until_full = if span_days >= MIN_EXTRAPOLATION_SPAN_DAYS {
+        match (drive_free_bytes, bytes_per_day) {
+            (Some(free), rate) if rate > (1.0 * MB as f64) => {
+                Some(((free as f64 / rate) * 10.0).round() / 10.0)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let anomalies: Vec<GrowthAnomaly> = full_diff
+        .grown
+        .into_iter()
+        .map(|e| {
+            let overall_rate = e.delta_bytes as f64 / span_days;
+            let recent_delta = recent_map.get(&e.path.to_lowercase()).copied().unwrap_or(0);
+            let recent_rate = recent_delta as f64 / recent_days;
+            let severity = if (recent_days >= MIN_EXTRAPOLATION_SPAN_DAYS
+                && recent_rate >= (500 * MB) as f64
+                && recent_delta >= (25 * MB) as i64)
+                || recent_delta >= (500 * MB) as i64
+                || (snapshot_count >= 3
+                    && recent_days >= MIN_EXTRAPOLATION_SPAN_DAYS
+                    && recent_rate > overall_rate * 2.0
+                    && recent_delta > (50 * MB) as i64)
+            {
+                "spike"
+            } else if snapshot_count >= 3
+                && span_days >= MIN_EXTRAPOLATION_SPAN_DAYS
+                && recent_delta > 0
+                && overall_rate >= (50 * MB) as f64
+            {
+                "steady_leak"
+            } else {
+                "normal"
+            };
+            GrowthAnomaly {
+                category_hint: classify_growth_category(&e.path),
+                path: e.path,
+                before_bytes: e.before_bytes,
+                after_bytes: e.after_bytes,
+                total_delta_bytes: e.delta_bytes,
+                bytes_per_day: overall_rate.round(),
+                recent_bytes_per_day: recent_rate.round(),
+                severity,
+            }
+        })
+        .collect();
+
+    GrowthAnomalyReport {
+        root: norm,
+        snapshot_count,
+        oldest_saved_at: oldest_ts,
+        newest_saved_at: newest_ts,
+        span_days: (span_days * 100.0).round() / 100.0,
+        net_delta_bytes,
+        bytes_per_day: bytes_per_day.round(),
+        bytes_per_week: bytes_per_week.round(),
+        drive_free_bytes,
+        estimated_days_until_full,
+        anomalies,
+    }
+}
+
 /// Analyzes rolling scan snapshots for `root` to compute growth velocity,
 /// estimated free-space runway, and anomalous/runaway growing folders.
 pub fn detect_growth_anomalies(
@@ -536,39 +683,6 @@ pub fn detect_growth_anomalies(
         None => (&oldest.tree, oldest_ts),
     };
 
-    let span_secs = (newest_ts - oldest_ts).max(60) as f64;
-    let span_days = span_secs / 86_400.0;
-    let recent_secs = (newest_ts - prev_ts).max(60) as f64;
-    let recent_days = recent_secs / 86_400.0;
-
-    let full_diff = diff::diff_trees(
-        &norm,
-        &oldest.tree,
-        oldest_ts,
-        &newest.tree,
-        newest_ts,
-        min_delta_bytes,
-        limit.clamp(1, 200),
-    );
-    let recent_diff = diff::diff_trees(
-        &norm,
-        prev_tree,
-        prev_ts,
-        &newest.tree,
-        newest_ts,
-        min_delta_bytes / 2,
-        200,
-    );
-    let recent_map: HashMap<String, i64> = recent_diff
-        .grown
-        .into_iter()
-        .map(|e| (e.path.to_ascii_lowercase(), e.delta_bytes))
-        .collect();
-
-    let net_delta_bytes = full_diff.net_bytes;
-    let bytes_per_day = net_delta_bytes as f64 / span_days;
-    let bytes_per_week = bytes_per_day * 7.0;
-
     let drive_prefix = if norm.len() >= 3 && norm.as_bytes()[1] == b':' {
         Some(format!("{}\\", &norm[..2]))
     } else {
@@ -580,60 +694,20 @@ pub fn detect_growth_anomalies(
             .find(|d| d.root.eq_ignore_ascii_case(&dp))
             .map(|d| d.free)
     });
-    let estimated_days_until_full = match (drive_free_bytes, bytes_per_day) {
-        (Some(free), rate) if rate > (1.0 * MB as f64) => {
-            Some(((free as f64 / rate) * 10.0).round() / 10.0)
-        }
-        _ => None,
-    };
 
-    let anomalies: Vec<GrowthAnomaly> = full_diff
-        .grown
-        .into_iter()
-        .map(|e| {
-            let overall_rate = e.delta_bytes as f64 / span_days;
-            let recent_delta = recent_map
-                .get(&e.path.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(0);
-            let recent_rate = recent_delta as f64 / recent_days;
-            let severity = if recent_rate >= (500 * MB) as f64
-                || (snaps.len() >= 3
-                    && recent_rate > overall_rate * 2.0
-                    && recent_delta > (50 * MB) as i64)
-            {
-                "spike"
-            } else if snaps.len() >= 3 && recent_delta > 0 && overall_rate >= (50 * MB) as f64 {
-                "steady_leak"
-            } else {
-                "normal"
-            };
-            GrowthAnomaly {
-                category_hint: classify_growth_category(&e.path),
-                path: e.path,
-                before_bytes: e.before_bytes,
-                after_bytes: e.after_bytes,
-                total_delta_bytes: e.delta_bytes,
-                bytes_per_day: overall_rate.round(),
-                recent_bytes_per_day: recent_rate.round(),
-                severity,
-            }
-        })
-        .collect();
-
-    Ok(GrowthAnomalyReport {
-        root: norm,
-        snapshot_count: snaps.len(),
-        oldest_saved_at: oldest_ts,
-        newest_saved_at: newest_ts,
-        span_days: (span_days * 100.0).round() / 100.0,
-        net_delta_bytes,
-        bytes_per_day: bytes_per_day.round(),
-        bytes_per_week: bytes_per_week.round(),
+    Ok(compute_growth_anomalies(
+        norm,
+        snaps.len(),
+        &oldest.tree,
+        oldest_ts,
+        prev_tree,
+        prev_ts,
+        &newest.tree,
+        newest_ts,
+        min_delta_bytes,
+        limit,
         drive_free_bytes,
-        estimated_days_until_full,
-        anomalies,
-    })
+    ))
 }
 
 /// Builds a single-call composite storage health report combining drives,
@@ -669,7 +743,7 @@ pub fn disk_health_report(
     let (bin, _) = crate::actions::recycle_bin_size();
     let ignored = cache::load_ignored();
     let mut suggs = rules::suggest(tree, apps, bin, &Env::from_process());
-    suggs.retain(|s| !ignored.contains(&s.id));
+    suggs.retain(|s| !ignored.contains(&s.id) && !policy.blocks_suggestion(s, tree, apps));
 
     let safe_reclaimable_bytes: u64 = suggs
         .iter()
@@ -803,5 +877,138 @@ mod tests {
         assert_eq!(rep.items[0].kind, "wsl2");
         assert!(rep.items[0].compact_powershell.contains("Optimize-VHD"));
         assert!(rep.items[0].compact_diskpart.contains("compact vdisk"));
+    }
+
+    #[test]
+    fn vhdx_escaping_blocks_powershell_unicode_quote_breakout_and_enforces_wsl_boundary() {
+        let evil = "C:\\VMs\\foo\u{2019};calc;\u{2018}bar'baz\r\n.vhdx";
+        let escaped = escape_ps_single_quoted(evil);
+        assert!(!escaped.contains('\r') && !escaped.contains('\n'));
+        assert!(escaped.contains("\u{2019}\u{2019}"));
+        assert!(escaped.contains("\u{2018}\u{2018}"));
+        assert!(escaped.contains("''"));
+
+        // Verify Windows PowerShell 5.1 AST parses the resulting command as exactly 1 statement.
+        let cmd = format!("Optimize-VHD -Path '{escaped}' -Mode Full");
+        let ps_check = r#"
+$src = $env:SIFT_TEST_CMD
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokens, [ref]$errs)
+if ($errs.Count -ne 0) { exit 2 }
+if ($ast.EndBlock.Statements.Count -ne 1) { exit 3 }
+exit 0
+"#;
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps_check])
+            .env("SIFT_TEST_CMD", &cmd)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "PowerShell AST check failed (code {:?}) for: {cmd}",
+            status.code()
+        );
+
+        // WSL BasePath boundary: `C:\wsl\ubuntu` must not match `C:\wsl\ubuntu-old\ext4.vhdx`.
+        let wsl = vec![(r"C:\wsl\ubuntu".to_string(), "Ubuntu".to_string())];
+        assert_eq!(
+            match_wsl_distro(r"C:\wsl\ubuntu\ext4.vhdx", &wsl).as_deref(),
+            Some("Ubuntu")
+        );
+        assert_eq!(match_wsl_distro(r"C:\wsl\ubuntu-old\ext4.vhdx", &wsl), None);
+    }
+
+    #[test]
+    fn growth_anomalies_guards_short_span_and_classifies_spikes_and_leaks() {
+        let make_tree = |logs_alloc: u64, cache_alloc: u64| Tree {
+            nodes: vec![
+                Node {
+                    name: r"C:\".into(),
+                    parent: NO_PARENT,
+                    first_child: 1,
+                    child_count: 2,
+                    size: logs_alloc + cache_alloc,
+                    alloc: logs_alloc + cache_alloc,
+                    files: 2,
+                    modified: 0,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "Logs".into(),
+                    parent: 0,
+                    first_child: 0,
+                    child_count: 0,
+                    size: logs_alloc,
+                    alloc: logs_alloc,
+                    files: 1,
+                    modified: 0,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "Cache".into(),
+                    parent: 0,
+                    first_child: 0,
+                    child_count: 0,
+                    size: cache_alloc,
+                    alloc: cache_alloc,
+                    files: 1,
+                    modified: 0,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+            ],
+        };
+
+        // 1. Short 2-minute span with small 30 MB bump must NOT extrapolate runway or false spike.
+        let t0 = make_tree(100 * MB, 100 * MB);
+        let t1 = make_tree(130 * MB, 100 * MB);
+        let short_rep = compute_growth_anomalies(
+            r"C:\".into(),
+            2,
+            &t0,
+            1_700_000_000,
+            &t0,
+            1_700_000_000,
+            &t1,
+            1_700_000_120,
+            10 * MB,
+            20,
+            Some(50 * 1024 * MB),
+        );
+        assert!(short_rep.estimated_days_until_full.is_none());
+        assert_eq!(short_rep.anomalies[0].severity, "normal");
+
+        // 2. Multi-day 3-snapshot history: Logs steady leak (100 MB/day), Cache sudden 800 MB spike.
+        let d0 = make_tree(100 * MB, 100 * MB);
+        let d5 = make_tree(600 * MB, 120 * MB);
+        let d6 = make_tree(700 * MB, 920 * MB);
+        let rep = compute_growth_anomalies(
+            r"C:\".into(),
+            3,
+            &d0,
+            1_700_000_000,
+            &d5,
+            1_700_000_000 + 5 * 86_400,
+            &d6,
+            1_700_000_000 + 6 * 86_400,
+            10 * MB,
+            20,
+            Some(10 * 1024 * MB),
+        );
+        assert!(rep.estimated_days_until_full.is_some());
+        let cache = rep
+            .anomalies
+            .iter()
+            .find(|a| a.path.ends_with("Cache"))
+            .unwrap();
+        let logs = rep
+            .anomalies
+            .iter()
+            .find(|a| a.path.ends_with("Logs"))
+            .unwrap();
+        assert_eq!(cache.severity, "spike");
+        assert_eq!(logs.severity, "steady_leak");
     }
 }

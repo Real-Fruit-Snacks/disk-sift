@@ -720,6 +720,51 @@ pub fn parse_date(s: &str) -> Option<i64> {
     Some((era * 146_097 + doe - 719_468) * DAY)
 }
 
+/// Returns the authoritative [`Risk`] when `path` is an exact verified
+/// `ClearContents` cache/temp directory defined in [`KNOWN`] or [`BROWSERS`],
+/// independent of whether a scan tree is currently loaded for that drive.
+pub fn is_verified_clear_contents_path(path: &str, env: &Env) -> Option<Risk> {
+    let lex = crate::actions::normalize_local_path(path).ok()?;
+    for k in KNOWN {
+        let base = (k.base)(env);
+        let raw = if k.rel.is_empty() {
+            base
+        } else {
+            format!("{base}\\{}", k.rel)
+        };
+        if let Ok(norm) = crate::actions::normalize_local_path(&raw) {
+            if norm.eq_ignore_ascii_case(&lex) {
+                return Some(Risk::Safe);
+            }
+        }
+    }
+    let lex_lower = lex.to_ascii_lowercase();
+    for &(rel, _) in BROWSERS {
+        let raw_base = format!("{}\\{rel}", env.local_app_data);
+        let Ok(base_norm) = crate::actions::normalize_local_path(&raw_base) else {
+            continue;
+        };
+        let prefix = format!("{}\\", base_norm.to_ascii_lowercase());
+        let Some(rest) = lex_lower.strip_prefix(&prefix) else {
+            continue;
+        };
+        // Expect `<single-profile-dir>\<browser-cache-subpath>` with no extra nesting.
+        let Some((profile_seg, cache_sub)) = rest.split_once('\\') else {
+            continue;
+        };
+        if profile_seg.is_empty() || profile_seg.contains('\\') {
+            continue;
+        }
+        if BROWSER_CACHES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(cache_sub))
+        {
+            return Some(Risk::Safe);
+        }
+    }
+    None
+}
+
 /// Builds suggestions from a scan (optional) and the app list.
 pub fn suggest(
     tree: Option<&Tree>,
@@ -804,6 +849,57 @@ mod tests {
         assert_eq!(age(100 * DAY, 90 * DAY), "10 days ago");
         assert_eq!(age(1000 * DAY, 700 * DAY), "10 months ago");
         assert_eq!(age(2000 * DAY, 1000 * DAY), "2 years ago");
+    }
+
+    #[test]
+    fn verified_clear_contents_matches_known_and_browser_caches_only() {
+        let env = Env {
+            user_profile: r"C:\Users\me".into(),
+            local_app_data: r"C:\Users\me\AppData\Local".into(),
+            app_data: r"C:\Users\me\AppData\Roaming".into(),
+            temp: r"C:\Users\me\AppData\Local\Temp".into(),
+            windir: r"C:\Windows".into(),
+            system_drive: "C:".into(),
+            now: 0,
+        };
+        assert_eq!(
+            is_verified_clear_contents_path(r"C:\Users\me\AppData\Local\Temp", &env),
+            Some(Risk::Safe)
+        );
+        assert_eq!(
+            is_verified_clear_contents_path(r"C:\Users\me\AppData\Local\npm-cache", &env),
+            Some(Risk::Safe)
+        );
+        assert_eq!(
+            is_verified_clear_contents_path(
+                r"C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Cache",
+                &env
+            ),
+            Some(Risk::Safe)
+        );
+        assert_eq!(
+            is_verified_clear_contents_path(
+                r"C:\Users\me\AppData\Local\Google\Chrome\User Data\Profile 1\Service Worker\CacheStorage",
+                &env
+            ),
+            Some(Risk::Safe)
+        );
+        // Arbitrary folder or review-only folder must NOT match ClearContents.
+        assert_eq!(
+            is_verified_clear_contents_path(r"C:\Users\me\Documents", &env),
+            None
+        );
+        assert_eq!(
+            is_verified_clear_contents_path(r"C:\Users\me\AppData\Local\pnpm\store", &env),
+            None
+        );
+        assert_eq!(
+            is_verified_clear_contents_path(
+                r"C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Bookmarks",
+                &env
+            ),
+            None
+        );
     }
 
     #[test]

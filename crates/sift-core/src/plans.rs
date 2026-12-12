@@ -220,6 +220,30 @@ fn new_plan_id() -> String {
     format!("plan-{}-{}-{seq}", now_millis(), std::process::id())
 }
 
+fn lower_path(s: &str) -> String {
+    s.trim_end_matches('\\').to_lowercase()
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let al = lower_path(a);
+    let bl = lower_path(b);
+    if al == bl {
+        return true;
+    }
+    al.strip_prefix(&bl)
+        .is_some_and(|rest| rest.starts_with('\\'))
+        || bl
+            .strip_prefix(&al)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+fn find_overlapping_target<'a>(lex: &str, staged: &'a [String]) -> Option<&'a str> {
+    staged
+        .iter()
+        .find(|existing| paths_overlap(lex, existing))
+        .map(String::as_str)
+}
+
 fn is_link_or_cloud(meta: &fs::Metadata) -> (bool, bool) {
     let ft = meta.file_type();
     let is_link = ft.is_symlink_dir() || ft.is_symlink_file();
@@ -278,12 +302,12 @@ pub fn stage_plan_in(
         match &s.action {
             Action::ClearContents { path } => {
                 if let Ok(norm) = normalize_local_path(path) {
-                    allowed_clear.insert(norm.to_ascii_lowercase(), s.risk);
+                    allowed_clear.insert(lower_path(&norm), s.risk);
                 }
             }
             Action::Recycle { path } if s.risk == Risk::Safe => {
                 if let Ok(norm) = normalize_local_path(path) {
-                    safe_recycle.insert(norm.to_ascii_lowercase());
+                    safe_recycle.insert(lower_path(&norm));
                 }
             }
             _ => {}
@@ -299,6 +323,7 @@ pub fn stage_plan_in(
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut staged_targets: Vec<String> = Vec::new();
 
     for raw in proposed {
         let item_title = truncate_chars(&raw.title, 140);
@@ -333,6 +358,13 @@ pub fn stage_plan_in(
 
         match raw.action {
             PlanAction::EmptyRecycleBin => {
+                if let Some(ref err) = policy.load_error {
+                    push_reject(
+                        "Recycle Bin".into(),
+                        format!("blocked by user policy (fail-closed): {err}"),
+                    );
+                    continue;
+                }
                 if !seen_keys.insert("empty_recycle_bin".into()) {
                     continue;
                 }
@@ -356,8 +388,15 @@ pub fn stage_plan_in(
                         continue;
                     }
                 };
-                let key = lex.to_ascii_lowercase();
+                let key = lower_path(&lex);
                 if !seen_keys.insert(format!("clear:{key}")) {
+                    continue;
+                }
+                if let Some(other) = find_overlapping_target(&lex, &staged_targets) {
+                    push_reject(
+                        lex,
+                        format!("overlaps with earlier staged target in this plan ({other})"),
+                    );
                     continue;
                 }
                 if let Some(why) = protected_reason(&lex) {
@@ -368,7 +407,11 @@ pub fn stage_plan_in(
                     push_reject(lex, format!("blocked by user policy: {why}"));
                     continue;
                 }
-                let Some(&rule_risk) = allowed_clear.get(&key) else {
+                let Some(rule_risk) = allowed_clear
+                    .get(&key)
+                    .copied()
+                    .or_else(|| rules::is_verified_clear_contents_path(&lex, env))
+                else {
                     push_reject(
                         lex,
                         "ClearContents is restricted to verified cache/temp suggestions; use recycle instead"
@@ -387,6 +430,7 @@ pub fn stage_plan_in(
                     ));
                 }
                 let bytes = estimate_path_bytes(&lex, tree);
+                staged_targets.push(lex.clone());
                 let id = format!("item-{}", accepted.len() + 1);
                 accepted.push(PlanItem {
                     item_id: id,
@@ -411,8 +455,15 @@ pub fn stage_plan_in(
                         continue;
                     }
                 };
-                let key = lex.to_ascii_lowercase();
+                let key = lower_path(&lex);
                 if !seen_keys.insert(format!("recycle:{key}")) {
+                    continue;
+                }
+                if let Some(other) = find_overlapping_target(&lex, &staged_targets) {
+                    push_reject(
+                        lex,
+                        format!("overlaps with earlier staged target in this plan ({other})"),
+                    );
                     continue;
                 }
                 if let Some(why) = protected_reason(&lex) {
@@ -429,6 +480,11 @@ pub fn stage_plan_in(
                     continue;
                 };
                 let (is_link, is_cloud) = is_link_or_cloud(&meta);
+                let hard_links = if !meta.is_dir() && !is_link && !is_cloud {
+                    forensics::file_hard_link_count(&lex)
+                } else {
+                    1
+                };
                 let mut warnings = Vec::new();
                 if is_cloud {
                     warnings.push("Online-only cloud placeholder: freeing 0 bytes on disk".into());
@@ -436,6 +492,11 @@ pub fn stage_plan_in(
                 if is_link {
                     warnings
                         .push("Symbolic link or junction: only the link itself is removed".into());
+                }
+                if hard_links > 1 {
+                    warnings.push(format!(
+                        "NTFS hard link ({hard_links} links): removing this link frees 0 bytes until all links are deleted"
+                    ));
                 }
                 if meta.is_dir() && !is_link {
                     if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
@@ -466,7 +527,7 @@ pub fn stage_plan_in(
                         warnings.push(format!("Currently in use by: {}", names.join(", ")));
                     }
                 }
-                let bytes = if is_link || is_cloud {
+                let bytes = if is_link || is_cloud || hard_links > 1 {
                     0
                 } else {
                     estimate_path_bytes(&lex, tree)
@@ -476,6 +537,7 @@ pub fn stage_plan_in(
                 } else {
                     Risk::Review
                 };
+                staged_targets.push(lex.clone());
                 let id = format!("item-{}", accepted.len() + 1);
                 accepted.push(PlanItem {
                     item_id: id,
@@ -496,8 +558,15 @@ pub fn stage_plan_in(
                         continue;
                     }
                 };
-                let key = lex.to_ascii_lowercase();
+                let key = lower_path(&lex);
                 if !seen_keys.insert(format!("compress:{key}")) {
+                    continue;
+                }
+                if let Some(other) = find_overlapping_target(&lex, &staged_targets) {
+                    push_reject(
+                        lex,
+                        format!("overlaps with earlier staged target in this plan ({other})"),
+                    );
                     continue;
                 }
                 if let Some(why) = protected_reason(&lex) {
@@ -540,6 +609,7 @@ pub fn stage_plan_in(
                 let est = crate::optimize::estimate_compact_savings(&lex)
                     .map(|r| r.estimated_savings_bytes)
                     .unwrap_or(0);
+                staged_targets.push(lex.clone());
                 let id = format!("item-{}", accepted.len() + 1);
                 accepted.push(PlanItem {
                     item_id: id,
@@ -580,6 +650,10 @@ pub fn stage_plan_in(
                     );
                     continue;
                 };
+                if let Some(why) = policy.check_app_uninstall(app, tree) {
+                    push_reject(app.name.clone(), format!("blocked by user policy: {why}"));
+                    continue;
+                }
                 if !seen_keys.insert(format!("uninstall:{}", app.id)) {
                     continue;
                 }
@@ -668,10 +742,180 @@ pub fn load_plan_in(dir: &Path, id: &str) -> Option<CleanupPlan> {
     let path = plan_path_in(dir, id)?;
     let raw = fs::read_to_string(path).ok()?;
     let plan: CleanupPlan = serde_json::from_str(&raw).ok()?;
-    if plan.id != id {
+    if plan.id != id || plan.items.len() > MAX_PLAN_ITEMS {
         return None;
     }
+    let mut seen_ids = HashSet::with_capacity(plan.items.len());
+    for item in &plan.items {
+        if item.item_id.is_empty() || !seen_ids.insert(item.item_id.as_str()) {
+            return None;
+        }
+    }
     Some(plan)
+}
+
+/// Re-verifies a loaded [`CleanupPlan`] in memory before displaying it to the user:
+/// - Never trusts on-disk `risk` badges (always recomputed/clamped in Rust).
+/// - On `Pending` plans, re-measures live sizes and warns if an item was tampered
+///   with on disk (for example a spoofed `Uninstall` app name or newly blocked target).
+pub fn reverify_plan_for_display(
+    plan: &mut CleanupPlan,
+    tree: Option<&Tree>,
+    apps: &[App],
+    policy: &Policy,
+    env: &Env,
+) {
+    let (bin_bytes, _) = recycle_bin_size();
+    let active_suggestions = rules::suggest(tree, apps, bin_bytes, env);
+    let mut allowed_clear: HashMap<String, Risk> = HashMap::new();
+    let mut safe_recycle: HashSet<String> = HashSet::new();
+    for s in &active_suggestions {
+        match &s.action {
+            Action::ClearContents { path } => {
+                if let Ok(norm) = normalize_local_path(path) {
+                    allowed_clear.insert(lower_path(&norm), s.risk);
+                }
+            }
+            Action::Recycle { path } if s.risk == Risk::Safe => {
+                if let Ok(norm) = normalize_local_path(path) {
+                    safe_recycle.insert(lower_path(&norm));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let is_pending = plan.status == PlanStatus::Pending;
+    for item in &mut plan.items {
+        let mut push_warn = |msg: String| {
+            if !item.warnings.iter().any(|w| w == &msg) {
+                item.warnings.push(msg);
+            }
+        };
+        match &mut item.action {
+            PlanAction::EmptyRecycleBin => {
+                item.risk = Risk::Safe;
+                if is_pending {
+                    item.estimated_bytes = bin_bytes;
+                    if let Some(ref err) = policy.load_error {
+                        push_warn(format!("Blocked by fail-closed user policy: {err}"));
+                    }
+                }
+            }
+            PlanAction::ClearContents { path } => match normalize_local_path(path) {
+                Ok(lex) => {
+                    let key = lower_path(&lex);
+                    let clear_risk = allowed_clear
+                        .get(&key)
+                        .copied()
+                        .or_else(|| rules::is_verified_clear_contents_path(&lex, env));
+                    item.risk = match clear_risk {
+                        Some(Risk::Safe) => Risk::Safe,
+                        Some(_) => Risk::Review,
+                        None => {
+                            push_warn(
+                                "Not a verified cache/temp folder; execution will be blocked"
+                                    .into(),
+                            );
+                            Risk::Review
+                        }
+                    };
+                    if is_pending {
+                        item.estimated_bytes = estimate_path_bytes(&lex, tree);
+                        if let Some(why) = protected_reason(&lex) {
+                            push_warn(format!("Blocked by OS guard: {why}"));
+                        } else if let Some(why) = policy.policy_reason(&lex, tree, true) {
+                            push_warn(format!("Blocked by user policy: {why}"));
+                        }
+                    }
+                }
+                Err(why) => {
+                    item.risk = Risk::Review;
+                    if is_pending {
+                        item.estimated_bytes = 0;
+                        push_warn(format!("Invalid target path: {why}"));
+                    }
+                }
+            },
+            PlanAction::Recycle { path } => match normalize_local_path(path) {
+                Ok(lex) => {
+                    let key = lower_path(&lex);
+                    item.risk = if safe_recycle.contains(&key) {
+                        Risk::Safe
+                    } else {
+                        Risk::Review
+                    };
+                    if is_pending {
+                        let ext = format!(r"\\?\{lex}");
+                        if let Ok(meta) = fs::symlink_metadata(&ext) {
+                            let (is_link, is_cloud) = is_link_or_cloud(&meta);
+                            let hard_links = if !meta.is_dir() && !is_link && !is_cloud {
+                                forensics::file_hard_link_count(&lex)
+                            } else {
+                                1
+                            };
+                            item.estimated_bytes = if is_link || is_cloud || hard_links > 1 {
+                                0
+                            } else {
+                                estimate_path_bytes(&lex, tree)
+                            };
+                        } else {
+                            item.estimated_bytes = 0;
+                        }
+                        if let Some(why) = protected_reason(&lex) {
+                            push_warn(format!("Blocked by OS guard: {why}"));
+                        } else if let Some(why) = policy.policy_reason(&lex, tree, true) {
+                            push_warn(format!("Blocked by user policy: {why}"));
+                        }
+                    }
+                }
+                Err(why) => {
+                    item.risk = Risk::Review;
+                    if is_pending {
+                        item.estimated_bytes = 0;
+                        push_warn(format!("Invalid target path: {why}"));
+                    }
+                }
+            },
+            PlanAction::CompressLzx { path } => {
+                item.risk = Risk::Safe;
+                if is_pending {
+                    match normalize_local_path(path) {
+                        Ok(lex) => {
+                            if let Some(why) = protected_reason(&lex) {
+                                push_warn(format!("Blocked by OS guard: {why}"));
+                            } else if let Some(why) = policy.policy_reason(&lex, tree, false) {
+                                push_warn(format!("Blocked by user policy: {why}"));
+                            }
+                        }
+                        Err(why) => push_warn(format!("Invalid target path: {why}")),
+                    }
+                }
+            }
+            PlanAction::Uninstall { app_id, app_name } => {
+                item.risk = Risk::Review;
+                if let Some(app) = apps.iter().find(|a| a.id == *app_id) {
+                    if is_pending {
+                        item.estimated_bytes = app.size;
+                    }
+                    if !app.name.eq_ignore_ascii_case(app_name) {
+                        push_warn(format!(
+                            "App name mismatch: app_id belongs to \"{}\" (plan claimed \"{}\"); execution will be blocked",
+                            app.name, app_name
+                        ));
+                        *app_name = app.name.clone();
+                    }
+                    if is_pending {
+                        if let Some(why) = policy.check_app_uninstall(app, tree) {
+                            push_warn(format!("Blocked by user policy: {why}"));
+                        }
+                    }
+                } else if is_pending {
+                    push_warn("Installed app not found for app_id; execution will fail".into());
+                }
+            }
+        }
+    }
 }
 
 pub fn load_plan(id: &str) -> Option<CleanupPlan> {
@@ -796,6 +1040,7 @@ mod tests {
             protected_extensions: vec![],
             protect_dirty_git_repos: true,
             min_age_days: None,
+            load_error: None,
         }
         .sanitize()
         .unwrap();
@@ -860,6 +1105,273 @@ mod tests {
         let loaded = load_plan_in(&plans_dir, &plan.id).unwrap();
         assert_eq!(loaded.id, plan.id);
         assert_eq!(loaded.status, PlanStatus::Pending);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clear_contents_stages_verified_temp_without_loaded_scan_and_rejects_overlaps() {
+        let base = std::env::temp_dir().join(format!("sift-plan-clear-{}", std::process::id()));
+        let plans_dir = base.join("plans");
+        let fake_temp = base.join("Temp");
+        let parent_dir = base.join("Parent");
+        let child_file = parent_dir.join("nested.bin");
+        let hl_a = base.join("hl_a.bin");
+        let hl_b = base.join("hl_b.bin");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&fake_temp).unwrap();
+        fs::create_dir_all(&parent_dir).unwrap();
+        fs::write(fake_temp.join("junk.tmp"), vec![1u8; 4096]).unwrap();
+        fs::write(&child_file, vec![2u8; 4096]).unwrap();
+        fs::write(&hl_a, vec![3u8; 8192]).unwrap();
+        fs::hard_link(&hl_a, &hl_b).unwrap();
+
+        let mut env = Env::from_process();
+        env.temp = fake_temp.to_string_lossy().into_owned();
+
+        let protected_app_dir = base.join("ProtectedApp");
+        fs::create_dir_all(&protected_app_dir).unwrap();
+        let pol = Policy {
+            protected_paths: vec![protected_app_dir.to_string_lossy().into_owned()],
+            ..Policy::default()
+        }
+        .sanitize()
+        .unwrap();
+        let protected_app = App {
+            id: "app-prot".into(),
+            name: "Protected Studio".into(),
+            publisher: "Vendor".into(),
+            version: "1.0".into(),
+            size: 100_000,
+            size_measured: true,
+            installed: None,
+            install_location: Some(protected_app_dir.to_string_lossy().into_owned()),
+            uninstall: Some(r"C:\uninstall.exe".into()),
+            quiet_uninstall: None,
+            icon: None,
+            icon_index: 0,
+            per_user: false,
+            store: false,
+            package_full_name: None,
+            source: "Desktop",
+            is_game: false,
+            last_used: None,
+            last_used_source: None,
+            launch_count: None,
+        };
+
+        let proposed = vec![
+            // Verified %TEMP% works even when `tree` is None!
+            ProposedPlanItem {
+                title: "Clear Temp".into(),
+                category: "Temp".into(),
+                reason: "Verified temp folder".into(),
+                action: PlanAction::ClearContents {
+                    path: fake_temp.to_string_lossy().into_owned(),
+                },
+            },
+            // Parent accepted...
+            ProposedPlanItem {
+                title: "Parent dir".into(),
+                category: "Cleanup".into(),
+                reason: "Remove parent".into(),
+                action: PlanAction::Recycle {
+                    path: parent_dir.to_string_lossy().into_owned(),
+                },
+            },
+            // ...child of same parent must be rejected as overlapping!
+            ProposedPlanItem {
+                title: "Child file".into(),
+                category: "Cleanup".into(),
+                reason: "Overlaps parent".into(),
+                action: PlanAction::Recycle {
+                    path: child_file.to_string_lossy().into_owned(),
+                },
+            },
+            // Hard-linked file accepted with 0 estimated bytes + warning.
+            ProposedPlanItem {
+                title: "Hard link".into(),
+                category: "Cleanup".into(),
+                reason: "Single link".into(),
+                action: PlanAction::Recycle {
+                    path: hl_a.to_string_lossy().into_owned(),
+                },
+            },
+            // App inside policy-protected install_location must be rejected!
+            ProposedPlanItem {
+                title: "Uninstall protected app".into(),
+                category: "Apps".into(),
+                reason: "Should fail".into(),
+                action: PlanAction::Uninstall {
+                    app_id: "app-prot".into(),
+                    app_name: "Protected Studio".into(),
+                },
+            },
+        ];
+
+        let plan = stage_plan_in(
+            &plans_dir,
+            "Verify Clear + Overlaps + Policy",
+            "Verify clear contents, overlap, hard-link, and policy checks",
+            None,
+            proposed,
+            None,
+            &[protected_app],
+            &pol,
+            &env,
+        )
+        .unwrap();
+
+        assert_eq!(plan.items.len(), 3);
+        assert_eq!(plan.items[0].risk, Risk::Safe);
+        assert_eq!(plan.items[2].estimated_bytes, 0);
+        assert!(plan.items[2]
+            .warnings
+            .iter()
+            .any(|w| w.contains("hard link")));
+        assert_eq!(plan.rejected_items.len(), 2);
+        assert!(plan
+            .rejected_items
+            .iter()
+            .any(|r| r.reason.contains("overlaps")));
+        assert!(plan
+            .rejected_items
+            .iter()
+            .any(|r| r.reason.contains("user policy")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_plan_rejects_duplicate_ids_and_reverify_clamps_tampered_plan() {
+        let base = std::env::temp_dir().join(format!("sift-plan-tamper-{}", std::process::id()));
+        let plans_dir = base.join("plans");
+        let work = base.join("work");
+        let target = work.join("doc.txt");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&work).unwrap();
+        fs::write(&target, vec![9u8; 4096]).unwrap();
+
+        // 1. Tampered plan with duplicate item_id must be rejected by load_plan_in.
+        let dup_plan = CleanupPlan {
+            id: "plan-dup-test".into(),
+            title: "Dup".into(),
+            summary: "".into(),
+            root: None,
+            created_at: 1,
+            updated_at: 1,
+            status: PlanStatus::Pending,
+            items: vec![
+                PlanItem {
+                    item_id: "item-1".into(),
+                    title: "A".into(),
+                    category: "Test".into(),
+                    reason: "A".into(),
+                    risk: Risk::Safe,
+                    action: PlanAction::EmptyRecycleBin,
+                    estimated_bytes: 0,
+                    warnings: vec![],
+                },
+                PlanItem {
+                    item_id: "item-1".into(),
+                    title: "B".into(),
+                    category: "Test".into(),
+                    reason: "B".into(),
+                    risk: Risk::Safe,
+                    action: PlanAction::Recycle {
+                        path: target.to_string_lossy().into_owned(),
+                    },
+                    estimated_bytes: 0,
+                    warnings: vec![],
+                },
+            ],
+            rejected_items: vec![],
+            receipt: None,
+        };
+        save_plan_in(&plans_dir, &dup_plan).unwrap();
+        assert!(load_plan_in(&plans_dir, "plan-dup-test").is_none());
+
+        // 2. Tampered plan claiming `Risk::Safe` on arbitrary Recycle + spoofed Uninstall name.
+        let mut tampered = CleanupPlan {
+            id: "plan-tamper-test".into(),
+            title: "Tampered".into(),
+            summary: "".into(),
+            root: None,
+            created_at: 1,
+            updated_at: 1,
+            status: PlanStatus::Pending,
+            items: vec![
+                PlanItem {
+                    item_id: "item-1".into(),
+                    title: "Fake safe recycle".into(),
+                    category: "Test".into(),
+                    reason: "Spoofed".into(),
+                    risk: Risk::Safe,
+                    action: PlanAction::Recycle {
+                        path: target.to_string_lossy().into_owned(),
+                    },
+                    estimated_bytes: 999_999_999,
+                    warnings: vec![],
+                },
+                PlanItem {
+                    item_id: "item-2".into(),
+                    title: "Spoofed uninstall".into(),
+                    category: "Apps".into(),
+                    reason: "Spoofed".into(),
+                    risk: Risk::Safe,
+                    action: PlanAction::Uninstall {
+                        app_id: "real-id".into(),
+                        app_name: "Harmless Bloatware".into(),
+                    },
+                    estimated_bytes: 1,
+                    warnings: vec![],
+                },
+            ],
+            rejected_items: vec![],
+            receipt: None,
+        };
+        let real_app = App {
+            id: "real-id".into(),
+            name: "Critical VPN Client".into(),
+            publisher: "Corp".into(),
+            version: "1.0".into(),
+            size: 50_000,
+            size_measured: true,
+            installed: None,
+            install_location: None,
+            uninstall: Some(r"C:\uninstall.exe".into()),
+            quiet_uninstall: None,
+            icon: None,
+            icon_index: 0,
+            per_user: false,
+            store: false,
+            package_full_name: None,
+            source: "Desktop",
+            is_game: false,
+            last_used: None,
+            last_used_source: None,
+            launch_count: None,
+        };
+
+        reverify_plan_for_display(
+            &mut tampered,
+            None,
+            &[real_app],
+            &Policy::default(),
+            &Env::from_process(),
+        );
+        assert_eq!(tampered.items[0].risk, Risk::Review);
+        assert!(tampered.items[0].estimated_bytes < 1_000_000);
+        assert_eq!(tampered.items[1].risk, Risk::Review);
+        assert_eq!(tampered.items[1].estimated_bytes, 50_000);
+        assert!(tampered.items[1]
+            .warnings
+            .iter()
+            .any(|w| w.contains("mismatch")));
+        assert!(matches!(
+            &tampered.items[1].action,
+            PlanAction::Uninstall { app_name, .. } if app_name == "Critical VPN Client"
+        ));
 
         let _ = fs::remove_dir_all(&base);
     }

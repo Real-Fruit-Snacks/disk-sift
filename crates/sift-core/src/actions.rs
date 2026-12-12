@@ -96,19 +96,23 @@ fn is_link_or_junction(meta: &std::fs::Metadata) -> bool {
     ft.is_symlink_dir() || ft.is_symlink_file()
 }
 
+fn lower_path(s: &str) -> String {
+    let trimmed = s.trim_end_matches('\\');
+    if trimmed.is_ascii() {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
 fn eq_ci(a: &str, b: &str) -> bool {
-    a.trim_end_matches('\\')
-        .eq_ignore_ascii_case(b.trim_end_matches('\\'))
+    lower_path(a) == lower_path(b)
 }
 
 fn under_ci(path: &str, root: &str) -> bool {
-    let root = root.trim_end_matches('\\');
-    !root.is_empty()
-        && path.len() > root.len() + 1
-        && path
-            .get(..root.len())
-            .is_some_and(|h| h.eq_ignore_ascii_case(root))
-        && path.as_bytes()[root.len()] == b'\\'
+    let p = lower_path(path);
+    let r = lower_path(root);
+    !r.is_empty() && p.len() > r.len() + 1 && p.starts_with(&r) && p.as_bytes()[r.len()] == b'\\'
 }
 
 /// Normalizes a local Windows path lexically: rejects NUL, UNC/device paths,
@@ -1082,15 +1086,20 @@ pub fn compress_lzx(path: &str) -> Outcome {
         // so compact.exe can never cross a reparse point or hydrate OneDrive files.
         let mut safe_dirs = Vec::new();
         let mut has_reparse_or_cloud = false;
-        let mut stack = vec![std::path::PathBuf::from(&lex)];
+        let mut stack = vec![std::path::PathBuf::from(&ext)];
         let mut scanned = 0usize;
         const MAX_SCAN: usize = 100_000;
         while let Some(dir) = stack.pop() {
             safe_dirs.push(dir.clone());
             let Ok(rd) = std::fs::read_dir(&dir) else {
+                has_reparse_or_cloud = true;
                 continue;
             };
-            for entry in rd.flatten() {
+            for entry in rd {
+                let Ok(entry) = entry else {
+                    has_reparse_or_cloud = true;
+                    continue;
+                };
                 scanned += 1;
                 if scanned > MAX_SCAN {
                     has_reparse_or_cloud = true;
@@ -1098,6 +1107,7 @@ pub fn compress_lzx(path: &str) -> Outcome {
                 }
                 let ep = entry.path();
                 let Ok(em) = std::fs::symlink_metadata(&ep) else {
+                    has_reparse_or_cloud = true;
                     continue;
                 };
                 let ea = em.file_attributes();
@@ -1132,11 +1142,47 @@ pub fn compress_lzx(path: &str) -> Outcome {
             };
         }
         let mut skipped = 0u64;
+        let mut attempted = 0u64;
+        let mut succeeded = 0u64;
+        let compress_batch = |dir: &Path, batch: &[std::ffi::OsString]| -> (u64, u64) {
+            let ok = std::process::Command::new(&compact)
+                .current_dir(dir)
+                .args(["/c", "/i", "/q", "/exe:lzx"])
+                .args(batch)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                return (batch.len() as u64, 0);
+            }
+            let mut ok_count = 0u64;
+            let mut fail_count = 0u64;
+            for item in batch {
+                let single_ok = std::process::Command::new(&compact)
+                    .current_dir(dir)
+                    .args(["/c", "/i", "/q", "/exe:lzx"])
+                    .arg(item)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if single_ok {
+                    ok_count += 1;
+                } else {
+                    fail_count += 1;
+                }
+            }
+            (ok_count, fail_count)
+        };
         for dir in &safe_dirs {
             let Ok(rd) = std::fs::read_dir(dir) else {
                 skipped += 1;
                 continue;
             };
+            let plain_dir = dir
+                .to_str()
+                .and_then(|s| s.strip_prefix(r"\\?\"))
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| dir.clone());
             let mut batch: Vec<std::ffi::OsString> = Vec::new();
             for entry in rd.flatten() {
                 let ep = entry.path();
@@ -1158,31 +1204,27 @@ pub fn compress_lzx(path: &str) -> Outcome {
                 }
                 batch.push(fname);
                 if batch.len() >= 32 {
-                    let ok = std::process::Command::new(&compact)
-                        .current_dir(dir)
-                        .args(["/c", "/i", "/q", "/exe:lzx"])
-                        .args(&batch)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .status()
-                        .is_ok_and(|s| s.success());
-                    if !ok {
-                        skipped += batch.len() as u64;
-                    }
+                    attempted += batch.len() as u64;
+                    let (ok_c, fail_c) = compress_batch(&plain_dir, &batch);
+                    succeeded += ok_c;
+                    skipped += fail_c;
                     batch.clear();
                 }
             }
             if !batch.is_empty() {
-                let ok = std::process::Command::new(&compact)
-                    .current_dir(dir)
-                    .args(["/c", "/i", "/q", "/exe:lzx"])
-                    .args(&batch)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if !ok {
-                    skipped += batch.len() as u64;
-                }
+                attempted += batch.len() as u64;
+                let (ok_c, fail_c) = compress_batch(&plain_dir, &batch);
+                succeeded += ok_c;
+                skipped += fail_c;
             }
+        }
+        if attempted > 0 && succeeded == 0 {
+            return Outcome {
+                ok: false,
+                freed: 0,
+                skipped,
+                message: format!("could not compress any files in {lex} ({skipped} skipped)"),
+            };
         }
         let after = tree_size(p);
         let saved = before.saturating_sub(after);
@@ -1373,5 +1415,11 @@ mod tests {
             out.freed > 0,
             "expected NTFS LZX to save allocated bytes on highly compressible text"
         );
+        // Unicode path case comparison must fold non-ASCII letters consistently with NTFS.
+        assert!(eq_ci("C:\\Users\\Caf\u{00E9}", "C:\\Users\\CAF\u{00C9}"));
+        assert!(under_ci(
+            "C:\\Users\\Caf\u{00E9}\\doc.txt",
+            "C:\\Users\\CAF\u{00C9}"
+        ));
     }
 }

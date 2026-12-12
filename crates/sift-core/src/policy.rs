@@ -15,8 +15,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{normalize_local_path, protected_reason, resolve_final_dos_path};
+use crate::apps::App;
 use crate::cache;
 use crate::ntdir::filetime_to_unix;
+use crate::rules::{Action, Suggestion};
 use crate::tree::Tree;
 
 const MAX_PROTECTED_PATHS: usize = 256;
@@ -45,6 +47,11 @@ pub struct Policy {
     /// be staged for removal.
     #[serde(default)]
     pub min_age_days: Option<u32>,
+    /// Populated when `policy.json` exists on disk but could not be read, parsed,
+    /// or validated. When `Some`, the policy fails closed and blocks all actions
+    /// until the user fixes or re-saves the policy.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub load_error: Option<String>,
 }
 
 impl Default for Policy {
@@ -54,23 +61,25 @@ impl Default for Policy {
             protected_extensions: Vec::new(),
             protect_dirty_git_repos: true,
             min_age_days: None,
+            load_error: None,
         }
     }
 }
 
+fn lower_path(s: &str) -> String {
+    s.trim_end_matches('\\').to_lowercase()
+}
+
 fn eq_ci(a: &str, b: &str) -> bool {
-    a.trim_end_matches('\\')
-        .eq_ignore_ascii_case(b.trim_end_matches('\\'))
+    lower_path(a) == lower_path(b)
 }
 
 fn under_ci(path: &str, root: &str) -> bool {
-    let root = root.trim_end_matches('\\');
-    !root.is_empty()
-        && path.len() > root.len() + 1
-        && path
-            .get(..root.len())
-            .is_some_and(|h| h.eq_ignore_ascii_case(root))
-        && path.as_bytes()[root.len()] == b'\\'
+    let p = lower_path(path);
+    let r = lower_path(root);
+    !r.is_empty()
+        && p.strip_prefix(&r)
+            .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 fn now_unix() -> i64 {
@@ -94,6 +103,18 @@ fn sanitize_ext(raw: &str) -> Option<String> {
 }
 
 impl Policy {
+    /// Creates a fail-closed policy representing a corrupt or unreadable `policy.json`.
+    pub fn fail_closed(reason: impl Into<String>) -> Self {
+        Self {
+            load_error: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn is_fail_closed(&self) -> bool {
+        self.load_error.is_some()
+    }
+
     /// Normalizes, validates, and deduplicates policy fields in place.
     pub fn sanitize(mut self) -> Result<Self, String> {
         if self.protected_paths.len() > MAX_PROTECTED_PATHS {
@@ -115,7 +136,7 @@ impl Policy {
             }
             let norm = normalize_local_path(trimmed)
                 .map_err(|why| format!("invalid protected path `{trimmed}`: {why}"))?;
-            let key = norm.to_ascii_lowercase();
+            let key = lower_path(&norm);
             if seen_paths.insert(key) {
                 clean_paths.push(norm);
             }
@@ -140,6 +161,7 @@ impl Policy {
         }
         self.protected_paths = clean_paths;
         self.protected_extensions = clean_exts;
+        self.load_error = None;
         Ok(self)
     }
 
@@ -185,49 +207,45 @@ impl Policy {
         None
     }
 
-    fn scan_dir_for_protected_ext(&self, lex: &str, tree: Option<&Tree>) -> Option<String> {
+    fn scan_dir_for_protected_ext(&self, lex: &str) -> Option<String> {
         if self.protected_extensions.is_empty() {
             return None;
         }
-        // Fast, unbounded in-memory check when the target is present in the scan tree.
-        if let Some(t) = tree {
-            if let Some(idx) = t.find(lex) {
-                let mut stack = vec![idx];
-                while let Some(cur) = stack.pop() {
-                    let node = t.get(cur);
-                    if node.is_deleted() {
-                        continue;
-                    }
-                    if node.is_dir() {
-                        for child in t.child_indices(cur) {
-                            stack.push(child);
-                        }
-                    } else if let Some(why) = self.match_extension_on_name(&node.name) {
-                        return Some(format!("contains {why}"));
-                    }
-                }
-                return None;
-            }
-        }
-        // Fallback bounded disk walk (fail-closed if truncated so policy cannot be bypassed).
+        // Always walk live disk (never trust a potentially stale/incomplete scan cache)
+        // and fail closed on unreadable subdirectories or entry-limit overflow.
         let ext_root = PathBuf::from(format!(r"\\?\{lex}"));
         let mut stack = vec![ext_root];
         let mut seen = 0usize;
         while let Some(dir) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                continue;
+            let rd = match fs::read_dir(&dir) {
+                Ok(r) => r,
+                Err(_) => {
+                    return Some(
+                        "could not inspect subdirectory to verify absence of policy-protected extensions"
+                            .into(),
+                    );
+                }
             };
-            for entry in rd.flatten() {
+            for entry in rd {
+                let Ok(entry) = entry else {
+                    return Some(
+                        "could not read directory entry to verify absence of policy-protected extensions"
+                            .into(),
+                    );
+                };
                 seen += 1;
                 if seen > MAX_EXT_SCAN_ENTRIES {
                     return Some(
-                        "directory too large to verify absence of policy-protected extensions; scan first or review manually"
+                        "directory too large to verify absence of policy-protected extensions; review manually"
                             .into(),
                     );
                 }
                 let p = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&p) else {
-                    continue;
+                    return Some(
+                        "could not inspect entry metadata to verify absence of policy-protected extensions"
+                            .into(),
+                    );
                 };
                 let ft = meta.file_type();
                 if ft.is_symlink_dir() || ft.is_symlink_file() {
@@ -245,6 +263,58 @@ impl Policy {
         None
     }
 
+    fn check_dir_min_age(&self, lex: &str, cutoff: i64, min_days: u32) -> Option<String> {
+        let ext_root = PathBuf::from(format!(r"\\?\{lex}"));
+        let mut stack = vec![ext_root];
+        let mut seen = 0usize;
+        while let Some(dir) = stack.pop() {
+            let rd = match fs::read_dir(&dir) {
+                Ok(r) => r,
+                Err(_) => {
+                    return Some(format!(
+                        "could not inspect subdirectory to verify min_age_days ({min_days}d)"
+                    ));
+                }
+            };
+            for entry in rd {
+                let Ok(entry) = entry else {
+                    return Some(format!(
+                        "could not read directory entry to verify min_age_days ({min_days}d)"
+                    ));
+                };
+                seen += 1;
+                if seen > MAX_EXT_SCAN_ENTRIES {
+                    return Some(format!(
+                        "directory too large to verify min_age_days ({min_days}d); review manually"
+                    ));
+                }
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    return Some(format!(
+                        "could not inspect entry metadata to verify min_age_days ({min_days}d)"
+                    ));
+                };
+                let ft = meta.file_type();
+                if ft.is_symlink_dir() || ft.is_symlink_file() {
+                    continue;
+                }
+                if let Ok(t) = meta.modified() {
+                    if let Ok(d) = t.duration_since(UNIX_EPOCH) {
+                        if d.as_secs() as i64 > cutoff {
+                            return Some(format!(
+                                "contains item modified within the last {min_days} days (user policy min_age_days)"
+                            ));
+                        }
+                    }
+                }
+                if meta.is_dir() {
+                    stack.push(p);
+                }
+            }
+        }
+        None
+    }
+
     /// Checks only user-policy rules (assuming `actions::protected_reason` is
     /// also enforced). Set `enforce_age` to `true` for destructive actions
     /// (`Recycle` / `ClearContents`) and `false` for non-destructive compression.
@@ -254,6 +324,11 @@ impl Policy {
         tree: Option<&Tree>,
         enforce_age: bool,
     ) -> Option<String> {
+        if let Some(ref err) = self.load_error {
+            return Some(format!(
+                "user policy failed to load (fail-closed; fix or re-save in Tools): {err}"
+            ));
+        }
         let lex = match normalize_local_path(path) {
             Ok(v) => v,
             Err(why) => return Some(why),
@@ -289,11 +364,11 @@ impl Policy {
             }
         }
 
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir())
+            || tree.is_some_and(|t| t.find(&lex).is_some_and(|i| t.get(i).is_dir()));
         if !self.protected_extensions.is_empty() {
-            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir())
-                || tree.is_some_and(|t| t.find(&lex).is_some_and(|i| t.get(i).is_dir()));
             if is_dir {
-                if let Some(why) = self.scan_dir_for_protected_ext(&lex, tree) {
+                if let Some(why) = self.scan_dir_for_protected_ext(&lex) {
                     return Some(why);
                 }
             } else if let Some(name) = Path::new(&lex).file_name().and_then(|n| n.to_str()) {
@@ -315,6 +390,11 @@ impl Policy {
                             ));
                         }
                     }
+                    if is_dir && exists {
+                        if let Some(why) = self.check_dir_min_age(&lex, cutoff, min_days) {
+                            return Some(why);
+                        }
+                    }
                 }
             }
         }
@@ -328,6 +408,42 @@ impl Policy {
             return Some(why);
         }
         self.policy_reason(path, tree, enforce_age)
+    }
+
+    /// Checks whether an installed app uninstall is blocked by user policy
+    /// (for example when `policy.json` is fail-closed or the app's install
+    /// folder overlaps a user-protected path).
+    pub fn check_app_uninstall(&self, app: &App, tree: Option<&Tree>) -> Option<String> {
+        if let Some(ref err) = self.load_error {
+            return Some(format!(
+                "user policy failed to load (fail-closed; fix or re-save in Tools): {err}"
+            ));
+        }
+        if let Some(ref loc) = app.install_location {
+            if let Some(why) = self.policy_reason(loc, tree, false) {
+                return Some(why);
+            }
+        }
+        None
+    }
+
+    /// Returns true if a generated suggestion is blocked by this user policy.
+    pub fn blocks_suggestion(&self, s: &Suggestion, tree: Option<&Tree>, apps: &[App]) -> bool {
+        match &s.action {
+            Action::ClearContents { path } | Action::Recycle { path } => {
+                self.policy_reason(path, tree, true).is_some()
+            }
+            Action::Uninstall { app_id } => {
+                if self.is_fail_closed() {
+                    return true;
+                }
+                apps.iter()
+                    .find(|a| &a.id == app_id)
+                    .is_some_and(|a| self.check_app_uninstall(a, tree).is_some())
+            }
+            Action::EmptyRecycleBin => self.is_fail_closed(),
+            Action::Reveal { .. } | Action::None => false,
+        }
     }
 }
 
@@ -361,19 +477,26 @@ pub fn policy_file_path() -> Option<PathBuf> {
 
 pub fn load() -> Policy {
     let Some(path) = policy_file_path() else {
-        return Policy::default();
+        return Policy::fail_closed("LOCALAPPDATA is not set");
     };
     load_from(&path)
 }
 
-pub fn load_from(path: &Path) -> Policy {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Policy::default();
+pub fn load_from_checked(path: &Path) -> Result<Policy, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Policy::default()),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
     };
-    serde_json::from_str::<Policy>(&raw)
-        .ok()
-        .and_then(|p| p.sanitize().ok())
-        .unwrap_or_default()
+    let parsed: Policy = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
+    parsed
+        .sanitize()
+        .map_err(|e| format!("invalid policy values in {}: {e}", path.display()))
+}
+
+pub fn load_from(path: &Path) -> Policy {
+    load_from_checked(path).unwrap_or_else(Policy::fail_closed)
 }
 
 pub fn save(policy: &Policy) -> Result<Policy, String> {
@@ -421,6 +544,7 @@ mod tests {
             protected_extensions: vec!["kdbx".into(), ".env".into()],
             protect_dirty_git_repos: true,
             min_age_days: None,
+            load_error: None,
         }
         .sanitize()
         .unwrap();
@@ -450,6 +574,7 @@ mod tests {
             protected_extensions: vec!["kdbx".into()],
             protect_dirty_git_repos: true,
             min_age_days: Some(30),
+            load_error: None,
         }
         .sanitize()
         .unwrap();
@@ -470,6 +595,77 @@ mod tests {
         let pol_path = base.join("policy.json");
         save_to(&pol_path, &pol).unwrap();
         assert_eq!(load_from(&pol_path), pol);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_policy_json_fails_closed() {
+        let base = std::env::temp_dir().join(format!("sift-pol-corrupt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let pol_path = base.join("policy.json");
+        let target = base.join("ordinary.tmp");
+        fs::write(&pol_path, "{ invalid json").unwrap();
+        fs::write(&target, b"hello").unwrap();
+
+        let loaded = load_from(&pol_path);
+        assert!(loaded.is_fail_closed());
+        let why = loaded.check_path(target.to_str().unwrap(), None, false);
+        assert!(why.as_deref().is_some_and(|w| w.contains("fail-closed")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_tree_still_detects_new_protected_extension_and_unicode_case() {
+        use crate::tree::{Node, FLAG_DIR, NO_PARENT};
+
+        let base = std::env::temp_dir().join(format!("sift-pol-live-{}", std::process::id()));
+        let cafe_dir = base.join("Caf\u{00E9}");
+        let sub = cafe_dir.join("sub");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&sub).unwrap();
+
+        // Build a stale Tree containing only the directory with no .kdbx file.
+        let stale_tree = Tree {
+            nodes: vec![Node {
+                name: cafe_dir.to_string_lossy().into_owned().into_boxed_str(),
+                parent: NO_PARENT,
+                first_child: 0,
+                child_count: 0,
+                size: 0,
+                alloc: 0,
+                files: 0,
+                modified: 0,
+                accessed: 0,
+                flags: FLAG_DIR,
+            }],
+        };
+
+        // Write a .kdbx file AFTER the stale tree was captured.
+        fs::write(sub.join("secret.kdbx"), b"keys").unwrap();
+
+        let pol_ext = Policy {
+            protected_extensions: vec!["kdbx".into()],
+            ..Policy::default()
+        }
+        .sanitize()
+        .unwrap();
+        let why = pol_ext.policy_reason(cafe_dir.to_str().unwrap(), Some(&stale_tree), false);
+        assert!(why.as_deref().is_some_and(|w| w.contains(".kdbx")));
+
+        // Unicode case-folding: protecting `CAFÉ` must block `Café\sub\secret.kdbx`.
+        let upper_cafe = base.join("CAF\u{00C9}");
+        let pol_uni = Policy {
+            protected_paths: vec![upper_cafe.to_string_lossy().into_owned()],
+            ..Policy::default()
+        }
+        .sanitize()
+        .unwrap();
+        assert!(pol_uni
+            .policy_reason(sub.join("secret.kdbx").to_str().unwrap(), None, false)
+            .is_some());
 
         let _ = fs::remove_dir_all(&base);
     }
