@@ -1133,6 +1133,7 @@ pub fn compress_lzx(path: &str) -> Outcome {
             let res = std::process::Command::new(&compact)
                 .current_dir(&lex)
                 .args(["/c", "/s", "/q", "/exe:lzx"])
+                .stdin(std::process::Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
             if res.as_ref().is_ok_and(|o| o.status.success()) {
@@ -1232,7 +1233,7 @@ pub fn compress_lzx(path: &str) -> Outcome {
                 skipped += fail_c;
             }
         }
-        if attempted > 0 && succeeded == 0 {
+        if (attempted > 0 || skipped > 0) && succeeded == 0 {
             return Outcome {
                 ok: false,
                 freed: 0,
@@ -1242,14 +1243,23 @@ pub fn compress_lzx(path: &str) -> Outcome {
         }
         let after = tree_size(p);
         let saved = before.saturating_sub(after);
+        let skip_note = if skipped > 0 {
+            format!(" (skipped {skipped} locked or inaccessible files)")
+        } else if has_reparse_or_cloud {
+            " (skipped links/cloud placeholders)".into()
+        } else {
+            String::new()
+        };
         return Outcome {
             ok: true,
             freed: saved,
             skipped,
             message: if saved > 0 {
-                format!("compressed {lex} with NTFS LZX (skipped links/cloud placeholders)")
+                format!("compressed {lex} with NTFS LZX{skip_note}")
             } else {
-                format!("compressed {lex} with NTFS LZX (already compact or incompressible)")
+                format!(
+                    "compressed {lex} with NTFS LZX (already compact or incompressible){skip_note}"
+                )
             },
         };
     }
@@ -1276,6 +1286,7 @@ pub fn compress_lzx(path: &str) -> Outcome {
         .current_dir(parent)
         .args(["/c", "/q", "/exe:lzx"])
         .arg(name)
+        .stdin(std::process::Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     finalize_compact_outcome(&lex, p, before, res)

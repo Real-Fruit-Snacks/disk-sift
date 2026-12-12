@@ -2560,7 +2560,13 @@ mod tests {
             &env,
         )
         .is_err());
-        // Tampered Uninstall where app_name disagrees or is empty must fail!
+        // Tampered Uninstall where app_name disagrees or is empty must fail,
+        // while Unicode case-equivalent app_name must pass.
+        let uni_app = App {
+            id: "vpn-uni".into(),
+            name: "Caf\u{00E9} VPN".into(),
+            ..sample_app.clone()
+        };
         assert!(validate_plan_item_execution(
             &PlanAction::Uninstall {
                 app_id: "vpn-1".into(),
@@ -2581,6 +2587,36 @@ mod tests {
             None,
             &allowed_clear,
             std::slice::from_ref(&sample_app),
+            &pol,
+            &env,
+        )
+        .is_err());
+        assert!(validate_plan_item_execution(
+            &PlanAction::Uninstall {
+                app_id: "vpn-uni".into(),
+                app_name: "CAF\u{00C9} VPN".into(),
+            },
+            None,
+            &allowed_clear,
+            std::slice::from_ref(&uni_app),
+            &pol,
+            &env,
+        )
+        .is_ok());
+
+        // Plan execution must also reject scan_truncated dirs (`is_git_repo=false`) under protect_dirty_git_repos.
+        let trunc_dir = base.join("TruncExecDir");
+        std::fs::create_dir_all(&trunc_dir).unwrap();
+        for i in 0..2060 {
+            std::fs::create_dir(trunc_dir.join(format!("d_{i:04}"))).unwrap();
+        }
+        assert!(validate_plan_item_execution(
+            &PlanAction::Recycle {
+                path: trunc_dir.to_string_lossy().into_owned(),
+            },
+            None,
+            &allowed_clear,
+            &[],
             &pol,
             &env,
         )

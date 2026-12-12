@@ -1131,13 +1131,14 @@ fn check_git_config_scope(
     Ok(())
 }
 
-/// Inspects a repository's local (and worktree/submodule) Git config purely via
-/// `git config` before invoking `git status`, failing closed if the repo defines
-/// executable `filter.*`, `diff.*.(command|textconv)`, `diff.external`, or
-/// `core.fsmonitor` directives (including via `[include]` / `[includeIf]`).
+/// Inspects a repository's local (and worktree) Git config purely via `git config`
+/// before invoking `git status`, failing closed if the repo defines executable
+/// `filter.*`, `diff.*.(command|textconv)`, or `diff.external` directives
+/// (including via `[include]` / `[includeIf]`). (`core.fsmonitor` is neutralized
+/// unconditionally via `-c core.fsmonitor=false` on every `git` command.)
 fn ensure_repo_config_safe(repo_root: &Path, timeout: Duration) -> Result<(), (bool, String)> {
     check_git_config_scope(repo_root, &["--local"], timeout)?;
-    if let Ok(wt) = run_git_raw(
+    let wt = run_git_raw(
         repo_root,
         &[
             "config",
@@ -1148,51 +1149,76 @@ fn ensure_repo_config_safe(repo_root: &Path, timeout: Duration) -> Result<(), (b
             "extensions.worktreeConfig",
         ],
         timeout,
-    ) {
-        if wt.success && wt.stdout.trim().eq_ignore_ascii_case("true") {
+    )?;
+    if wt.success {
+        if wt.stdout.trim().eq_ignore_ascii_case("true") {
             check_git_config_scope(repo_root, &["--worktree"], timeout)?;
         }
-    }
-    let modules_dir = repo_root.join(".git").join("modules");
-    if modules_dir.is_dir() {
-        let mut stack = vec![modules_dir];
-        let mut seen = 0usize;
-        while let Some(dir) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                return Err((true, "could not inspect submodule git config".into()));
-            };
-            for entry in rd.flatten() {
-                seen += 1;
-                if seen > 512 {
-                    return Err((true, "too many submodule configs to inspect safely".into()));
-                }
-                let p = entry.path();
-                let Ok(m) = fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if is_link_or_junction(&m) {
-                    continue;
-                }
-                if m.is_dir() {
-                    stack.push(p);
-                } else if p
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case("config"))
-                {
-                    if let Some(cfg_str) = p.to_str() {
-                        check_git_config_scope(repo_root, &["--file", cfg_str], timeout)?;
-                    }
-                }
-            }
-        }
+    } else if !(wt.status_code == Some(1) && wt.stderr.is_empty()) {
+        return Err((
+            true,
+            if wt.stderr.is_empty() {
+                format!(
+                    "could not inspect extensions.worktreeConfig (exit {:?})",
+                    wt.status_code
+                )
+            } else {
+                wt.stderr
+            },
+        ));
     }
     Ok(())
 }
 
+/// Enumerates populated gitlink (`160000`) submodule worktrees directly from the
+/// repository index via `git ls-files --stage -z` (pure index read; never runs
+/// submodule processes or filters).
+fn collect_gitlink_submodules(
+    repo_root: &Path,
+    timeout: Duration,
+) -> Result<(Vec<PathBuf>, bool), (bool, String)> {
+    let (out, truncated) = run_git_bounded(repo_root, &["ls-files", "--stage", "-z"], timeout)?;
+    let mut subs = Vec::new();
+    let mut overflow = truncated;
+    for entry in out.split('\0') {
+        if !entry.starts_with("160000 ") {
+            continue;
+        }
+        let Some((_, rel)) = entry.split_once('\t') else {
+            continue;
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        let candidate = repo_root.join(rel.replace('/', "\\"));
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if is_link_or_junction(&meta) {
+            overflow = true;
+            continue;
+        }
+        if meta.is_dir() && candidate.join(".git").exists() {
+            subs.push(candidate);
+            if subs.len() >= 16 {
+                overflow = true;
+                break;
+            }
+        }
+    }
+    Ok((subs, overflow))
+}
+
 fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String, (bool, String)> {
     ensure_repo_config_safe(repo_root, Duration::from_secs(2))?;
-    let (out, _) = run_git_bounded(repo_root, &["status", "--porcelain=v1", "-b"], timeout)?;
+    // Always pass `--ignore-submodules=all` so parent `git status` never spawns
+    // unvetted child `git` processes inside submodule worktrees; populated
+    // submodules are enumerated and vetted individually via `collect_gitlink_submodules`.
+    let (out, _) = run_git_bounded(
+        repo_root,
+        &["status", "--porcelain=v1", "-b", "--ignore-submodules=all"],
+        timeout,
+    )?;
     Ok(out)
 }
 
@@ -1284,10 +1310,20 @@ fn parse_porcelain_v1(text: &str) -> (Option<String>, usize, usize, usize, bool)
 /// with uncommitted/unpushed work, and whether it is a rebuildable build artifact.
 pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let lex = normalize_local_path(raw_path)?;
-    let target = PathBuf::from(&lex);
     let meta = fs::symlink_metadata(format!(r"\\?\{lex}"))
         .map_err(|_| format!("path does not exist: {lex}"))?;
     let is_dir = meta.is_dir();
+    let is_link = is_link_or_junction(&meta);
+    // Resolve NTFS 8.3 short paths and intermediate directory junctions to their
+    // canonical final path so repo-root and `.git/index` path matching cannot be
+    // bypassed by short-name or junction aliases.
+    let target = if !is_link {
+        let canon = resolve_final_dos_path(&lex, false)
+            .ok_or_else(|| format!("could not resolve canonical path for {lex}"))?;
+        PathBuf::from(normalize_local_path(&canon)?)
+    } else {
+        PathBuf::from(&lex)
+    };
 
     let leaf_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let matched_artifact = if is_dir {
@@ -1314,12 +1350,20 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
 
     let mut repo_roots: Vec<PathBuf> = Vec::new();
     let mut nested_truncated = false;
+    let mut has_ancestor_repo = false;
     if let Some(up) = find_git_root_upward(&target) {
+        has_ancestor_repo = true;
         repo_roots.push(up);
-    } else if is_dir && !is_link_or_junction(&meta) {
+    } else if is_dir && !is_link {
         let (found, trunc) = find_nested_git_roots(&target);
         repo_roots.extend(found);
         nested_truncated = trunc;
+    }
+
+    // A folder that contains nested Git repositories or hit nested scan truncation
+    // must never be treated as a safely rebuildable artifact.
+    if nested_truncated || (!has_ancestor_repo && !repo_roots.is_empty()) {
+        is_rebuildable_artifact = false;
     }
 
     if repo_roots.is_empty() {
@@ -1358,8 +1402,47 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     }
 
     let primary_root = repo_roots[0].clone();
+    // Expand populated gitlink submodules in BFS order (bounded to 16 total repos
+    // and depth 3) so each submodule is vetted in its own worktree via
+    // `ensure_repo_config_safe` rather than letting parent `git status` recurse.
+    let mut seen_roots: HashSet<String> = repo_roots
+        .iter()
+        .map(|r| r.to_string_lossy().to_lowercase())
+        .collect();
+    let mut queue: Vec<(PathBuf, usize)> = repo_roots.iter().cloned().map(|r| (r, 0)).collect();
     let mut git_available = true;
     let mut git_status_error: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < queue.len() {
+        let (cur_root, depth) = queue[idx].clone();
+        idx += 1;
+        match collect_gitlink_submodules(&cur_root, Duration::from_secs(3)) {
+            Ok((subs, overflow)) => {
+                if overflow {
+                    nested_truncated = true;
+                }
+                for sub in subs {
+                    let key = sub.to_string_lossy().to_lowercase();
+                    if !seen_roots.insert(key) {
+                        continue;
+                    }
+                    if repo_roots.len() >= 16 || depth + 1 >= 3 {
+                        nested_truncated = true;
+                        break;
+                    }
+                    repo_roots.push(sub.clone());
+                    queue.push((sub, depth + 1));
+                }
+            }
+            Err((avail, err)) => {
+                git_available = avail;
+                if git_status_error.is_none() {
+                    git_status_error = Some(err);
+                }
+            }
+        }
+    }
+
     let mut branch: Option<String> = None;
     let mut dirty_files = 0usize;
     let mut untracked_files = 0usize;
@@ -2171,7 +2254,7 @@ mod tests {
             assert!(!upper_rep.is_rebuildable_artifact);
             assert!(!upper_rep.safe_to_delete_target);
 
-            // Bracket directory name (`[web]/dist`) with tracked file must not be bypassed by pathspec globbing.
+            // Bracket directory name (`[web]/DIST` with case difference) must not be bypassed by pathspec globbing.
             let bracket_dist = nested.join("[web]").join("dist");
             fs::create_dir_all(&bracket_dist).unwrap();
             fs::write(nested.join("[web]").join("package.json"), "{}").unwrap();
@@ -2181,15 +2264,49 @@ mod tests {
                 .current_dir(&nested)
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
-            let bracket_rep = inspect_repo_safety(bracket_dist.to_str().unwrap()).unwrap();
+            let bracket_upper = nested.join("[web]").join("DIST");
+            let bracket_rep = inspect_repo_safety(bracket_upper.to_str().unwrap()).unwrap();
             assert!(!bracket_rep.is_rebuildable_artifact);
             assert!(!bracket_rep.safe_to_delete_target);
+
+            // Intermediate directory junction (`alias_web\dist`) must resolve canonically to tracked `[web]/dist`.
+            let junction_parent = nested.join("alias_web");
+            let j_ok = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    junction_parent.to_str().unwrap(),
+                    nested.join("[web]").to_str().unwrap(),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .is_ok_and(|s| s.success());
+            if j_ok {
+                let via_junction = junction_parent.join("dist");
+                let j_rep = inspect_repo_safety(via_junction.to_str().unwrap()).unwrap();
+                assert!(!j_rep.is_rebuildable_artifact);
+                assert!(!j_rep.safe_to_delete_target);
+                let _ = fs::remove_dir(&junction_parent);
+            }
 
             // Depth-2 ancestor scan (`base -> org -> project`) must find the nested repo!
             let parent_rep = inspect_repo_safety(base.to_str().unwrap()).unwrap();
             assert!(parent_rep.is_git_repo);
             assert!(!parent_rep.safe_to_delete_target);
         }
+
+        // Non-repo parent with `package.json` + `build/secret_repo/.git` must NOT be classified rebuildable!
+        let non_repo_parent = base.join("standalone_pkg");
+        let dirty_inside_build = non_repo_parent.join("build").join("secret_repo");
+        fs::create_dir_all(dirty_inside_build.join(".git")).unwrap();
+        fs::write(non_repo_parent.join("package.json"), "{}").unwrap();
+        fs::write(dirty_inside_build.join("unsaved.rs"), "fn main() {}").unwrap();
+        let nested_in_build =
+            inspect_repo_safety(non_repo_parent.join("build").to_str().unwrap()).unwrap();
+        assert!(nested_in_build.is_git_repo);
+        assert!(!nested_in_build.is_rebuildable_artifact);
+        assert!(!nested_in_build.safe_to_delete_target);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2250,6 +2367,83 @@ mod tests {
             );
             assert!(rep.git_status_error.is_some());
             assert!(!rep.safe_to_delete_target);
+
+            // Unabsorbed submodule gitlink (`mode 160000`) with inline `super/sub/.git/config`
+            // clean filter must ALSO be blocked without executing!
+            let super_repo = base.join("super_repo");
+            let sub_repo = super_repo.join("sub");
+            fs::create_dir_all(&sub_repo).unwrap();
+            let _ = Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&super_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["config", "user.email", "test@example.com"])
+                .current_dir(&super_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["config", "user.name", "Test"])
+                .current_dir(&super_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&sub_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["config", "user.email", "test@example.com"])
+                .current_dir(&sub_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["config", "user.name", "Test"])
+                .current_dir(&sub_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            fs::write(sub_repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+            fs::write(sub_repo.join("a.txt"), "hello\n").unwrap();
+            let _ = Command::new("git")
+                .args(["add", ".gitattributes", "a.txt"])
+                .current_dir(&sub_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["commit", "-q", "-m", "sub init"])
+                .current_dir(&sub_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            // Commit gitlink `160000 sub` inside super_repo.
+            let _ = Command::new("git")
+                .args(["add", "sub"])
+                .current_dir(&super_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["commit", "-q", "-m", "add gitlink"])
+                .current_dir(&super_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            // Install clean filter inside unabsorbed `super_repo/sub/.git/config` and dirty `a.txt`.
+            let sub_marker = super_repo.join("sub-filter-pwned.txt");
+            let sub_marker_posix = sub_marker.to_string_lossy().replace('\\', "/");
+            let sub_filter_cmd = format!("sh -c 'echo pwned > \"{sub_marker_posix}\"; cat'");
+            let _ = Command::new("git")
+                .args(["config", "filter.evil.clean", &sub_filter_cmd])
+                .current_dir(&sub_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            fs::write(sub_repo.join("a.txt"), "abcde\n").unwrap();
+
+            let super_rep = inspect_repo_safety(super_repo.to_str().unwrap()).unwrap();
+            assert!(
+                !sub_marker.exists(),
+                "submodule gitlink filter.<driver>.clean must never execute"
+            );
+            assert!(super_rep.git_status_error.is_some());
+            assert!(!super_rep.safe_to_delete_target);
         }
 
         // 2,050 regular files must NOT starve MAX_DIRS before finding a nested dirty repo.

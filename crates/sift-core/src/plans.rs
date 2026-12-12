@@ -1407,6 +1407,142 @@ mod tests {
             PlanAction::Uninstall { app_name, .. } if app_name == "Critical VPN Client"
         ));
 
+        // 3. Reverify clamps tampered CompressLzx estimated_bytes, warns on dirty Git Recycle,
+        //    and matches Unicode Uninstall app names case-insensitively.
+        let dirty_dir = work.join("dirty_repo");
+        fs::create_dir_all(dirty_dir.join(".git")).unwrap();
+        fs::write(dirty_dir.join("unsaved.rs"), "fn main() {}").unwrap();
+        let uni_app = App {
+            id: "uni-id".into(),
+            name: "Caf\u{00E9} Studio".into(),
+            publisher: "Org".into(),
+            version: "1.0".into(),
+            size: 12_345,
+            size_measured: true,
+            installed: None,
+            install_location: None,
+            uninstall: Some(r"C:\uninstall.exe".into()),
+            quiet_uninstall: None,
+            icon: None,
+            icon_index: 0,
+            per_user: false,
+            store: false,
+            package_full_name: None,
+            source: "Desktop",
+            is_game: false,
+            last_used: None,
+            last_used_source: None,
+            launch_count: None,
+        };
+        let mut extra = CleanupPlan {
+            id: "plan-extra-reverify".into(),
+            title: "Extra".into(),
+            summary: "".into(),
+            root: None,
+            created_at: 1,
+            updated_at: 1,
+            status: PlanStatus::Pending,
+            items: vec![
+                PlanItem {
+                    item_id: "item-1".into(),
+                    title: "Spoofed LZX".into(),
+                    category: "Compress".into(),
+                    reason: "Spoofed".into(),
+                    risk: Risk::Safe,
+                    action: PlanAction::CompressLzx {
+                        path: target.to_string_lossy().into_owned(),
+                    },
+                    estimated_bytes: 999_999_999_999,
+                    warnings: vec![],
+                },
+                PlanItem {
+                    item_id: "item-2".into(),
+                    title: "Dirty repo".into(),
+                    category: "Cleanup".into(),
+                    reason: "Became dirty".into(),
+                    risk: Risk::Review,
+                    action: PlanAction::Recycle {
+                        path: dirty_dir.to_string_lossy().into_owned(),
+                    },
+                    estimated_bytes: 0,
+                    warnings: vec![],
+                },
+                PlanItem {
+                    item_id: "item-3".into(),
+                    title: "Unicode uninstall".into(),
+                    category: "Apps".into(),
+                    reason: "Match".into(),
+                    risk: Risk::Review,
+                    action: PlanAction::Uninstall {
+                        app_id: "uni-id".into(),
+                        app_name: "CAF\u{00C9} STUDIO".into(),
+                    },
+                    estimated_bytes: 0,
+                    warnings: vec![],
+                },
+            ],
+            rejected_items: vec![],
+            receipt: None,
+        };
+        reverify_plan_for_display(
+            &mut extra,
+            None,
+            &[uni_app],
+            &Policy::default(),
+            &Env::from_process(),
+        );
+        assert!(extra.items[0].estimated_bytes < 1_000_000);
+        assert!(extra.items[1]
+            .warnings
+            .iter()
+            .any(|w| w.contains("Git repository")));
+        assert!(!extra.items[2]
+            .warnings
+            .iter()
+            .any(|w| w.contains("mismatch")));
+
+        // 4. stage_plan_in rejects scan_truncated dir (`is_git_repo=false`) and nonexistent ClearContents.
+        let trunc_dir = base.join("trunc_many_dirs");
+        fs::create_dir_all(&trunc_dir).unwrap();
+        for i in 0..2060 {
+            fs::create_dir(trunc_dir.join(format!("d_{i:04}"))).unwrap();
+        }
+        let missing_temp = base.join("NonexistentTemp");
+        let mut custom_env = Env::from_process();
+        custom_env.temp = missing_temp.to_string_lossy().into_owned();
+        let stage_res = stage_plan_in(
+            &plans_dir,
+            "Truncated + Missing Clear",
+            "Should reject both",
+            None,
+            vec![
+                ProposedPlanItem {
+                    title: "Truncated dir".into(),
+                    category: "Cleanup".into(),
+                    reason: "Test".into(),
+                    action: PlanAction::Recycle {
+                        path: trunc_dir.to_string_lossy().into_owned(),
+                    },
+                },
+                ProposedPlanItem {
+                    title: "Missing verified temp".into(),
+                    category: "Temp".into(),
+                    reason: "Test".into(),
+                    action: PlanAction::ClearContents {
+                        path: missing_temp.to_string_lossy().into_owned(),
+                    },
+                },
+            ],
+            None,
+            &[],
+            &Policy::default(),
+            &custom_env,
+        );
+        assert!(
+            stage_res.is_err(),
+            "expected both truncated dir and nonexistent ClearContents to be rejected"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }
