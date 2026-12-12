@@ -35,6 +35,9 @@ type HashBuckets = HashMap<(u64, [u8; 32]), Vec<(String, i64, Option<FileId>)>>;
 pub struct DuplicateFile {
     pub path: String,
     pub modified: i64,
+    pub keep_score: i32,
+    pub keep_recommended: bool,
+    pub keep_reason: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -232,6 +235,110 @@ pub fn collect_candidates(tree: &Tree, min_bytes: u64, env: &Env) -> Vec<DupeCan
         .collect()
 }
 
+fn looks_like_copy_suffix(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    if lower.ends_with(" - copy") || lower.ends_with("_copy") || lower.ends_with(" copy") {
+        return true;
+    }
+    // Matches `name (1)`, `name (2)`, etc.
+    if let Some(open) = lower.rfind('(') {
+        if lower.ends_with(')') && open + 1 < lower.len() - 1 {
+            let inside = &lower[open + 1..lower.len() - 1];
+            if !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn score_canonical_copy(path: &str, is_oldest: bool) -> (i32, String) {
+    let lower = path.to_ascii_lowercase();
+    let mut score = 0i32;
+    let mut reasons: Vec<&'static str> = Vec::new();
+
+    if lower.contains(r"\onedrive\") {
+        score += 35;
+        reasons.push("in OneDrive");
+    } else if lower.contains(r"\documents\")
+        || lower.contains(r"\pictures\")
+        || lower.contains(r"\projects\")
+        || lower.contains(r"\music\")
+        || lower.contains(r"\videos\")
+    {
+        score += 25;
+        reasons.push("in primary library");
+    }
+
+    if lower.contains(r"\downloads\") {
+        score -= 30;
+        reasons.push("in Downloads");
+    } else if lower.contains(r"\temp\") || lower.contains(r"\tmp\") {
+        score -= 40;
+        reasons.push("in Temp");
+    } else if lower.contains(r"\desktop\") {
+        score -= 10;
+        reasons.push("on Desktop");
+    } else if lower.contains(r"\backup") || lower.contains(r"\old\") || lower.contains(r"\archive")
+    {
+        score -= 12;
+        reasons.push("in backup/archive folder");
+    }
+
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if looks_like_copy_suffix(stem) {
+        score -= 25;
+        reasons.push("copy suffix in filename");
+    }
+
+    let depth = path.bytes().filter(|&b| b == b'\\').count() as i32;
+    score -= (depth.min(12)) * 2;
+
+    if is_oldest {
+        score += 10;
+        reasons.push("oldest copy");
+    }
+
+    let reason = if reasons.is_empty() {
+        "shortest clean path".into()
+    } else {
+        reasons.join(", ")
+    };
+    (score, reason)
+}
+
+fn rank_duplicate_files(files: Vec<(String, i64)>) -> Vec<DuplicateFile> {
+    let oldest_ts = files.iter().map(|(_, m)| *m).min().unwrap_or(0);
+    let mut ranked: Vec<DuplicateFile> = files
+        .into_iter()
+        .map(|(path, modified)| {
+            let (keep_score, keep_reason) =
+                score_canonical_copy(&path, modified == oldest_ts && oldest_ts > 0);
+            DuplicateFile {
+                path,
+                modified,
+                keep_score,
+                keep_recommended: false,
+                keep_reason,
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.keep_score
+            .cmp(&a.keep_score)
+            .then_with(|| a.modified.cmp(&b.modified))
+            .then_with(|| a.path.len().cmp(&b.path.len()))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    if let Some(first) = ranked.first_mut() {
+        first.keep_recommended = true;
+    }
+    ranked
+}
+
 fn dedupe_hard_links(files: Vec<(String, i64, Option<FileId>)>) -> Vec<(String, i64)> {
     let mut seen_ids: HashSet<FileId> = HashSet::new();
     let mut out = Vec::with_capacity(files.len());
@@ -275,21 +382,17 @@ pub fn hash_candidates(candidates_in: Vec<DupeCandidate>, cancel: &AtomicBool) -
     let mut groups: Vec<DuplicateGroup> = Vec::new();
     let mut need_full: Vec<(u64, String, i64)> = Vec::new();
     for ((sz, d), raw_files) in by_partial {
-        let mut files = dedupe_hard_links(raw_files);
+        let files = dedupe_hard_links(raw_files);
         if files.len() < 2 {
             continue;
         }
         if sz <= (SAMPLE_BYTES * 2) as u64 {
-            files.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
             let wasted = sz.saturating_mul(files.len() as u64 - 1);
             groups.push(DuplicateGroup {
                 size: sz,
                 wasted,
                 hash: hex_short(&d),
-                files: files
-                    .into_iter()
-                    .map(|(path, modified)| DuplicateFile { path, modified })
-                    .collect(),
+                files: rank_duplicate_files(files),
             });
         } else {
             for (p, m) in files {
@@ -310,20 +413,16 @@ pub fn hash_candidates(candidates_in: Vec<DupeCandidate>, cancel: &AtomicBool) -
     for (sz, d, p, m) in stage2_hashed {
         by_full.entry((sz, d)).or_default().push((p, m));
     }
-    for ((sz, d), mut files) in by_full {
+    for ((sz, d), files) in by_full {
         if files.len() < 2 {
             continue;
         }
-        files.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
         let wasted = sz.saturating_mul(files.len() as u64 - 1);
         groups.push(DuplicateGroup {
             size: sz,
             wasted,
             hash: hex_short(&d),
-            files: files
-                .into_iter()
-                .map(|(path, modified)| DuplicateFile { path, modified })
-                .collect(),
+            files: rank_duplicate_files(files),
         });
     }
 
@@ -423,5 +522,18 @@ mod tests {
         let rep = find_duplicates(&res.tree, 50_000, &dummy_env(), &AtomicBool::new(false));
         let _ = std::fs::remove_dir_all(&base);
         assert!(rep.groups.is_empty());
+    }
+
+    #[test]
+    fn ranks_canonical_copy_ahead_of_downloads_copy_suffix() {
+        let ranked = rank_duplicate_files(vec![
+            (r"C:\Users\me\Downloads\report (1).pdf".into(), 200),
+            (r"C:\Users\me\Documents\report.pdf".into(), 100),
+            (r"C:\Users\me\Desktop\report - Copy.pdf".into(), 150),
+        ]);
+        assert_eq!(ranked[0].path, r"C:\Users\me\Documents\report.pdf");
+        assert!(ranked[0].keep_recommended);
+        assert!(!ranked[1].keep_recommended);
+        assert!(!ranked[2].keep_recommended);
     }
 }

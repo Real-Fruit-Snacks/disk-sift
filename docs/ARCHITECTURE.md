@@ -2,9 +2,9 @@
 
 ```text
 disk-sift/
-  crates/sift-core   scanner, MFT reader, cache, search, breakdown, diff, dupes, apps, usage, rules, actions, mcp
-  crates/sift-cli    disk-sift-cli, read-only CLI and stdio MCP server over sift-core
-  app/               Tauri 2 shell: commands, events, app icon extraction, Explorer context menu, window chrome
+  crates/sift-core   scanner, MFT reader, cache, search, breakdown, diff, dupes, apps, usage, rules, forensics, optimize, policy, plans, actions, mcp
+  crates/sift-cli    disk-sift-cli, read-only CLI and non-destructive stdio MCP server over sift-core
+  app/               Tauri 2 shell: commands, plan watcher, execution guards, app icons, Explorer menu, window chrome
   ui/                static HTML/CSS/JS, Cyclorama Dawn tokens and self-hosted fonts
 ```
 
@@ -36,7 +36,14 @@ disk-sift/
 
 ## Duplicates
 
-`dupes.rs` runs on demand in two parallel stages (opening files with `FILE_OPEN_NO_RECALL` and deduplicating NTFS hard links): grouping non-system, non-cloud files above the chosen size threshold by exact logical size, hashing the first and last 64 KiB with SHA-256, and full-hashing only partial-hash collisions.
+`dupes.rs` runs on demand in two parallel stages (opening files with `FILE_OPEN_NO_RECALL` and deduplicating NTFS hard links): grouping non-system, non-cloud files above the chosen size threshold by exact logical size, hashing the first and last 64 KiB with SHA-256, full-hashing only partial-hash collisions, and scoring each copy by location, path depth, copy suffix, and age so the recommended canonical copy ranks first.
+
+## Forensics, optimization, policy & staged plans
+
+- `forensics.rs` provides read-only Windows inspection: active file locks via Windows Restart Manager (`rstrtmgr.dll`), PE owner metadata via `version.dll`, NTFS hard-link and compression checks, Git dirty/untracked/unpushed safety checks (`git --no-optional-locks status` with a 5 s timeout) plus build-manifest rebuild commands, and an orphaned AppData/ProgramData/Store/dotfile hunter cross-referenced against installed apps, running processes, and a hardened OS/vendor allowlist.
+- `optimize.rs` estimates non-destructive NTFS LZX/XPRESS16K compression savings via bounded sampling and a pure-Rust LZ77 + Shannon-entropy model, inspects WSL2/Docker/Hyper-V `.vhdx` virtual disks with safe compaction commands, computes multi-snapshot growth velocity/runway anomalies, and assembles composite `DiskHealthReport` briefings.
+- `policy.rs` persists the user's Never-Touch Policy (`%LOCALAPPDATA%\tools.rfs.disk-sift\policy.json`) covering pinned paths (blocking exact, descendant, ancestor, and resolved-link targets), protected file extensions, dirty-Git protection, and optional minimum age.
+- `plans.rs` manages two-key staged cleanup plans (`%LOCALAPPDATA%\tools.rfs.disk-sift\plans\<id>.json`) and human-approved execution receipts. Risk levels are clamped and bytes are measured in Rust; `ClearContents` is restricted to active verified cache rules.
 
 ## Apps, last use and leftovers
 
@@ -56,8 +63,8 @@ After an uninstaller exits and the app disappears from the installed list, `apps
 
 `rules.rs` produces `Suggestion { category, title, path, bytes, reason, risk, action }`, drops nested suggestions, and ranks safe → review → info, largest first.
 
-`actions.rs` is the only code that changes the disk. Every entry point calls `protected_reason(path)` first (lexical normalization, ADS `:` rejection, and fail-closed `\\?\` canonical verification via `GetFinalPathNameByHandleW`). Recycle uses COM `IFileOperation` (`FOFX_ADDUNDORECORD | FOFX_RECYCLEONDELETE`); Explorer reveal uses `ILCreateFromPathW` + `SHOpenFolderAndSelectItems`; uninstallers run through `ShellExecuteExW` (`SEE_MASK_NOCLOSEPROCESS`) so their own manifests can request elevation and disk-sift can wait for completion.
+`actions.rs` is the only code that changes the disk. Every entry point calls `protected_reason(path)` first (lexical normalization, ADS `:` rejection, and fail-closed `\\?\` canonical verification via `GetFinalPathNameByHandleW`). Recycle uses COM `IFileOperation` (`FOFX_ADDUNDORECORD | FOFX_RECYCLEONDELETE`); non-destructive LZX compression (`compress_lzx`) verifies fixed NTFS drives and avoids reparse/cloud traversal before running `%SystemRoot%\System32\compact.exe /exe:lzx`; Explorer reveal uses `ILCreateFromPathW` + `SHOpenFolderAndSelectItems`; uninstallers run through `ShellExecuteExW` (`SEE_MASK_NOCLOSEPROCESS`) so their own manifests can request elevation and disk-sift can wait for completion.
 
 ## Desktop shell & MCP
 
-`app/src/main.rs` exposes allowlisted Tauri commands and emits `scan-progress`, `scan-phase`, and `scan-done`. `app/src/icons.rs` extracts installed-app icons in parallel via `PrivateExtractIconsW` into 32×32 PNG data URLs, and `app/src/shell_menu.rs` manages the optional per-user HKCU Explorer context menu (`--scan <PATH>`). The window sets an immersive dark or light caption bar (`#050507` / `#F5F7F9`) via `DwmSetWindowAttribute`, with a same-origin CSP (`default-src 'self'`). `crates/sift-core/src/mcp.rs` serves 11 strictly read-only JSON-RPC 2.0 MCP tools over stdio via `disk-sift-cli mcp`.
+`app/src/main.rs` exposes allowlisted Tauri commands, emits `scan-progress`, `scan-phase`, `scan-done`, and `plan-staged` (via `--plan <ID>` and a live wake-trigger watcher), and re-validates every item in a staged cleanup plan against `protected_reason`, `Policy`, and active `ClearContents` rules right before execution. `app/src/icons.rs` extracts installed-app icons in parallel via `PrivateExtractIconsW` into 32×32 PNG data URLs, and `app/src/shell_menu.rs` manages the optional per-user HKCU Explorer context menu (`--scan <PATH>`). The window sets an immersive dark or light caption bar (`#050507` / `#F5F7F9`) via `DwmSetWindowAttribute`, with a same-origin CSP (`default-src 'self'`). `crates/sift-core/src/mcp.rs` serves 22 non-destructive JSON-RPC 2.0 MCP tools, 5 prompts, and 5 `sift://` resources over stdio via `disk-sift-cli mcp`.

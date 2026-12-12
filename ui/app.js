@@ -1049,7 +1049,7 @@ function renderDupes() {
     <div class="dupe-files">${g.files.map((f) => {
       const name = f.path.split("\\").pop();
       return `<div class="dupe-file">
-        <span class="path mono" title="${esc(f.path)}">${esc(f.path)}</span>
+        <span class="path mono" title="${esc(f.path)}">${f.keep_recommended ? `<span class="rfs-badge b-ok dupe-keep-tag" title="${esc(f.keep_reason || "Recommended copy to keep")}"><span class="k">[keep]</span></span>` : ""}${esc(f.path)}</span>
         <span class="mute">${ago(f.modified)}</span>
         <div class="acts">
           <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-jump="${esc(f.path)}" title="View in Folders" aria-label="View ${esc(name)} in Folders">${icon("search", "rfs-icon-sm")}</button>
@@ -1103,7 +1103,7 @@ function drainPendingLeftovers() {
   openLeftoversPrompt(next);
 }
 
-for (const dlgId of ["#leftovers-dlg", "#confirm", "#search-dlg", "#settings-dlg", "#elevate-dlg"]) {
+for (const dlgId of ["#leftovers-dlg", "#confirm", "#search-dlg", "#settings-dlg", "#elevate-dlg", "#plan-dlg"]) {
   $(dlgId).addEventListener("close", () => {
     setTimeout(drainPendingLeftovers, 50);
   });
@@ -1541,8 +1541,15 @@ document.addEventListener("click", (e) => {
   else if (k === "stale") openSearchDialog({ minMb: "100", minAge: "180", kind: "files" });
 });
 
-// ---------- tools / Explorer menu / MCP dialog ----------
+// ---------- tools / Explorer menu / MCP / Policy / Cleanup Plans ----------
 let shellMenuEnabled = false;
+let currentPolicy = { protected_paths: [], protected_extensions: [], protect_dirty_git_repos: true, min_age_days: null };
+let activePlan = null;
+const planSelected = new Set();
+let planExecuting = false;
+let pendingBannerPlan = null;
+let mcpCopyTimer = null;
+
 async function syncShellMenuBtn() {
   const btn = $("#shell-menu-toggle");
   try {
@@ -1552,11 +1559,262 @@ async function syncShellMenuBtn() {
     btn.textContent = "Unavailable";
   }
 }
+
+async function syncMcpConfig() {
+  try {
+    const info = await invoke("mcp_config_info");
+    $("#mcp-cmd-text").textContent = info.cli_command;
+    $("#mcp-json-code").textContent = info.mcp_json;
+    $("#mcp-caps-badge").innerHTML = `<span class="k">[ok]</span> ${info.tool_count} tools · ${info.prompt_count} prompts · ${info.resource_count} resources`;
+  } catch (e) {
+    $("#mcp-json-code").textContent = String(e);
+  }
+}
+
+let lastMcpCopyMsg = "";
+async function copyMcpSnippet(text, label) {
+  const status = $("#mcp-copy-status");
+  clearTimeout(mcpCopyTimer);
+  try {
+    await navigator.clipboard.writeText(text);
+    let msg = `Copied ${label}`;
+    if (msg === lastMcpCopyMsg) msg += "\u00A0";
+    lastMcpCopyMsg = msg;
+    status.textContent = msg;
+    toast("ok", `Copied ${label}.`);
+  } catch {
+    status.textContent = "Copy failed";
+    toast("fail", "Clipboard write failed.");
+  }
+  mcpCopyTimer = setTimeout(() => { status.textContent = ""; }, 2500);
+}
+
+function renderPolicyForm() {
+  const list = $("#policy-paths-list");
+  const paths = currentPolicy.protected_paths || [];
+  list.innerHTML = paths.length
+    ? paths.map((p, idx) => `<span class="policy-chip mono"><span>${esc(p)}</span><button type="button" data-policy-rm="${idx}" aria-label="Remove ${esc(p)}">x</button></span>`).join("")
+    : `<span class="mute">No custom protected paths yet (OS &amp; user profile guards remain active).</span>`;
+  $("#policy-ext-input").value = (currentPolicy.protected_extensions || []).join(", ");
+  $("#policy-git-check").checked = currentPolicy.protect_dirty_git_repos !== false;
+  $("#policy-age-input").value = currentPolicy.min_age_days != null ? String(currentPolicy.min_age_days) : "";
+}
+
+async function loadPolicyForm() {
+  try {
+    currentPolicy = await invoke("get_policy");
+    renderPolicyForm();
+  } catch (e) {
+    toast("fail", String(e));
+  }
+}
+
+async function refreshPendingBanner() {
+  try {
+    const plans = await invoke("list_cleanup_plans");
+    const pending = plans.find((p) => p.status === "pending") || null;
+    pendingBannerPlan = pending;
+    const banner = $("#plan-banner");
+    if (pending) {
+      const total = (pending.items || []).reduce((a, it) => a + (it.estimated_bytes || 0), 0);
+      $("#plan-banner-title").textContent = pending.title;
+      $("#plan-banner-meta").textContent = `${pending.items.length} item${pending.items.length === 1 ? "" : "s"} · ${bytes(total)}`;
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
+    renderToolsPlansList(plans);
+  } catch {
+    // Non-fatal if plans directory isn't initialized yet.
+  }
+}
+
+function renderToolsPlansList(plans) {
+  const el = $("#tools-plans-list");
+  if (!el) return;
+  if (!plans.length) {
+    el.innerHTML = `<span class="mute">No staged cleanup plans yet. Ask an MCP client to audit your drive and call <code>stage_cleanup_plan</code>.</span>`;
+    return;
+  }
+  el.innerHTML = plans.slice(0, 12).map((p) => {
+    const total = (p.items || []).reduce((a, it) => a + (it.estimated_bytes || 0), 0);
+    const stBadge = p.status === "pending"
+      ? badge("warn", "!", "pending")
+      : p.status === "completed"
+        ? badge("ok", "ok", "completed")
+        : p.status === "partially_completed"
+          ? badge("steel", "i", "partial")
+          : badge("steel", "i", "dismissed");
+    const btnLabel = p.status === "pending" ? "Review" : "View receipt";
+    return `<div class="tools-plan-row">
+      <div class="row" style="min-inline-size:0">
+        ${stBadge}
+        <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p.title)}">${esc(p.title)}</strong>
+        <span class="mono mute">${p.items.length} items · ${bytes(total)}</span>
+      </div>
+      <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-open-plan="${esc(p.id)}">${btnLabel}</button>
+    </div>`;
+  }).join("");
+}
+
+function planActionTag(action) {
+  if (!action) return badge("steel", "i", "action");
+  switch (action.kind) {
+    case "clear_contents": return badge("warn", "empty", "Empty folder");
+    case "recycle": return badge("warn", "recycle", "Recycle Bin");
+    case "empty_recycle_bin": return badge("ok", "bin", "Empty Recycle Bin");
+    case "compress_lzx": return badge("steel", "lzx", "Compress (LZX)");
+    case "uninstall": return badge("warn", "app", "Uninstall");
+    default: return badge("steel", "i", action.kind);
+  }
+}
+
+function planActionPath(action) {
+  if (!action) return null;
+  if (action.path) return action.path;
+  if (action.kind === "empty_recycle_bin") return "Windows Recycle Bin (all drives)";
+  if (action.kind === "uninstall") return action.app_name || action.app_id;
+  return null;
+}
+
+function syncPlanSelectionUi() {
+  if (!activePlan) return;
+  const isPending = activePlan.status === "pending";
+  const chosen = activePlan.items.filter((it) => planSelected.has(it.item_id));
+  const total = chosen.reduce((a, it) => a + (it.estimated_bytes || 0), 0);
+  $("#plan-sel-summary").textContent = `${chosen.length} of ${activePlan.items.length} selected · ${bytes(total)}`;
+  const execBtn = $("#plan-exec-btn");
+  execBtn.hidden = !isPending;
+  execBtn.disabled = planExecuting || !isPending || chosen.length === 0;
+  const hasDestructive = chosen.length
+    ? chosen.some((it) => it.action?.kind !== "compress_lzx")
+    : activePlan.items.some((it) => it.action?.kind !== "compress_lzx");
+  execBtn.className = hasDestructive ? "rfs-btn rfs-btn-fault" : "rfs-btn rfs-btn-steel";
+  execBtn.textContent = planExecuting
+    ? "Running approved items..."
+    : chosen.length
+      ? `${hasDestructive ? "Execute approved" : "Compress approved"} (${chosen.length})`
+      : "Execute approved";
+  $("#plan-dismiss-btn").hidden = !isPending;
+  $("#plan-sel-bar").hidden = !isPending;
+}
+
+function renderPlanModal() {
+  const p = activePlan;
+  if (!p) return;
+  const isPending = p.status === "pending";
+  const stBadge = $("#plan-status-badge");
+  if (isPending) {
+    stBadge.className = "rfs-badge b-warn";
+    stBadge.innerHTML = '<span class="k">[!]</span> pending approval';
+    $("#plan-dlg").classList.add("is-destructive");
+  } else if (p.status === "completed") {
+    stBadge.className = "rfs-badge b-ok";
+    stBadge.innerHTML = '<span class="k">[ok]</span> completed';
+    $("#plan-dlg").classList.remove("is-destructive");
+  } else {
+    stBadge.className = "rfs-badge b-steel";
+    stBadge.innerHTML = `<span class="k">[i]</span> ${esc(p.status.replace("_", " "))}`;
+    $("#plan-dlg").classList.remove("is-destructive");
+  }
+  $("#plan-time-meta").textContent = `staged ${shortAgo(p.created_at) || "just now"}`;
+  $("#plan-h").textContent = p.title;
+  $("#plan-p").textContent = p.summary || "Review each item carefully. Nothing runs until you tick items and confirm.";
+
+  const recBox = $("#plan-receipt-box");
+  if (p.receipt) {
+    const r = p.receipt;
+    const parts = [
+      `Freed ${bytes(r.total_freed_bytes)}`,
+      r.total_compressed_saved_bytes > 0 ? `compressed savings ${bytes(r.total_compressed_saved_bytes)}` : null,
+      `${r.approved_count} approved`,
+      `${r.declined_count} declined`,
+      r.failed_count > 0 ? `${r.failed_count} failed` : null,
+    ].filter(Boolean);
+    recBox.textContent = `Execution receipt: ${parts.join(" · ")}.`;
+    recBox.hidden = false;
+  } else {
+    recBox.hidden = true;
+  }
+
+  const receiptById = new Map((p.receipt?.results || []).map((r) => [r.item_id, r]));
+  const safeCount = p.items.filter((it) => it.risk === "safe").length;
+  $("#plan-sel-safe").textContent = `Select safe (${safeCount})`;
+  $("#plan-sel-safe").disabled = safeCount === 0;
+
+  $("#plan-items-list").innerHTML = p.items.map((it) => {
+    const target = planActionPath(it.action);
+    const riskBadge = it.risk === "safe"
+      ? badge("ok", "ok", "safe")
+      : badge("warn", "!", "review");
+    const rec = receiptById.get(it.item_id);
+    const recLine = rec
+      ? `<p class="plan-item-reason mono">[${esc(rec.status)}] ${esc(rec.message)}${rec.freed_bytes ? ` (${bytes(rec.freed_bytes)})` : ""}</p>`
+      : "";
+    const warns = (it.warnings || [])
+      .map((w) => `<p class="plan-item-warn">[!] ${esc(w)}</p>`)
+      .join("");
+    const canReveal = Boolean(it.action?.path);
+    return `<div class="plan-item">
+      <div>${isPending ? `<input type="checkbox" data-plan-item="${esc(it.item_id)}" aria-label="Select ${esc(it.title)}" ${planSelected.has(it.item_id) ? "checked" : ""}>` : ""}</div>
+      <div class="plan-item-main">
+        <div class="row" style="flex-wrap:wrap">
+          ${riskBadge}
+          ${planActionTag(it.action)}
+          <strong>${esc(it.title)}</strong>
+        </div>
+        ${target ? `<div class="plan-item-path mono">${esc(target)}</div>` : ""}
+        <p class="plan-item-reason">${esc(it.reason)}</p>
+        ${warns}
+        ${recLine}
+      </div>
+      <div class="plan-item-side">
+        <strong class="mono">${bytes(it.estimated_bytes)}</strong>
+        ${canReveal ? `<button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(it.action.path)}" title="Show in Explorer" aria-label="Show ${esc(it.title)} in Explorer">${icon("folder", "rfs-icon-sm")}</button>` : ""}
+      </div>
+    </div>`;
+  }).join("");
+
+  const rej = p.rejected_items || [];
+  const rejBox = $("#plan-rejected-details");
+  if (rej.length) {
+    $("#plan-rejected-summary").textContent = `${rej.length} proposed item${rej.length === 1 ? "" : "s"} automatically blocked by Rust safety guards or your policy`;
+    $("#plan-rejected-list").innerHTML = rej
+      .map((r) => `<li>${esc(r.target)} — ${esc(r.reason)}</li>`)
+      .join("");
+    rejBox.hidden = false;
+  } else {
+    rejBox.hidden = true;
+  }
+
+  syncPlanSelectionUi();
+}
+
+async function openCleanupPlanModal(planId) {
+  try {
+    const plan = await invoke("get_cleanup_plan", { planId });
+    activePlan = plan;
+    planSelected.clear();
+    planExecuting = false;
+    renderPlanModal();
+    if ($("#settings-dlg").open) $("#settings-dlg").close();
+    const dlg = $("#plan-dlg");
+    dlg.returnValue = "";
+    if (!dlg.open) dlg.showModal();
+    $("#plan-cancel-btn").focus();
+  } catch (e) {
+    toast("fail", String(e));
+  }
+}
+
 $("#settings-btn").addEventListener("click", async () => {
   const dlg = $("#settings-dlg");
+  dlg.returnValue = "";
   if (!dlg.open) dlg.showModal();
-  await syncShellMenuBtn();
+  await Promise.all([syncShellMenuBtn(), syncMcpConfig(), loadPolicyForm(), refreshPendingBanner()]);
 });
+$("#settings-close-btn").addEventListener("click", () => $("#settings-dlg").close());
+$("#settings-close-x").addEventListener("click", () => $("#settings-dlg").close());
 $("#shell-menu-toggle").addEventListener("click", async () => {
   const btn = $("#shell-menu-toggle");
   btn.disabled = true;
@@ -1572,10 +1830,167 @@ $("#shell-menu-toggle").addEventListener("click", async () => {
     btn.disabled = false;
   }
 });
-$("#copy-mcp-btn").addEventListener("click", () => copyText($("#mcp-cmd-text").textContent));
+$("#copy-mcp-btn").addEventListener("click", () => copyMcpSnippet($("#mcp-cmd-text").textContent, "MCP command"));
+$("#copy-mcp-json-btn").addEventListener("click", () => copyMcpSnippet($("#mcp-json-code").textContent, "MCP JSON config"));
+$("#plans-refresh-btn").addEventListener("click", () => refreshPendingBanner());
+
+$("#policy-add-path-btn").addEventListener("click", () => {
+  const inp = $("#policy-path-input");
+  const val = inp.value.trim();
+  if (!val) return;
+  currentPolicy.protected_paths = [...(currentPolicy.protected_paths || []), val];
+  inp.value = "";
+  renderPolicyForm();
+});
+$("#policy-browse-btn").addEventListener("click", async () => {
+  try {
+    const picked = await invoke("pick_policy_folder");
+    if (picked) {
+      currentPolicy.protected_paths = [...(currentPolicy.protected_paths || []), picked];
+      renderPolicyForm();
+    }
+  } catch (e) {
+    toast("fail", String(e));
+  }
+});
+$("#policy-preset-secrets").addEventListener("click", () => {
+  const defaults = ["kdbx", "key", "pem", "env", "pfx", "p12"];
+  const cur = $("#policy-ext-input").value
+    .split(/[,\s]+/)
+    .map((s) => s.trim().replace(/^\./, "").toLowerCase())
+    .filter(Boolean);
+  const merged = Array.from(new Set([...cur, ...defaults]));
+  currentPolicy.protected_extensions = merged;
+  $("#policy-ext-input").value = merged.join(", ");
+});
+$("#policy-save-btn").addEventListener("click", async () => {
+  const status = $("#policy-save-status");
+  const exts = $("#policy-ext-input").value
+    .split(/[,\s]+/)
+    .map((s) => s.trim().replace(/^\./, "").toLowerCase())
+    .filter(Boolean);
+  const rawAge = $("#policy-age-input").value.trim();
+  const minAge = rawAge === "" ? null : Number.parseInt(rawAge, 10);
+  const payload = {
+    protected_paths: currentPolicy.protected_paths || [],
+    protected_extensions: exts,
+    protect_dirty_git_repos: $("#policy-git-check").checked,
+    min_age_days: Number.isFinite(minAge) && minAge > 0 ? minAge : null,
+  };
+  try {
+    currentPolicy = await invoke("save_policy", { policy: payload });
+    renderPolicyForm();
+    status.textContent = "Policy saved.";
+    toast("ok", "Never-Touch safety policy saved.");
+  } catch (e) {
+    status.textContent = String(e);
+    toast("fail", String(e));
+  }
+});
+
+document.addEventListener("click", (e) => {
+  const rm = e.target.closest("[data-policy-rm]");
+  if (rm) {
+    const idx = Number(rm.dataset.policyRm);
+    currentPolicy.protected_paths = (currentPolicy.protected_paths || []).filter((_, i) => i !== idx);
+    renderPolicyForm();
+    return;
+  }
+  const openBtn = e.target.closest("[data-open-plan]");
+  if (openBtn) {
+    openCleanupPlanModal(openBtn.dataset.openPlan);
+  }
+});
+
+$("#plan-banner-review").addEventListener("click", () => {
+  if (pendingBannerPlan) openCleanupPlanModal(pendingBannerPlan.id);
+});
+$("#plan-banner-dismiss").addEventListener("click", async () => {
+  if (!pendingBannerPlan) return;
+  try {
+    await invoke("dismiss_cleanup_plan", { planId: pendingBannerPlan.id });
+    toast("info", "Staged cleanup plan dismissed.");
+    await refreshPendingBanner();
+  } catch (e) {
+    toast("fail", String(e));
+  }
+});
+
+$("#plan-cancel-btn").addEventListener("click", () => {
+  if (planExecuting) return;
+  const dlg = $("#plan-dlg");
+  dlg.returnValue = "";
+  dlg.close();
+});
+$("#plan-dlg").addEventListener("cancel", (e) => {
+  if (planExecuting) e.preventDefault();
+});
+$("#plan-dismiss-btn").addEventListener("click", async () => {
+  if (!activePlan || planExecuting) return;
+  try {
+    activePlan = await invoke("dismiss_cleanup_plan", { planId: activePlan.id });
+    toast("info", "Cleanup plan dismissed.");
+    $("#plan-dlg").close();
+    await refreshPendingBanner();
+  } catch (e) {
+    toast("fail", String(e));
+  }
+});
+$("#plan-sel-safe").addEventListener("click", () => {
+  if (!activePlan) return;
+  planSelected.clear();
+  for (const it of activePlan.items) {
+    if (it.risk === "safe") planSelected.add(it.item_id);
+  }
+  renderPlanModal();
+});
+$("#plan-sel-all").addEventListener("click", () => {
+  if (!activePlan) return;
+  for (const it of activePlan.items) planSelected.add(it.item_id);
+  renderPlanModal();
+});
+$("#plan-sel-none").addEventListener("click", () => {
+  planSelected.clear();
+  renderPlanModal();
+});
+document.addEventListener("change", (e) => {
+  const cb = e.target.closest("[data-plan-item]");
+  if (!cb) return;
+  if (cb.checked) planSelected.add(cb.dataset.planItem);
+  else planSelected.delete(cb.dataset.planItem);
+  syncPlanSelectionUi();
+});
+$("#plan-exec-btn").addEventListener("click", async () => {
+  if (!activePlan || planExecuting || planSelected.size === 0) return;
+  planExecuting = true;
+  syncPlanSelectionUi();
+  try {
+    const updated = await invoke("execute_cleanup_plan", {
+      planId: activePlan.id,
+      approvedItemIds: Array.from(planSelected),
+    });
+    activePlan = updated;
+    planExecuting = false;
+    renderPlanModal();
+    const rec = updated.receipt;
+    if (rec) {
+      const saved = (rec.total_freed_bytes || 0) + (rec.total_compressed_saved_bytes || 0);
+      toast(
+        rec.failed_count > 0 ? "warn" : "ok",
+        `Cleanup plan finished: ${bytes(saved)} reclaimed (${rec.approved_count} approved, ${rec.failed_count} failed).`,
+      );
+    }
+    await refreshAfterChange();
+    await refreshPendingBanner();
+  } catch (e) {
+    planExecuting = false;
+    syncPlanSelectionUi();
+    toast("fail", String(e));
+  }
+});
 
 function hasBlockingModal() {
-  return ["#confirm", "#leftovers-dlg", "#settings-dlg", "#elevate-dlg"].some((sel) => $(sel).open);
+  return ["#confirm", "#leftovers-dlg", "#settings-dlg", "#elevate-dlg", "#plan-dlg"].some((sel) => $(sel).open);
 }
 
 // ---------- keyboard shortcuts ----------
@@ -1650,9 +2065,20 @@ $("#elevate-btn").addEventListener("click", askElevate);
   renderSuggestions();
   renderDupes();
   const initialScan = await invoke("take_initial_scan").catch(() => null);
+  const initialPlan = await invoke("take_initial_plan").catch(() => null);
   if (initialScan) {
     startScan(initialScan);
   } else if (st.summary) {
     await applySummary(st.summary);
   }
+  await refreshPendingBanner();
+  if (initialPlan) {
+    await openCleanupPlanModal(initialPlan);
+  }
+  listen("plan-staged", async (ev) => {
+    await refreshPendingBanner();
+    if (typeof ev.payload === "string" && ev.payload) {
+      await openCleanupPlanModal(ev.payload);
+    }
+  });
 })();

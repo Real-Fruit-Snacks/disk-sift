@@ -113,8 +113,45 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
-    /// Run a strictly read-only Model Context Protocol (MCP) server over stdio.
+    /// Run a non-destructive Model Context Protocol (MCP) server over stdio.
     Mcp,
+    /// Hunt for orphaned AppData, ProgramData, and profile folders from uninstalled apps.
+    Orphans {
+        /// Minimum folder size in MiB.
+        #[arg(long, default_value_t = 25)]
+        min_mb: u64,
+        /// Maximum candidates to list.
+        #[arg(long, default_value_t = 30)]
+        top: usize,
+    },
+    /// Deep read-only forensic inspection (locks, hard links, owner, Git safety, policy).
+    Inspect {
+        /// Local Windows file or folder path.
+        path: String,
+    },
+    /// Estimate non-destructive NTFS LZX transparent compression savings on a path.
+    CompactEstimate {
+        /// Local NTFS file or folder path.
+        path: String,
+    },
+    /// Show composite storage health briefing (drives, safe wins, orphans, VHDX, runway, policy).
+    Health {
+        /// Optional drive or folder root (defaults to latest cached scan).
+        root: Option<String>,
+    },
+    /// Analyze snapshot history for growth velocity, runway days, and runaway leaks/spikes.
+    Anomalies {
+        /// Optional drive or folder root (defaults to latest cached scan).
+        root: Option<String>,
+        /// Minimum growth in MiB to include.
+        #[arg(long, default_value_t = 10)]
+        min_mb: u64,
+        /// Maximum anomalies to list.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+    },
+    /// List staged cleanup plans and human-approved execution receipts (read-only).
+    Plans,
 }
 
 struct Out {
@@ -588,7 +625,12 @@ fn run(cli: Cli) -> Result<(), String> {
                     )
                     .ok();
                     for f in &g.files {
-                        writeln!(stdout, "       {}", f.path).ok();
+                        let tag = if f.keep_recommended {
+                            "[keep] "
+                        } else {
+                            "       "
+                        };
+                        writeln!(stdout, "  {tag}{}", f.path).ok();
                     }
                 }
                 writeln!(
@@ -600,6 +642,314 @@ fn run(cli: Cli) -> Result<(), String> {
                     rep.elapsed_ms as f64 / 1000.0
                 )
                 .ok();
+            }
+        }
+        Command::Orphans { min_mb, top } => {
+            let cached = sift_core::cache::load_latest();
+            let tree = cached.as_ref().map(|(s, _)| &s.tree);
+            let mut apps = sift_core::apps::installed_apps();
+            let signals = sift_core::usage::Signals::collect();
+            sift_core::apps::enrich(&mut apps, tree, &signals);
+            let pol = sift_core::policy::load();
+            let rep = sift_core::forensics::find_orphaned_appdata(
+                tree,
+                &apps,
+                &pol,
+                min_mb.saturating_mul(1024 * 1024),
+                top,
+            );
+            if cli.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&rep).unwrap()).ok();
+            } else {
+                for c in &rep.candidates {
+                    let tag = if c.confidence == "high" {
+                        out.warn()
+                    } else {
+                        out.info()
+                    };
+                    writeln!(
+                        stdout,
+                        "{tag} {:>10}  [{}]  {}  ({})",
+                        human(c.bytes),
+                        c.confidence,
+                        c.path,
+                        c.location
+                    )
+                    .ok();
+                    writeln!(stdout, "       {}", c.reason).ok();
+                }
+                writeln!(
+                    stdout,
+                    "{} {} orphaned candidates ({} total); nothing was changed",
+                    out.ok(),
+                    rep.candidates.len(),
+                    human(rep.total_bytes)
+                )
+                .ok();
+            }
+        }
+        Command::Inspect { path } => {
+            let cached = sift_core::cache::load_latest();
+            let tree = cached.as_ref().map(|(s, _)| &s.tree);
+            let mut apps = sift_core::apps::installed_apps();
+            let signals = sift_core::usage::Signals::collect();
+            sift_core::apps::enrich(&mut apps, tree, &signals);
+            let pol = sift_core::policy::load();
+            let f = sift_core::forensics::inspect_path_forensics(&path, tree, &apps, &pol)?;
+            let repo = sift_core::forensics::inspect_repo_safety(&f.path).ok();
+            if cli.json {
+                let v = serde_json::json!({ "forensics": f, "repo_safety": repo });
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&v).unwrap()).ok();
+            } else {
+                writeln!(stdout, "{} {}", out.info(), f.path).ok();
+                writeln!(
+                    stdout,
+                    "  exists={} dir={} link={} cloud={} compressed={} hard_links={}",
+                    f.exists,
+                    f.is_dir,
+                    f.is_link_or_junction,
+                    f.is_cloud_placeholder,
+                    f.is_ntfs_compressed,
+                    f.hard_link_count
+                )
+                .ok();
+                writeln!(
+                    stdout,
+                    "  on_disk={} logical={} estimated_freed={}",
+                    human(f.allocated_bytes),
+                    human(f.logical_bytes),
+                    human(f.estimated_freed_if_deleted)
+                )
+                .ok();
+                writeln!(
+                    stdout,
+                    "  can_recycle={} can_clear={} can_compress_lzx={}",
+                    f.can_recycle, f.can_clear_contents, f.can_compress_lzx
+                )
+                .ok();
+                if let Some(ref app) = f.owner.matched_app {
+                    writeln!(stdout, "  owner_app={app}").ok();
+                }
+                if let Some(ref prod) = f.owner.pe_product {
+                    writeln!(stdout, "  pe_product={prod}").ok();
+                }
+                for lp in &f.locking_processes {
+                    writeln!(
+                        stdout,
+                        "  {} locked by {} (PID {}, {})",
+                        out.warn(),
+                        lp.app_name,
+                        lp.pid,
+                        lp.kind
+                    )
+                    .ok();
+                }
+                if let Some(ref r) = repo {
+                    if r.is_git_repo || r.is_rebuildable_artifact {
+                        writeln!(
+                            stdout,
+                            "  git={} dirty={} untracked={} ahead={} rebuildable={} safe_to_delete={}",
+                            r.is_git_repo,
+                            r.dirty_files,
+                            r.untracked_files,
+                            r.ahead_commits,
+                            r.is_rebuildable_artifact,
+                            r.safe_to_delete_target
+                        )
+                        .ok();
+                        if let Some(ref cmd) = r.rebuild_command {
+                            writeln!(stdout, "  rebuild_command={cmd}").ok();
+                        }
+                    }
+                }
+                for w in &f.warnings {
+                    writeln!(stdout, "  {} {w}", out.warn()).ok();
+                }
+            }
+        }
+        Command::CompactEstimate { path } => {
+            let est = sift_core::optimize::estimate_compact_savings(&path)?;
+            if cli.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&est).unwrap()).ok();
+            } else {
+                writeln!(
+                    stdout,
+                    "{} {} ({} files sampled: {})",
+                    out.info(),
+                    est.path,
+                    est.total_files_scanned,
+                    est.sampled_files
+                )
+                .ok();
+                writeln!(
+                    stdout,
+                    "  allocated={} candidate={} already_compressed={} incompressible={}",
+                    human(est.total_allocated_bytes),
+                    human(est.candidate_bytes),
+                    human(est.already_compressed_bytes),
+                    human(est.incompressible_bytes)
+                )
+                .ok();
+                writeln!(
+                    stdout,
+                    "{} estimated savings: {} ({:.1}%) — recommended: {}",
+                    out.ok(),
+                    human(est.estimated_savings_bytes),
+                    est.estimated_savings_pct,
+                    est.recommended_algorithm
+                )
+                .ok();
+                writeln!(stdout, "  {}", est.notes).ok();
+            }
+        }
+        Command::Health { root } => {
+            let cached = if let Some(ref r) = root {
+                sift_core::cache::load_for_root(r)
+            } else {
+                sift_core::cache::load_latest()
+            };
+            let tree = cached.as_ref().map(|(s, _)| &s.tree);
+            let effective_root = root
+                .as_deref()
+                .or_else(|| cached.as_ref().map(|(s, _)| s.root.as_str()));
+            let mut apps = sift_core::apps::installed_apps();
+            let signals = sift_core::usage::Signals::collect();
+            sift_core::apps::enrich(&mut apps, tree, &signals);
+            let pol = sift_core::policy::load();
+            let rep = sift_core::optimize::disk_health_report(tree, effective_root, &apps, &pol);
+            if cli.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&rep).unwrap()).ok();
+            } else {
+                for d in &rep.drives {
+                    let tag = if d.low_space_warning {
+                        out.warn()
+                    } else {
+                        out.ok()
+                    };
+                    writeln!(
+                        stdout,
+                        "{tag} {}  {} free of {} ({:.1}% free)  {}",
+                        d.root,
+                        human(d.free_bytes),
+                        human(d.total_bytes),
+                        d.free_pct,
+                        d.label
+                    )
+                    .ok();
+                }
+                writeln!(
+                    stdout,
+                    "{} safe reclaimable: {} | review: {} | orphans: {} ({}) | vhdx: {} ({}) | pending plans: {}",
+                    out.info(),
+                    human(rep.safe_reclaimable_bytes),
+                    human(rep.review_reclaimable_bytes),
+                    rep.orphan_count,
+                    human(rep.orphan_total_bytes),
+                    rep.vhdx_count,
+                    human(rep.vhdx_total_bytes),
+                    rep.pending_plans_count
+                )
+                .ok();
+                if let Some(ref g) = rep.growth {
+                    let runway = g
+                        .estimated_days_until_full
+                        .map(|d| format!(" (~{d:.0}d runway)"))
+                        .unwrap_or_default();
+                    writeln!(
+                        stdout,
+                        "{} growth velocity ({} snapshots over {:.1}d): {}/day{runway}",
+                        out.info(),
+                        g.snapshot_count,
+                        g.span_days,
+                        signed_human(g.bytes_per_day as i64)
+                    )
+                    .ok();
+                }
+            }
+        }
+        Command::Anomalies { root, min_mb, top } => {
+            let effective_root = if let Some(r) = root {
+                r
+            } else if let Some((s, _)) = sift_core::cache::load_latest() {
+                s.root
+            } else {
+                return Err("no cached scan found; pass a drive/folder root".into());
+            };
+            let rep = sift_core::optimize::detect_growth_anomalies(
+                &effective_root,
+                min_mb.saturating_mul(1024 * 1024),
+                top,
+            )?;
+            if cli.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&rep).unwrap()).ok();
+            } else {
+                let runway = rep
+                    .estimated_days_until_full
+                    .map(|d| format!(" | est. {d:.0} days until full"))
+                    .unwrap_or_default();
+                writeln!(
+                    stdout,
+                    "{} {} ({} snapshots, {:.1} days): net {} ({}/day){runway}",
+                    out.info(),
+                    rep.root,
+                    rep.snapshot_count,
+                    rep.span_days,
+                    signed_human(rep.net_delta_bytes),
+                    signed_human(rep.bytes_per_day as i64)
+                )
+                .ok();
+                for a in &rep.anomalies {
+                    let tag = if a.severity == "normal" {
+                        out.info()
+                    } else {
+                        out.warn()
+                    };
+                    writeln!(
+                        stdout,
+                        "{tag} {:>10} ({}/day) [{}|{}]  {}",
+                        signed_human(a.total_delta_bytes),
+                        signed_human(a.bytes_per_day as i64),
+                        a.severity,
+                        a.category_hint,
+                        a.path
+                    )
+                    .ok();
+                }
+            }
+        }
+        Command::Plans => {
+            let list = sift_core::plans::list_plans();
+            if cli.json {
+                writeln!(stdout, "{}", serde_json::to_string_pretty(&list).unwrap()).ok();
+            } else if list.is_empty() {
+                writeln!(stdout, "{} no staged cleanup plans", out.info()).ok();
+            } else {
+                for p in &list {
+                    let total: u64 = p.items.iter().map(|i| i.estimated_bytes).sum();
+                    writeln!(
+                        stdout,
+                        "{} {}  [{:?}]  {} items ({})  {}",
+                        out.info(),
+                        p.id,
+                        p.status,
+                        p.items.len(),
+                        human(total),
+                        p.title
+                    )
+                    .ok();
+                    if let Some(ref r) = p.receipt {
+                        writeln!(
+                            stdout,
+                            "       receipt: freed {} (+{} compressed) | approved {} declined {} failed {}",
+                            human(r.total_freed_bytes),
+                            human(r.total_compressed_saved_bytes),
+                            r.approved_count,
+                            r.declined_count,
+                            r.failed_count
+                        )
+                        .ok();
+                    }
+                }
             }
         }
         Command::Scan {

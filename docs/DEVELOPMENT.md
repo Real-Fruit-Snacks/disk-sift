@@ -49,5 +49,6 @@ Brand stylesheets and fonts in `ui/assets/` and `docs/assets/` (`rfs.css`, `rfs-
 ## Safety invariants
 
 - Disk-changing code lives only in `crates/sift-core/src/actions.rs`, and every entry point calls `protected_reason` first.
-- Every destructive UI action confirms through `<dialog class="rfs-dialog is-destructive">` with `autofocus` on Cancel (no native `alert`, `confirm`, or `prompt`).
-- Strings from disk or the registry reach the DOM only through `esc()` or `textContent`.
+- `disk-sift-cli mcp` exposes zero destructive tools (`destructiveHint: false` on every tool). Staged cleanup plans validate every item against `protected_reason`, user `Policy`, active cache rules, and Git dirty-tree safety at both staging time (`plans.rs`) and execution time (`app/src/main.rs`).
+- Every destructive UI action and staged cleanup plan confirms through `<dialog class="rfs-dialog is-destructive">` with `autofocus` on Cancel (no native `alert`, `confirm`, or `prompt`).
+- Strings from disk, the registry, or staged plans reach the DOM only through `esc()` or `textContent`.

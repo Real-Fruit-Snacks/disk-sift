@@ -1,20 +1,32 @@
-//! Read-only Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+//! Non-destructive Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
 //!
-//! Exposes disk inspection, search, category breakdown, snapshot diffs,
-//! duplicate detection, and app inventory tools. No destructive tools are
-//! ever registered or executed by this server.
+//! Exposes disk inspection, forensics, search, category breakdown, snapshot
+//! diffs, growth anomaly detection, duplicate detection, NTFS LZX estimation,
+//! app/orphan inventory, and two-key staged cleanup plan tools, plus guided
+//! prompts and live `sift://` resources.
+//!
+//! No destructive tool is ever registered or executed by this server. Staging a
+//! cleanup plan only writes a validated JSON proposal for explicit human review
+//! and approval inside the `disk-sift` desktop application.
 
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 
 use serde_json::{json, Value};
 
+use crate::actions;
 use crate::apps::{self, App};
 use crate::breakdown;
 use crate::cache;
 use crate::diff;
 use crate::drives;
 use crate::dupes;
+use crate::forensics;
+use crate::optimize;
+use crate::plans::{self, PlanStatus, ProposedPlanItem};
+use crate::policy::{self, Policy};
 use crate::rules::{self, Env};
 use crate::scan::{self, Progress, ScanOptions, ScanResult};
 use crate::search::{self, SearchKind, SearchQuery};
@@ -98,8 +110,18 @@ fn read_only_annotations() -> Value {
     })
 }
 
+fn non_destructive_handoff_annotations() -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+    })
+}
+
 pub fn tool_definitions() -> Value {
-    let ann = read_only_annotations();
+    let ro = read_only_annotations();
+    let handoff = non_destructive_handoff_annotations();
     json!([
         {
             "name": "list_drives",
@@ -109,7 +131,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {},
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
         },
         {
             "name": "scan_status",
@@ -121,7 +143,7 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
         },
         {
             "name": "scan_path",
@@ -136,7 +158,7 @@ pub fn tool_definitions() -> Value {
                 "required": ["root"],
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
         },
         {
             "name": "list_folder",
@@ -152,7 +174,7 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
         },
         {
             "name": "search_files",
@@ -170,7 +192,7 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
         },
         {
             "name": "file_breakdown",
@@ -182,7 +204,7 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
         },
         {
             "name": "get_suggestions",
@@ -195,11 +217,11 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
         },
         {
             "name": "find_duplicates",
-            "description": "Find exact duplicate files by size plus 2-stage SHA-256 hashing without hydrating cloud placeholders.",
+            "description": "Find exact duplicate files by size plus 2-stage SHA-256 hashing without hydrating cloud placeholders. Each group ranks the recommended canonical copy first.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -208,7 +230,7 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
         },
         {
             "name": "list_apps",
@@ -223,7 +245,7 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
         },
         {
             "name": "app_leftovers",
@@ -236,7 +258,7 @@ pub fn tool_definitions() -> Value {
                 "required": ["app_name"],
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
         },
         {
             "name": "diff_snapshots",
@@ -251,9 +273,455 @@ pub fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             },
-            "annotations": ann
+            "annotations": ro
+        },
+        {
+            "name": "check_path_safety",
+            "description": "Verify whether a local path is blocked by OS protected-path guards or the user's Never-Touch Policy before proposing it in a cleanup plan.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Local Windows path to verify." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "inspect_path_forensics",
+            "description": "Deep read-only Windows forensic inspection: Restart Manager active file locks, NTFS hard links, WOF/NTFS compression, OneDrive cloud status, PE owner metadata, and safety policy verdict.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Local Windows file or directory path to inspect." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "inspect_repo_safety",
+            "description": "Check if a local folder is inside or contains a Git repository with uncommitted, untracked, or unpushed work, and whether it is a rebuildable build artifact with a manifest and rebuild command.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Local folder or file path to inspect." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "find_orphaned_appdata",
+            "description": "Hunt for abandoned AppData, ProgramData, Store package, and profile dotfile folders that do not match any installed app, running process, or OS allowlist.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "min_mb": { "type": "number", "minimum": 1, "maximum": 10000 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "estimate_compact_savings",
+            "description": "Estimate how much disk space non-destructive Windows NTFS LZX/XPRESS16K transparent compression can reclaim on a local file or folder without deleting anything.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Local NTFS file or folder path to sample." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "inspect_vhdx_bloat",
+            "description": "Find WSL2, Docker Desktop, and Hyper-V .vhdx virtual disks in the scanned tree with distro attribution and exact safe compaction commands.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "min_mb": { "type": "integer", "minimum": 1, "maximum": 100000 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "detect_growth_anomalies",
+            "description": "Analyze rolling snapshot history to compute daily/weekly growth velocity, estimated days until the drive fills up, and anomalous growth spikes or steady leaks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Optional drive or folder root. Defaults to the currently loaded/latest scan root." },
+                    "min_mb": { "type": "number", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "disk_health_report",
+            "description": "Return a composite storage health briefing covering fixed drives, low-space warnings, safe reclaimable totals, file breakdown, top orphaned AppData candidates, VHDX totals, growth runway, pending plans, and active policy.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "Optional drive or folder root to focus on." }
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "list_cleanup_plans",
+            "description": "List staged cleanup plans and their human-approved execution receipts, or fetch full details for one plan_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "plan_id": { "type": "string", "description": "Optional plan ID to inspect in detail." },
+                    "status": { "type": "string", "enum": ["all", "pending", "completed", "partially_completed", "dismissed"] }
+                },
+                "additionalProperties": false
+            },
+            "annotations": ro
+        },
+        {
+            "name": "stage_cleanup_plan",
+            "description": "Stage a validated, non-destructive cleanup proposal for explicit human review inside the disk-sift desktop app. Deletes nothing on its own; every item is checked against OS guards, user policy, active cache rules, and Git safety, with sizes measured and risk clamped by Rust.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short plan title (for example: Recover 25 GB from caches and old ISOs)." },
+                    "summary": { "type": "string", "description": "Plain-English summary explaining the cleanup goal and trade-offs." },
+                    "root": { "type": "string", "description": "Optional scanned drive or folder root." },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 200,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": { "type": "string" },
+                                "category": { "type": "string" },
+                                "reason": { "type": "string" },
+                                "action": {
+                                    "type": "object",
+                                    "description": "One of {kind:'recycle',path}, {kind:'clear_contents',path}, {kind:'compress_lzx',path}, {kind:'empty_recycle_bin'}, or {kind:'uninstall',app_id,app_name}."
+                                }
+                            },
+                            "required": ["title", "reason", "action"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["title", "summary", "items"],
+                "additionalProperties": false
+            },
+            "annotations": handoff
+        },
+        {
+            "name": "open_cleanup_plan",
+            "description": "Open or focus the disk-sift desktop app directly on the human Review & Approve modal for a pending staged cleanup plan. Deletes nothing without the user's physical confirmation in the UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "plan_id": { "type": "string", "description": "Pending plan ID returned by stage_cleanup_plan." }
+                },
+                "required": ["plan_id"],
+                "additionalProperties": false
+            },
+            "annotations": handoff
         }
     ])
+}
+
+pub fn prompt_definitions() -> Value {
+    json!([
+        {
+            "name": "recover_space_safely",
+            "description": "Audit the drive and build a staged, lowest-risk cleanup plan to recover a target amount of disk space for human approval in disk-sift.",
+            "arguments": [
+                {
+                    "name": "target_gb",
+                    "description": "Target gigabytes to reclaim (optional, e.g. '30').",
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "hunt_orphaned_appdata",
+            "description": "Find abandoned AppData/ProgramData folders from uninstalled apps, forensically verify each candidate, and stage a safe review plan.",
+            "arguments": []
+        },
+        {
+            "name": "why_did_my_drive_fill_up",
+            "description": "Investigate recent disk growth using snapshot diffs and growth anomaly velocity to pinpoint runaway logs, caches, or large files.",
+            "arguments": [
+                {
+                    "name": "root",
+                    "description": "Drive or folder root (optional, defaults to latest cached scan).",
+                    "required": false
+                }
+            ]
+        },
+        {
+            "name": "audit_dev_environment",
+            "description": "Inspect build caches, node_modules, Cargo targets, virtualenvs, AI model weights, and WSL2/Docker .vhdx disks with Git dirty-tree safety verification.",
+            "arguments": []
+        },
+        {
+            "name": "reclaim_without_deleting",
+            "description": "Find non-destructive space savings via Windows NTFS LZX transparent compression and WSL2/Docker .vhdx compaction without deleting any files.",
+            "arguments": []
+        }
+    ])
+}
+
+fn get_prompt(name: &str, args: &Value) -> Result<Value, String> {
+    match name {
+        "recover_space_safely" => {
+            let goal = args
+                .get("target_gb")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|g| format!(" aiming to reclaim about {g} GB"))
+                .unwrap_or_default();
+            Ok(json!({
+                "description": "Safe goal-based disk cleanup playbook",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Audit my Windows drive with disk-sift{goal}. Follow this safe workflow:\n\
+                             1. Call `disk_health_report` and `get_suggestions` to see safe caches, review items, and my active Never-Touch Policy.\n\
+                             2. Check `find_orphaned_appdata` and `find_duplicates` (respecting `keep_recommended: true`) if more space is needed.\n\
+                             3. For any non-cache folder you consider proposing, run `inspect_path_forensics` and `inspect_repo_safety` first so locked files, hard links, cloud placeholders, or dirty Git repos are never surprised.\n\
+                             4. Summarize the options clearly (safe caches, non-destructive LZX compression, and review items) and stage a validated proposal via `stage_cleanup_plan`.\n\
+                             5. Offer to call `open_cleanup_plan` so I can review the checklist and click Approve inside disk-sift."
+                        )
+                    }
+                }]
+            }))
+        }
+        "hunt_orphaned_appdata" => Ok(json!({
+            "description": "Forensic audit of orphaned AppData and ProgramData folders",
+            "messages": [{
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": "Run `find_orphaned_appdata` to find abandoned folders from uninstalled apps. \
+                             For the top candidates, call `inspect_path_forensics` to verify PE owner metadata, active locks, and policy safety. \
+                             Explain what each folder appears to belong to, how stale it is, and stage a review-only `stage_cleanup_plan` (using `recycle`, never `clear_contents`) for the highest-confidence ghosts."
+                }
+            }]
+        })),
+        "why_did_my_drive_fill_up" => {
+            let root_hint = args
+                .get("root")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|r| format!(" for `{r}`"))
+                .unwrap_or_default();
+            Ok(json!({
+                "description": "Longitudinal growth and runaway-leak diagnosis",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!(
+                            "Diagnose why my drive filled up{root_hint}:\n\
+                             1. Call `scan_status` and `detect_growth_anomalies` (and `diff_snapshots` if needed) to find the fastest-growing folders and estimate free-space runway.\n\
+                             2. Call `search_files` for recent large `.log`, `.dmp`, `.vhdx`, and installer files.\n\
+                             3. Inspect top culprits with `inspect_path_forensics` to see which running process is writing or locking them, then explain the root cause and propose safe next steps."
+                        )
+                    }
+                }]
+            }))
+        }
+        "audit_dev_environment" => Ok(json!({
+            "description": "Developer cache, build-output, and virtual-disk audit",
+            "messages": [{
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": "Audit my developer storage footprint:\n\
+                             1. Call `get_suggestions`, `inspect_vhdx_bloat`, and `search_files` for large `node_modules`, `target`, `.venv`, model weights, and `.vhdx` files.\n\
+                             2. Run `inspect_repo_safety` on every project/build folder before recommending removal so uncommitted or unpushed Git work is strictly protected.\n\
+                             3. Present safe rebuildable wins (with exact rebuild commands), WSL2/Docker compaction steps, and stage a validated cleanup plan for my review."
+                }
+            }]
+        })),
+        "reclaim_without_deleting" => Ok(json!({
+            "description": "Non-destructive NTFS LZX compression and VHDX compaction advisor",
+            "messages": [{
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": "Help me reclaim disk space WITHOUT deleting any files:\n\
+                             1. Call `list_folder` and `list_apps` to locate large, cold folders (older games, SDKs, archives, logs, assets) and call `inspect_vhdx_bloat` for sparse WSL2/Docker virtual disks.\n\
+                             2. Run `estimate_compact_savings` on the top candidate folders.\n\
+                             3. Stage a non-destructive `stage_cleanup_plan` using `compress_lzx` actions for folders with >= 15% estimated savings, and provide safe `.vhdx` compaction instructions."
+                }
+            }]
+        })),
+        other => Err(format!("unknown prompt: {other}")),
+    }
+}
+
+pub fn resource_definitions() -> Value {
+    json!([
+        {
+            "uri": "sift://health",
+            "name": "Disk Health Report",
+            "description": "Composite Windows storage health briefing (drives, reclaimable space, breakdown, orphans, VHDX, growth runway, pending plans, policy).",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "sift://drives",
+            "name": "Fixed Drives",
+            "description": "Live capacity, free space, labels, and filesystems for local fixed Windows drives.",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "sift://suggestions",
+            "name": "Active Suggestions",
+            "description": "Ranked cleanup suggestions from the latest cached scan and installed apps.",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "sift://policy",
+            "name": "Never-Touch Safety Policy",
+            "description": "User-configured protected paths, protected file extensions, dirty-Git guard, and minimum age rules.",
+            "mimeType": "application/json"
+        },
+        {
+            "uri": "sift://plans/pending",
+            "name": "Cleanup Plans & Receipts",
+            "description": "Staged pending cleanup plans awaiting human approval in disk-sift, plus recent execution receipts.",
+            "mimeType": "application/json"
+        }
+    ])
+}
+
+fn read_resource(session: &mut Session, uri: &str) -> Result<Value, String> {
+    let payload = match uri {
+        "sift://drives" => json!({ "drives": drives::fixed_drives() }),
+        "sift://policy" => serde_json::to_value(policy::load()).unwrap_or(json!({})),
+        "sift://plans/pending" => {
+            let all = plans::list_plans();
+            let pending: Vec<_> = all
+                .iter()
+                .filter(|p| p.status == PlanStatus::Pending)
+                .cloned()
+                .collect();
+            let recent_completed: Vec<_> = all
+                .into_iter()
+                .filter(|p| p.status != PlanStatus::Pending)
+                .take(10)
+                .collect();
+            json!({
+                "pending": pending,
+                "recent": recent_completed
+            })
+        }
+        "sift://suggestions" => {
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let apps = session.ensure_apps().to_vec();
+            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+            let (bin, _) = actions::recycle_bin_size();
+            let ignored = cache::load_ignored();
+            let mut items = rules::suggest(tree, &apps, bin, &Env::from_process());
+            items.retain(|s| !ignored.contains(&s.id));
+            json!({ "count": items.len(), "suggestions": items })
+        }
+        "sift://health" => {
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let apps = session.ensure_apps().to_vec();
+            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+            let root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+            let pol = policy::load();
+            serde_json::to_value(optimize::disk_health_report(tree, root, &apps, &pol))
+                .unwrap_or(json!({}))
+        }
+        other => return Err(format!("unknown resource URI: {other}")),
+    };
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
+    Ok(json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": "application/json",
+            "text": text
+        }]
+    }))
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn is_desktop_app_running() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return false;
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut found = false;
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+    while ok != 0 {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+        if name.eq_ignore_ascii_case("disk-sift.exe") {
+            found = true;
+            break;
+        }
+        ok = unsafe { Process32NextW(snap, &mut entry) };
+    }
+    unsafe { CloseHandle(snap) };
+    found
+}
+
+fn focus_running_desktop_window() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    for title in ["disk-sift", "disk-sift — Real-Fruit-Snacks"] {
+        let wt = wide_z(title);
+        let hwnd = unsafe { FindWindowW(std::ptr::null(), wt.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            return true;
+        }
+    }
+    false
 }
 
 fn ok_tool(payload: Value) -> Value {
@@ -485,7 +953,7 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             }
             let apps = session.ensure_apps().to_vec();
             let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
-            let (bin, _) = crate::actions::recycle_bin_size();
+            let (bin, _) = actions::recycle_bin_size();
             let ignored = cache::load_ignored();
             let risk_filter = args.get("risk").and_then(|v| v.as_str()).unwrap_or("all");
             let limit = args
@@ -682,6 +1150,259 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             );
             ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
         }
+        "check_path_safety" => {
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+                return err_tool("missing required parameter: path");
+            };
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+            let pol = policy::load();
+            let norm = actions::normalize_local_path(raw_path).ok();
+            let os_reason = actions::protected_reason(raw_path);
+            let pol_reason = pol.policy_reason(raw_path, tree, true);
+            let pol_reason_compress = pol.policy_reason(raw_path, tree, false);
+            let allowed_recycle = os_reason.is_none() && pol_reason.is_none();
+            let allowed_compress = os_reason.is_none() && pol_reason_compress.is_none();
+            ok_tool(json!({
+                "path": raw_path,
+                "normalized_path": norm,
+                "os_protected_reason": os_reason,
+                "policy_reason": pol_reason,
+                "allowed_recycle": allowed_recycle,
+                "allowed_compress_lzx": allowed_compress,
+                "policy": pol
+            }))
+        }
+        "inspect_path_forensics" => {
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+                return err_tool("missing required parameter: path");
+            };
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let apps = session.ensure_apps().to_vec();
+            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+            let pol = policy::load();
+            match forensics::inspect_path_forensics(raw_path, tree, &apps, &pol) {
+                Ok(rep) => ok_tool(serde_json::to_value(rep).unwrap_or(json!({}))),
+                Err(e) => err_tool(e),
+            }
+        }
+        "inspect_repo_safety" => {
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+                return err_tool("missing required parameter: path");
+            };
+            match forensics::inspect_repo_safety(raw_path) {
+                Ok(rep) => ok_tool(serde_json::to_value(rep).unwrap_or(json!({}))),
+                Err(e) => err_tool(e),
+            }
+        }
+        "find_orphaned_appdata" => {
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let min_mb = args
+                .get("min_mb")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(25.0)
+                .max(1.0);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .clamp(1, 200) as usize;
+            let apps = session.ensure_apps().to_vec();
+            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+            let pol = policy::load();
+            let rep = forensics::find_orphaned_appdata(
+                tree,
+                &apps,
+                &pol,
+                (min_mb * 1024.0 * 1024.0) as u64,
+                limit,
+            );
+            ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+        }
+        "estimate_compact_savings" => {
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+                return err_tool("missing required parameter: path");
+            };
+            match optimize::estimate_compact_savings(raw_path) {
+                Ok(est) => ok_tool(serde_json::to_value(est).unwrap_or(json!({}))),
+                Err(e) => err_tool(e),
+            }
+        }
+        "inspect_vhdx_bloat" => {
+            let (scan_res, _) = match session.ensure_scan(None) {
+                Ok(v) => v,
+                Err(e) => return err_tool(e),
+            };
+            let min_mb = args
+                .get("min_mb")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(256)
+                .max(1);
+            let rep =
+                optimize::inspect_vhdx_bloat(&scan_res.tree, min_mb.saturating_mul(1024 * 1024));
+            ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+        }
+        "detect_growth_anomalies" => {
+            let root = if let Some(r) = args.get("root").and_then(|v| v.as_str()) {
+                r.to_string()
+            } else {
+                match session.ensure_scan(None) {
+                    Ok((s, _)) => s.root.clone(),
+                    Err(e) => return err_tool(e),
+                }
+            };
+            let min_mb = args
+                .get("min_mb")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(10.0)
+                .max(1.0);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30)
+                .clamp(1, 200) as usize;
+            match optimize::detect_growth_anomalies(&root, (min_mb * 1024.0 * 1024.0) as u64, limit)
+            {
+                Ok(rep) => ok_tool(serde_json::to_value(rep).unwrap_or(json!({}))),
+                Err(e) => err_tool(e),
+            }
+        }
+        "disk_health_report" => {
+            let root_arg = args.get("root").and_then(|v| v.as_str());
+            if let Some(r) = root_arg {
+                let _ = session.ensure_scan(Some(r));
+            } else if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let apps = session.ensure_apps().to_vec();
+            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+            let root = root_arg.or_else(|| session.scan.as_ref().map(|(s, _)| s.root.as_str()));
+            let pol: Policy = policy::load();
+            let rep = optimize::disk_health_report(tree, root, &apps, &pol);
+            ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+        }
+        "list_cleanup_plans" => {
+            if let Some(id) = args.get("plan_id").and_then(|v| v.as_str()) {
+                if !plans::validate_plan_id(id) {
+                    return err_tool("invalid plan_id");
+                }
+                match plans::load_plan(id) {
+                    Some(plan) => return ok_tool(serde_json::to_value(plan).unwrap_or(json!({}))),
+                    None => return err_tool(format!("cleanup plan not found: {id}")),
+                }
+            }
+            let status_filter = args.get("status").and_then(|v| v.as_str()).unwrap_or("all");
+            let mut all = plans::list_plans();
+            if status_filter != "all" {
+                all.retain(|p| {
+                    matches!(
+                        (status_filter, p.status),
+                        ("pending", PlanStatus::Pending)
+                            | ("completed", PlanStatus::Completed)
+                            | ("partially_completed", PlanStatus::PartiallyCompleted)
+                            | ("dismissed", PlanStatus::Dismissed)
+                    )
+                });
+            }
+            ok_tool(json!({ "count": all.len(), "plans": all }))
+        }
+        "stage_cleanup_plan" => {
+            let Some(title) = args.get("title").and_then(|v| v.as_str()) else {
+                return err_tool("missing required parameter: title");
+            };
+            let Some(summary) = args.get("summary").and_then(|v| v.as_str()) else {
+                return err_tool("missing required parameter: summary");
+            };
+            let Some(items_val) = args.get("items") else {
+                return err_tool("missing required parameter: items");
+            };
+            let proposed: Vec<ProposedPlanItem> = match serde_json::from_value(items_val.clone()) {
+                Ok(v) => v,
+                Err(e) => return err_tool(format!("invalid items array: {e}")),
+            };
+            let root = args
+                .get("root")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let apps = session.ensure_apps().to_vec();
+            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+            let pol = policy::load();
+            match plans::stage_plan(
+                title,
+                summary,
+                root.or_else(|| session.scan.as_ref().map(|(s, _)| s.root.clone())),
+                proposed,
+                tree,
+                &apps,
+                &pol,
+                &Env::from_process(),
+            ) {
+                Ok(plan) => ok_tool(json!({
+                    "staged": true,
+                    "requires_human_approval": true,
+                    "plan": plan
+                })),
+                Err(e) => err_tool(e),
+            }
+        }
+        "open_cleanup_plan" => {
+            let Some(plan_id) = args.get("plan_id").and_then(|v| v.as_str()) else {
+                return err_tool("missing required parameter: plan_id");
+            };
+            if !plans::validate_plan_id(plan_id) {
+                return err_tool("invalid plan_id");
+            }
+            let Some(plan) = plans::load_plan(plan_id) else {
+                return err_tool(format!("cleanup plan not found: {plan_id}"));
+            };
+            if plan.status != PlanStatus::Pending {
+                return err_tool(format!(
+                    "cleanup plan {plan_id} is no longer pending (status: {:?})",
+                    plan.status
+                ));
+            }
+            if let Err(e) = plans::write_open_trigger(plan_id) {
+                return err_tool(e);
+            }
+            let opened_method = if is_desktop_app_running() {
+                let _ = focus_running_desktop_window();
+                "focused_running_app"
+            } else {
+                let sibling_gui = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("disk-sift.exe")))
+                    .filter(|p| p.is_file());
+                if let Some(gui) = sibling_gui {
+                    match Command::new(&gui)
+                        .args(["--plan", plan_id])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(_) => "launched_desktop_app",
+                        Err(_) => "staged_trigger_only",
+                    }
+                } else {
+                    "staged_trigger_only"
+                }
+            };
+            ok_tool(json!({
+                "ok": true,
+                "plan_id": plan_id,
+                "opened_method": opened_method,
+                "message": "Cleanup plan queued for explicit human approval in disk-sift."
+            }))
+        }
         other => err_tool(format!("unknown tool: {other}")),
     }
 }
@@ -731,7 +1452,9 @@ pub fn handle_message(session: &mut Session, req: &Value) -> Option<Value> {
             "result": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {
-                    "tools": { "listChanged": false }
+                    "tools": { "listChanged": false },
+                    "prompts": { "listChanged": false },
+                    "resources": { "subscribe": false, "listChanged": false }
                 },
                 "serverInfo": {
                     "name": "disk-sift",
@@ -784,6 +1507,80 @@ pub fn handle_message(session: &mut Session, req: &Value) -> Option<Value> {
                 "id": id,
                 "result": result
             }))
+        }
+        "prompts/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "prompts": prompt_definitions()
+            }
+        })),
+        "prompts/get" => {
+            let Some(params) = obj.get("params").and_then(|v| v.as_object()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Invalid params: expected object" }
+                }));
+            };
+            let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "missing prompt name" }
+                }));
+            };
+            let empty = json!({});
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => &empty,
+                Some(v) if v.is_object() => v,
+                Some(_) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": "Invalid params: arguments must be an object" }
+                    }));
+                }
+            };
+            match get_prompt(name, args) {
+                Ok(res) => Some(json!({ "jsonrpc": "2.0", "id": id, "result": res })),
+                Err(msg) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": msg }
+                })),
+            }
+        }
+        "resources/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "resources": resource_definitions()
+            }
+        })),
+        "resources/read" => {
+            let Some(params) = obj.get("params").and_then(|v| v.as_object()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "Invalid params: expected object" }
+                }));
+            };
+            let Some(uri) = params.get("uri").and_then(|v| v.as_str()) else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "missing resource uri" }
+                }));
+            };
+            match read_resource(session, uri) {
+                Ok(res) => Some(json!({ "jsonrpc": "2.0", "id": id, "result": res })),
+                Err(msg) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": msg }
+                })),
+            }
         }
         _ => Some(json!({
             "jsonrpc": "2.0",
@@ -876,7 +1673,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_only_read_only_tools_and_handles_initialize() {
+    fn exposes_only_non_destructive_tools_prompts_and_resources() {
         let mut session = Session::new();
         let init = handle_message(
             &mut session,
@@ -884,6 +1681,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "disk-sift");
+        assert!(init["result"]["capabilities"]["prompts"].is_object());
+        assert!(init["result"]["capabilities"]["resources"].is_object());
 
         let list = handle_message(
             &mut session,
@@ -891,16 +1690,69 @@ mod tests {
         )
         .unwrap();
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 22);
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(!name.contains("delete"));
             assert!(!name.contains("recycle"));
             assert!(!name.contains("clear"));
             assert!(!name.contains("uninstall"));
-            assert_eq!(t["annotations"]["readOnlyHint"], true);
+            assert!(!name.contains("execute"));
             assert_eq!(t["annotations"]["destructiveHint"], false);
         }
+
+        let prompts = handle_message(
+            &mut session,
+            &json!({"jsonrpc": "2.0", "id": 20, "method": "prompts/list"}),
+        )
+        .unwrap();
+        assert_eq!(prompts["result"]["prompts"].as_array().unwrap().len(), 5);
+
+        let pget = handle_message(
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "prompts/get",
+                "params": { "name": "recover_space_safely", "arguments": { "target_gb": "40" } }
+            }),
+        )
+        .unwrap();
+        assert!(pget["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("40 GB"));
+
+        let res_list = handle_message(
+            &mut session,
+            &json!({"jsonrpc": "2.0", "id": 22, "method": "resources/list"}),
+        )
+        .unwrap();
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 5);
+
+        let pol_res = handle_message(
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "resources/read",
+                "params": { "uri": "sift://policy" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(pol_res["result"]["contents"][0]["uri"], "sift://policy");
+
+        let bad_res = handle_message(
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 24,
+                "method": "resources/read",
+                "params": { "uri": "sift://nope" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_res["error"]["code"], -32602);
 
         let drives_resp = handle_message(
             &mut session,
@@ -913,6 +1765,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(drives_resp["result"]["isError"], false);
+
+        let safety_resp = handle_message(
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": { "name": "check_path_safety", "arguments": { "path": "C:\\Windows\\System32" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(safety_resp["result"]["isError"], false);
+        let parsed: Value = serde_json::from_str(
+            safety_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed["allowed_recycle"], false);
 
         let unknown = handle_message(
             &mut session,
@@ -964,5 +1835,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(empty_left["result"]["isError"], true);
+
+        let bad_plan_open = handle_message(
+            &mut session,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "open_cleanup_plan", "arguments": { "plan_id": "../escape" } }
+            }),
+        )
+        .unwrap();
+        assert_eq!(bad_plan_open["result"]["isError"], true);
     }
 }

@@ -408,8 +408,63 @@ td .acts { display: flex; gap: 0.2rem; justify-content: end; align-items: center
 #search-table th:nth-child(3) { inline-size: 6.8rem; }
 #search-table th:nth-child(4) { inline-size: 7.5rem; }
 #search-table th:nth-child(5) { inline-size: 9.2rem; }
-.tool-block { padding: 0.75rem 0.9rem; border: 1px solid var(--rfs-line); border-radius: var(--rfs-radius-md); background: var(--rfs-code-bg); display: grid; gap: 0.35rem; }
-.mcp-cmd-row { padding: 0.4rem 0.6rem; border: 1px solid var(--rfs-line); border-radius: 4px; background: var(--rfs-surface); }
+.tool-block { padding: 0.75rem 0.9rem; border: 1px solid var(--rfs-line); border-radius: var(--rfs-radius-md); background: var(--rfs-code-bg); display: grid; gap: 0.45rem; }
+.tool-row-nowrap { flex-wrap: nowrap; gap: 0.85rem; }
+.mcp-cmd-row { padding: 0.4rem 0.6rem; border: 1px solid var(--rfs-line); border-radius: 4px; background: var(--rfs-surface); gap: 0.6rem; flex-wrap: wrap; }
+.mcp-path { font-size: 0.76rem; overflow-wrap: anywhere; }
+.mcp-json-pre { margin: 0; padding: 0.55rem 0.7rem; border: 1px solid var(--rfs-line); border-radius: 4px; background: var(--rfs-surface); font-size: 0.74rem; line-height: 1.45; overflow-x: auto; max-block-size: 13rem; }
+
+/* ---- Modal scroll containment (Modern Web Guidance) ---- */
+dialog:modal { overscroll-behavior: contain; }
+dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
+
+/* ---- Tools, Policy & Cleanup Plan dialogs ---- */
+dialog.rfs-dialog.tools-dlg { width: min(52rem, calc(100vw - 2rem)); max-width: calc(100vw - 2rem); }
+.tools-body { max-block-size: 86vh; overflow-y: auto; }
+dialog.rfs-dialog.plan-dlg { width: min(56rem, calc(100vw - 2rem)); max-width: calc(100vw - 2rem); }
+.plan-body { max-block-size: 86vh; overflow-y: auto; }
+.plan-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.85rem; flex-wrap: wrap;
+  margin-bottom: 1rem; padding: 0.7rem 0.95rem;
+  border: 1px solid var(--rfs-warn); border-inline-start: 3px solid var(--rfs-beacon);
+  border-radius: var(--rfs-radius-md); background: var(--rfs-surface);
+}
+.plan-banner-copy { display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap; }
+.tools-plans-list { display: grid; gap: 0.4rem; max-block-size: 10rem; overflow-y: auto; }
+.tools-plan-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.6rem;
+  padding: 0.45rem 0.6rem; border: 1px solid var(--rfs-line); border-radius: 4px; background: var(--rfs-surface); font-size: 0.82rem;
+}
+.policy-field { display: grid; gap: 0.35rem; font-size: 0.82rem; min-inline-size: 0; }
+.policy-field label { font-weight: 600; color: var(--rfs-text); }
+.policy-field .rfs-input { flex: 1 1 12rem; min-inline-size: 0; inline-size: 100%; box-sizing: border-box; }
+.policy-chips { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.policy-chip {
+  display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.25rem 0.5rem;
+  border: 1px solid var(--rfs-line); border-radius: 4px; background: var(--rfs-surface); font-size: 0.76rem;
+}
+.policy-chip button {
+  all: unset; cursor: pointer; color: var(--rfs-fault); font-weight: 700; padding: 0 0.15rem;
+}
+.policy-chip button:focus-visible { outline: 2px solid var(--rfs-focus); border-radius: 2px; }
+.policy-row-opts { gap: 0.75rem; flex-wrap: wrap; padding-top: 0.2rem; }
+.policy-check-label { font-size: 0.82rem; cursor: pointer; }
+.policy-age { inline-size: 5.5rem; flex: 0 0 auto; }
+.plan-sel-bar { padding: 0.45rem 0.65rem; border: 1px solid var(--rfs-line); border-radius: 4px; background: var(--rfs-code-bg); flex-wrap: wrap; gap: 0.5rem; }
+.plan-items-list { display: grid; gap: 0.5rem; max-block-size: 44vh; overflow-y: auto; }
+.plan-item {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.65rem; align-items: start;
+  padding: 0.65rem 0.8rem; border: 1px solid var(--rfs-line); border-radius: var(--rfs-radius-md); background: var(--rfs-code-bg);
+}
+.plan-item-main { display: grid; gap: 0.25rem; min-inline-size: 0; }
+.plan-item-path { font-size: 0.76rem; color: var(--rfs-mute); overflow-wrap: anywhere; }
+.plan-item-reason { font-size: 0.82rem; margin: 0; }
+.plan-item-warn { font-size: 0.76rem; color: var(--rfs-warn); margin: 0; }
+.plan-item-side { display: grid; justify-items: end; gap: 0.35rem; }
+.plan-rejected { font-size: 0.8rem; border: 1px solid var(--rfs-line); border-radius: 4px; padding: 0.5rem 0.7rem; background: var(--rfs-code-bg); }
+.plan-rejected summary { cursor: pointer; font-weight: 600; }
+.plan-rejected ul { margin-top: 0.45rem; font-size: 0.75rem; }
+.dupe-keep-tag { margin-inline-end: 0.35rem; }
 
 /* ---- Dialogs ---- */
 .confirm-list { margin: 0; padding: 0.6rem 0.8rem; list-style: none; max-block-size: 14rem; overflow-y: auto; border: 1px solid var(--rfs-line); border-radius: 4px; background: var(--rfs-code-bg); font-size: 0.76rem; display: grid; gap: 0.3rem; }

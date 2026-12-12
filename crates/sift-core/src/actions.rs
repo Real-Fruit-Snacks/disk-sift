@@ -113,6 +113,18 @@ fn under_ci(path: &str, root: &str) -> bool {
 
 /// Normalizes a local Windows path lexically: rejects NUL, UNC/device paths,
 /// drive-relative paths (`C:foo`), `..`, and strips trailing Win32 dots/spaces.
+pub fn normalize_local_path(path: &str) -> Result<String, String> {
+    normalize_lexical(path)
+}
+
+pub(crate) fn resolve_final_dos_path(path: &str, open_reparse_point: bool) -> Option<String> {
+    final_dos_path(path, open_reparse_point)
+}
+
+pub(crate) fn measure_path_allocated(path: &Path) -> u64 {
+    tree_size(path)
+}
+
 fn normalize_lexical(path: &str) -> Result<String, String> {
     if path.is_empty() || path.contains('\0') {
         return Err("invalid empty or NUL path".into());
@@ -1012,6 +1024,250 @@ pub fn reveal(path: &str) -> Outcome {
     }
 }
 
+/// Applies non-destructive Windows NTFS LZX transparent compression (`compact.exe /exe:lzx`)
+/// to a local non-protected file or folder on a fixed NTFS volume.
+pub fn compress_lzx(path: &str) -> Outcome {
+    if let Some(why) = protected_reason(path) {
+        return Outcome {
+            message: format!("refused to compress {path}: {why}"),
+            ..Default::default()
+        };
+    }
+    let lex = match normalize_lexical(path) {
+        Ok(v) => v,
+        Err(why) => {
+            return Outcome {
+                message: format!("refused to compress {path}: {why}"),
+                ..Default::default()
+            }
+        }
+    };
+    let drive_prefix = format!("{}\\", &lex[..2]);
+    let is_ntfs_fixed = crate::drives::fixed_drives().iter().any(|d| {
+        d.root.eq_ignore_ascii_case(&drive_prefix) && d.filesystem.eq_ignore_ascii_case("NTFS")
+    });
+    if !is_ntfs_fixed {
+        return Outcome {
+            message: format!("refused to compress {lex}: target is not on a fixed NTFS volume"),
+            ..Default::default()
+        };
+    }
+    let ext = format!(r"\\?\{lex}");
+    let p = Path::new(&ext);
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return Outcome {
+            message: format!("{lex} no longer exists"),
+            ..Default::default()
+        };
+    };
+    if is_link_or_junction(&meta) {
+        return Outcome {
+            message: format!("refused to compress {lex}: target is a link or junction"),
+            ..Default::default()
+        };
+    }
+    let attrs = meta.file_attributes();
+    if attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0 {
+        return Outcome {
+            message: format!("refused to compress {lex}: target is an online-only cloud file"),
+            ..Default::default()
+        };
+    }
+
+    let before = tree_size(p);
+    let sysroot = env_or("SystemRoot", &env_or("windir", r"C:\Windows"));
+    let compact = format!(r"{sysroot}\System32\compact.exe");
+    if meta.is_dir() {
+        // Refuse /s recursion if any nested symlink/junction or cloud placeholder exists
+        // so compact.exe can never cross a reparse point or hydrate OneDrive files.
+        let mut safe_dirs = Vec::new();
+        let mut has_reparse_or_cloud = false;
+        let mut stack = vec![std::path::PathBuf::from(&lex)];
+        let mut scanned = 0usize;
+        const MAX_SCAN: usize = 100_000;
+        while let Some(dir) = stack.pop() {
+            safe_dirs.push(dir.clone());
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                scanned += 1;
+                if scanned > MAX_SCAN {
+                    has_reparse_or_cloud = true;
+                    break;
+                }
+                let ep = entry.path();
+                let Ok(em) = std::fs::symlink_metadata(&ep) else {
+                    continue;
+                };
+                let ea = em.file_attributes();
+                if is_link_or_junction(&em)
+                    || ea & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0
+                {
+                    has_reparse_or_cloud = true;
+                    continue;
+                }
+                if em.is_dir() {
+                    stack.push(ep);
+                }
+            }
+            if scanned > MAX_SCAN {
+                break;
+            }
+        }
+        if !has_reparse_or_cloud {
+            let res = std::process::Command::new(&compact)
+                .current_dir(&lex)
+                .args(["/c", "/s", "/i", "/q", "/exe:lzx"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            return finalize_compact_outcome(&lex, p, before, res);
+        }
+        if scanned > MAX_SCAN {
+            return Outcome {
+                message: format!(
+                    "refused to compress {lex}: directory exceeded safe reparse-check limit"
+                ),
+                ..Default::default()
+            };
+        }
+        let mut skipped = 0u64;
+        for dir in &safe_dirs {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                skipped += 1;
+                continue;
+            };
+            let mut batch: Vec<std::ffi::OsString> = Vec::new();
+            for entry in rd.flatten() {
+                let ep = entry.path();
+                let Ok(em) = std::fs::symlink_metadata(&ep) else {
+                    skipped += 1;
+                    continue;
+                };
+                let ea = em.file_attributes();
+                if em.is_dir()
+                    || is_link_or_junction(&em)
+                    || ea & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0
+                {
+                    continue;
+                }
+                let fname = entry.file_name();
+                if fname.to_string_lossy().starts_with('/') {
+                    skipped += 1;
+                    continue;
+                }
+                batch.push(fname);
+                if batch.len() >= 32 {
+                    let ok = std::process::Command::new(&compact)
+                        .current_dir(dir)
+                        .args(["/c", "/i", "/q", "/exe:lzx"])
+                        .args(&batch)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .status()
+                        .is_ok_and(|s| s.success());
+                    if !ok {
+                        skipped += batch.len() as u64;
+                    }
+                    batch.clear();
+                }
+            }
+            if !batch.is_empty() {
+                let ok = std::process::Command::new(&compact)
+                    .current_dir(dir)
+                    .args(["/c", "/i", "/q", "/exe:lzx"])
+                    .args(&batch)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    skipped += batch.len() as u64;
+                }
+            }
+        }
+        let after = tree_size(p);
+        let saved = before.saturating_sub(after);
+        return Outcome {
+            ok: true,
+            freed: saved,
+            skipped,
+            message: if saved > 0 {
+                format!("compressed {lex} with NTFS LZX (skipped links/cloud placeholders)")
+            } else {
+                format!("compressed {lex} with NTFS LZX (already compact or incompressible)")
+            },
+        };
+    }
+
+    let Some(parent) = Path::new(&lex).parent() else {
+        return Outcome {
+            message: format!("could not determine parent folder of {lex}"),
+            ..Default::default()
+        };
+    };
+    let Some(name) = Path::new(&lex).file_name() else {
+        return Outcome {
+            message: format!("could not determine file name of {lex}"),
+            ..Default::default()
+        };
+    };
+    if name.to_string_lossy().starts_with('/') {
+        return Outcome {
+            message: format!("refused invalid file name for compression: {lex}"),
+            ..Default::default()
+        };
+    }
+    let res = std::process::Command::new(&compact)
+        .current_dir(parent)
+        .args(["/c", "/i", "/q", "/exe:lzx"])
+        .arg(name)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    finalize_compact_outcome(&lex, p, before, res)
+}
+
+fn finalize_compact_outcome(
+    lex: &str,
+    p: &Path,
+    before: u64,
+    res: std::io::Result<std::process::Output>,
+) -> Outcome {
+    match res {
+        Ok(o) if o.status.success() => {
+            let after = tree_size(p);
+            let saved = before.saturating_sub(after);
+            Outcome {
+                ok: true,
+                freed: saved,
+                skipped: 0,
+                message: if saved > 0 {
+                    format!("compressed {lex} with NTFS LZX")
+                } else {
+                    format!("compressed {lex} with NTFS LZX (already compact or incompressible)")
+                },
+            }
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let detail = if !err.is_empty() {
+                err
+            } else if !out.is_empty() {
+                out
+            } else {
+                format!("compact.exe exited with {}", o.status)
+            };
+            Outcome {
+                message: format!("could not compress {lex}: {detail}"),
+                ..Default::default()
+            }
+        }
+        Err(e) => Outcome {
+            message: format!("could not run compact.exe: {e}"),
+            ..Default::default()
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,5 +1356,22 @@ mod tests {
         assert!(base.exists());
         assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
         std::fs::remove_dir(&base).unwrap();
+    }
+
+    #[test]
+    fn compresses_directory_with_spaces_using_lzx_and_refuses_protected() {
+        assert!(!compress_lzx(r"C:\Windows\System32").ok);
+        let base = std::env::temp_dir().join(format!("sift lzx test {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let data = "disk-sift compressible test payload line\n".repeat(8192);
+        std::fs::write(base.join("sample.txt"), data.as_bytes()).unwrap();
+        let out = compress_lzx(base.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(out.ok, "{}", out.message);
+        assert!(
+            out.freed > 0,
+            "expected NTFS LZX to save allocated bytes on highly compressible text"
+        );
     }
 }

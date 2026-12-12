@@ -52,10 +52,3 @@ jobs:
           path: |
             release/*.zip
             release/SHA256SUMS.txt
-
-      - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create $env:VERSION release/*.zip release/SHA256SUMS.txt --title $env:VERSION --generate-notes

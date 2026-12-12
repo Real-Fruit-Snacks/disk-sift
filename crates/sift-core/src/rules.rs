@@ -17,7 +17,7 @@ const MB: u64 = 1024 * 1024;
 const GB: u64 = 1024 * MB;
 const DAY: i64 = 86_400;
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Risk {
     /// Rebuilt or re-downloaded automatically. Removing it loses nothing.
@@ -235,7 +235,7 @@ fn is_system_area(path: &str, env: &Env) -> bool {
 }
 
 /// Reads WSL2 distro `BasePath -> DistributionName` from the current user's registry.
-fn wsl_distros() -> Vec<(String, String)> {
+pub(crate) fn wsl_distros() -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Ok(lxss) = RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Lxss", KEY_READ)

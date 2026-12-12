@@ -7,8 +7,31 @@
   <meta name="theme-color" content="#050507">
   <script src="assets/theme-boot.js"></script>
   <title>disk-sift — Find large files and unused apps on Windows drives</title>
-  <meta name="description" content="Find large files and unused apps on Windows drives. Parallel Rust scanner with optional admin MFT mode, duplicate detection, real last-used dates, and explicit confirmation before every removal.">
+  <meta name="description" content="Local-first Windows drive scanner, duplicate finder, app inventory, forensics, and non-destructive MCP server in Rust. Nothing is deleted without asking.">
   <link rel="canonical" href="https://real-fruit-snacks.github.io/disk-sift/">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "disk-sift",
+    "applicationCategory": "UtilitiesApplication",
+    "operatingSystem": "Windows 10, Windows 11",
+    "softwareVersion": "0.2.1",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://real-fruit-snacks.github.io/disk-sift/",
+    "codeRepository": "https://github.com/Real-Fruit-Snacks/disk-sift",
+    "author": {
+      "@type": "Organization",
+      "name": "Real-Fruit-Snacks",
+      "url": "https://real-fruit-snacks.github.io/"
+    },
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://real-fruit-snacks.github.io/disk-sift/">
   <meta property="og:title" content="disk-sift — Find large files and unused apps on Windows drives">
@@ -356,8 +379,12 @@
                 <dd>Runs each desktop app’s own registered uninstaller (converting <code>MsiExec /I</code> to <code>/X</code>) or <code>Remove-AppxPackage</code> for Store apps. When the uninstaller finishes, disk-sift lists remaining app data folders and prompts before moving anything to the Recycle Bin.</dd>
               </div>
               <div>
-                <dt>Duplicate finder</dt>
-                <dd>On-demand 2-stage parallel SHA-256 (exact size, first/last 64 KiB, then full hash) skipping Windows, Program Files, git, and build trees.</dd>
+                <dt>Duplicate finder &amp; LZX compression</dt>
+                <dd>On-demand 2-stage parallel SHA-256 duplicate finder (with smart canonical <code>[keep]</code> ranking) plus non-destructive NTFS LZX transparent compression (<code>compact.exe /exe:lzx</code>) for reclaiming space without deleting files.</dd>
+              </div>
+              <div>
+                <dt>Two-key MCP plans &amp; Never-Touch policy</dt>
+                <dd><code>disk-sift-cli mcp</code> exposes 22 non-destructive tools (including Restart Manager lock checks, Git repo guards, and orphaned AppData detection) and stages cleanup plans that can only run after your physical click inside <code>disk-sift</code>.</dd>
               </div>
             </dl>
           </div>
@@ -441,8 +468,9 @@
             <div><dt><code>disk-sift-cli scan &lt;root&gt; [--top N] [--threads N] [--save] [--json]</code></dt><dd>Scans a fixed drive or folder, prints the largest folders and files by allocated bytes on disk, and optionally saves a snapshot to history.</dd></div>
             <div><dt><code>disk-sift-cli search &lt;query&gt; [root]</code> · <code>breakdown [root]</code></dt><dd>Searches the scan tree by substring, glob (<code>*.vhdx</code>), category, size, or age, or prints a single-pass file-type breakdown with stale large-file totals.</dd></div>
             <div><dt><code>disk-sift-cli history [root]</code> · <code>diff [root] [--since ID]</code></dt><dd>Lists rolling scan snapshots (up to 8 per drive/folder) and reports which folders grew or shrank most since an earlier snapshot.</dd></div>
-            <div><dt><code>disk-sift-cli suggest &lt;root&gt;</code> · <code>dupes &lt;root&gt; [--min-mb N]</code></dt><dd>Runs the full suggestion rule set (including WSL2, Docker, and model caches) or 2-stage SHA-256 duplicate detection without modifying disk.</dd></div>
-            <div><dt><code>disk-sift-cli apps</code> · <code>drives</code> · <code>mcp</code></dt><dd>Lists desktop, Store, and game library apps or fixed drives, or starts a strictly read-only Model Context Protocol (MCP) JSON-RPC server over stdio. Respects <code>NO_COLOR</code>; exit codes <code>0</code> ok, <code>1</code> error, <code>2</code> usage.</dd></div>
+            <div><dt><code>disk-sift-cli suggest &lt;root&gt;</code> · <code>dupes &lt;root&gt; [--min-mb N]</code></dt><dd>Runs the full suggestion rule set (including WSL2, Docker, and model caches) or 2-stage SHA-256 duplicate detection with canonical copy ranking without modifying disk.</dd></div>
+            <div><dt><code>disk-sift-cli orphans</code> · <code>inspect &lt;path&gt;</code> · <code>compact-estimate &lt;path&gt;</code></dt><dd>Hunts orphaned AppData folders, runs Windows Restart Manager lock / hard-link / PE owner / Git safety forensics, and estimates non-destructive NTFS LZX compression savings.</dd></div>
+            <div><dt><code>disk-sift-cli health</code> · <code>anomalies</code> · <code>plans</code> · <code>apps</code> · <code>drives</code> · <code>mcp</code></dt><dd>Prints composite storage health, multi-snapshot growth velocity and runway, staged plans, apps, or fixed drives, or starts the non-destructive MCP server (22 tools, 5 prompts, 5 <code>sift://</code> resources). Respects <code>NO_COLOR</code>; exit codes <code>0</code> ok, <code>1</code> error, <code>2</code> usage.</dd></div>
           </dl>
         </section>
 

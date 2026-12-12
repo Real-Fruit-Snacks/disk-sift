@@ -1,0 +1,866 @@
+//! Two-key staged cleanup plans and execution receipts.
+//!
+//! An MCP client (or AI assistant) can only stage a [`CleanupPlan`] under
+//! `%LOCALAPPDATA%\tools.rfs.disk-sift\plans\<plan_id>.json`. Every item is
+//! validated in Rust against [`crate::actions::protected_reason`], the user's
+//! [`crate::policy::Policy`], active cache rules, and Git safety checks before
+//! being stored. Actual filesystem changes happen only after explicit human
+//! approval inside the `disk-sift` desktop app, which writes a [`PlanReceipt`]
+//! back to the plan file.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::os::windows::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::actions::{
+    measure_path_allocated, normalize_local_path, protected_reason, recycle_bin_size,
+};
+use crate::apps::App;
+use crate::cache;
+use crate::forensics;
+use crate::ntdir::{ATTR_OFFLINE, ATTR_RECALL_ON_DATA_ACCESS, ATTR_RECALL_ON_OPEN};
+use crate::policy::Policy;
+use crate::rules::{self, Action, Env, Risk};
+use crate::tree::Tree;
+
+const MAX_PLAN_ITEMS: usize = 200;
+const MAX_SAVED_PLANS: usize = 50;
+static PLAN_SEQ: AtomicU64 = AtomicU64::new(0);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStatus {
+    Pending,
+    Completed,
+    PartiallyCompleted,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlanAction {
+    ClearContents { path: String },
+    Recycle { path: String },
+    EmptyRecycleBin,
+    Uninstall { app_id: String, app_name: String },
+    CompressLzx { path: String },
+}
+
+impl PlanAction {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            PlanAction::ClearContents { .. } => "clear_contents",
+            PlanAction::Recycle { .. } => "recycle",
+            PlanAction::EmptyRecycleBin => "empty_recycle_bin",
+            PlanAction::Uninstall { .. } => "uninstall",
+            PlanAction::CompressLzx { .. } => "compress_lzx",
+        }
+    }
+
+    pub fn target_display(&self) -> String {
+        match self {
+            PlanAction::ClearContents { path }
+            | PlanAction::Recycle { path }
+            | PlanAction::CompressLzx { path } => path.clone(),
+            PlanAction::EmptyRecycleBin => "Recycle Bin (all drives)".into(),
+            PlanAction::Uninstall { app_name, app_id } => {
+                if app_name.is_empty() {
+                    app_id.clone()
+                } else {
+                    app_name.clone()
+                }
+            }
+        }
+    }
+
+    pub fn is_destructive(&self) -> bool {
+        !matches!(self, PlanAction::CompressLzx { .. })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanItem {
+    pub item_id: String,
+    pub title: String,
+    pub category: String,
+    pub reason: String,
+    pub risk: Risk,
+    pub action: PlanAction,
+    pub estimated_bytes: u64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RejectedPlanItem {
+    pub title: String,
+    pub action_kind: String,
+    pub target: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanItemStatus {
+    Executed,
+    Declined,
+    Failed,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanItemReceipt {
+    pub item_id: String,
+    pub status: PlanItemStatus,
+    pub freed_bytes: u64,
+    pub skipped_files: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanReceipt {
+    pub executed_at: i64,
+    pub total_freed_bytes: u64,
+    pub total_compressed_saved_bytes: u64,
+    pub approved_count: usize,
+    pub declined_count: usize,
+    pub failed_count: usize,
+    pub results: Vec<PlanItemReceipt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CleanupPlan {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub root: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub status: PlanStatus,
+    pub items: Vec<PlanItem>,
+    #[serde(default)]
+    pub rejected_items: Vec<RejectedPlanItem>,
+    #[serde(default)]
+    pub receipt: Option<PlanReceipt>,
+}
+
+/// Raw item submitted by an MCP client before Rust validation & risk clamping.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProposedPlanItem {
+    pub title: String,
+    #[serde(default)]
+    pub category: String,
+    pub reason: String,
+    pub action: PlanAction,
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    trimmed.chars().take(max_chars).collect()
+}
+
+pub fn validate_plan_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+pub fn plans_dir() -> Option<PathBuf> {
+    cache::data_dir().map(|d| d.join("plans"))
+}
+
+fn plan_path_in(dir: &Path, id: &str) -> Option<PathBuf> {
+    if !validate_plan_id(id) {
+        return None;
+    }
+    Some(dir.join(format!("{id}.json")))
+}
+
+fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("could not create plans directory: {e}"))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp, content).map_err(|e| format!("could not write temp plan file: {e}"))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("could not commit plan file: {e}"));
+    }
+    Ok(())
+}
+
+fn new_plan_id() -> String {
+    let seq = PLAN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("plan-{}-{}-{seq}", now_millis(), std::process::id())
+}
+
+fn is_link_or_cloud(meta: &fs::Metadata) -> (bool, bool) {
+    let ft = meta.file_type();
+    let is_link = ft.is_symlink_dir() || ft.is_symlink_file();
+    let attrs = meta.file_attributes();
+    let is_cloud = attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0;
+    (is_link, is_cloud)
+}
+
+fn estimate_path_bytes(lex: &str, tree: Option<&Tree>) -> u64 {
+    if let Some(idx) = tree.and_then(|t| t.find(lex)) {
+        let n = tree.unwrap().get(idx);
+        if !n.is_deleted() {
+            return n.alloc;
+        }
+    }
+    measure_path_allocated(Path::new(&format!(r"\\?\{lex}")))
+}
+
+/// Validates and stages a new pending [`CleanupPlan`] in `dir`.
+///
+/// Guarantees:
+/// - `ClearContents` is strictly restricted to active `rules::suggest` `ClearContents` paths.
+/// - Every filesystem target passes `actions::protected_reason` + `policy`.
+/// - Dirty Git repositories (non-artifact dirs) are blocked when `policy.protect_dirty_git_repos` is true.
+/// - Risk levels are clamped by Rust (`Safe` only for verified safe rules, Recycle Bin, or non-destructive LZX).
+/// - Sizes are measured by Rust, never trusted from caller input.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_plan_in(
+    dir: &Path,
+    title: &str,
+    summary: &str,
+    root: Option<String>,
+    proposed: Vec<ProposedPlanItem>,
+    tree: Option<&Tree>,
+    apps: &[App],
+    policy: &Policy,
+    env: &Env,
+) -> Result<CleanupPlan, String> {
+    let clean_title = truncate_chars(title, 160);
+    if clean_title.is_empty() {
+        return Err("plan title must not be empty".into());
+    }
+    let clean_summary = truncate_chars(summary, 2000);
+    if proposed.is_empty() {
+        return Err("plan must contain at least one item".into());
+    }
+    if proposed.len() > MAX_PLAN_ITEMS {
+        return Err(format!("plan exceeds maximum of {MAX_PLAN_ITEMS} items"));
+    }
+
+    let (bin_bytes, _) = recycle_bin_size();
+    let active_suggestions = rules::suggest(tree, apps, bin_bytes, env);
+    let mut allowed_clear: HashMap<String, Risk> = HashMap::new();
+    let mut safe_recycle: HashSet<String> = HashSet::new();
+    for s in &active_suggestions {
+        match &s.action {
+            Action::ClearContents { path } => {
+                if let Ok(norm) = normalize_local_path(path) {
+                    allowed_clear.insert(norm.to_ascii_lowercase(), s.risk);
+                }
+            }
+            Action::Recycle { path } if s.risk == Risk::Safe => {
+                if let Ok(norm) = normalize_local_path(path) {
+                    safe_recycle.insert(norm.to_ascii_lowercase());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let ntfs_drives: HashSet<String> = crate::drives::fixed_drives()
+        .into_iter()
+        .filter(|d| d.filesystem.eq_ignore_ascii_case("NTFS"))
+        .map(|d| d.root.to_ascii_lowercase())
+        .collect();
+
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    for raw in proposed {
+        let item_title = truncate_chars(&raw.title, 140);
+        let item_title = if item_title.is_empty() {
+            raw.action.target_display()
+        } else {
+            item_title
+        };
+        let item_cat = {
+            let c = truncate_chars(&raw.category, 64);
+            if c.is_empty() {
+                "Cleanup".into()
+            } else {
+                c
+            }
+        };
+        let item_reason = truncate_chars(&raw.reason, 400);
+        let item_reason = if item_reason.is_empty() {
+            "Proposed in staged cleanup plan".into()
+        } else {
+            item_reason
+        };
+
+        let mut push_reject = |target: String, reason: String| {
+            rejected.push(RejectedPlanItem {
+                title: item_title.clone(),
+                action_kind: raw.action.kind_name().to_string(),
+                target,
+                reason,
+            });
+        };
+
+        match raw.action {
+            PlanAction::EmptyRecycleBin => {
+                if !seen_keys.insert("empty_recycle_bin".into()) {
+                    continue;
+                }
+                let id = format!("item-{}", accepted.len() + 1);
+                accepted.push(PlanItem {
+                    item_id: id,
+                    title: item_title,
+                    category: item_cat,
+                    reason: item_reason,
+                    risk: Risk::Safe,
+                    action: PlanAction::EmptyRecycleBin,
+                    estimated_bytes: bin_bytes,
+                    warnings: Vec::new(),
+                });
+            }
+            PlanAction::ClearContents { ref path } => {
+                let lex = match normalize_local_path(path) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        push_reject(path.clone(), why);
+                        continue;
+                    }
+                };
+                let key = lex.to_ascii_lowercase();
+                if !seen_keys.insert(format!("clear:{key}")) {
+                    continue;
+                }
+                if let Some(why) = protected_reason(&lex) {
+                    push_reject(lex, format!("blocked by OS guard: {why}"));
+                    continue;
+                }
+                if let Some(why) = policy.policy_reason(&lex, tree, true) {
+                    push_reject(lex, format!("blocked by user policy: {why}"));
+                    continue;
+                }
+                let Some(&rule_risk) = allowed_clear.get(&key) else {
+                    push_reject(
+                        lex,
+                        "ClearContents is restricted to verified cache/temp suggestions; use recycle instead"
+                            .into(),
+                    );
+                    continue;
+                };
+                let mut warnings = Vec::new();
+                let locks = forensics::find_locking_processes(&lex);
+                if !locks.is_empty() {
+                    let names: Vec<&str> =
+                        locks.iter().take(3).map(|p| p.app_name.as_str()).collect();
+                    warnings.push(format!(
+                        "Files in use by {} (locked files will be skipped)",
+                        names.join(", ")
+                    ));
+                }
+                let bytes = estimate_path_bytes(&lex, tree);
+                let id = format!("item-{}", accepted.len() + 1);
+                accepted.push(PlanItem {
+                    item_id: id,
+                    title: item_title,
+                    category: item_cat,
+                    reason: item_reason,
+                    risk: if rule_risk == Risk::Safe {
+                        Risk::Safe
+                    } else {
+                        Risk::Review
+                    },
+                    action: PlanAction::ClearContents { path: lex },
+                    estimated_bytes: bytes,
+                    warnings,
+                });
+            }
+            PlanAction::Recycle { ref path } => {
+                let lex = match normalize_local_path(path) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        push_reject(path.clone(), why);
+                        continue;
+                    }
+                };
+                let key = lex.to_ascii_lowercase();
+                if !seen_keys.insert(format!("recycle:{key}")) {
+                    continue;
+                }
+                if let Some(why) = protected_reason(&lex) {
+                    push_reject(lex, format!("blocked by OS guard: {why}"));
+                    continue;
+                }
+                if let Some(why) = policy.policy_reason(&lex, tree, true) {
+                    push_reject(lex, format!("blocked by user policy: {why}"));
+                    continue;
+                }
+                let ext = format!(r"\\?\{lex}");
+                let Ok(meta) = fs::symlink_metadata(&ext) else {
+                    push_reject(lex, "target path does not exist on disk".into());
+                    continue;
+                };
+                let (is_link, is_cloud) = is_link_or_cloud(&meta);
+                let mut warnings = Vec::new();
+                if is_cloud {
+                    warnings.push("Online-only cloud placeholder: freeing 0 bytes on disk".into());
+                }
+                if is_link {
+                    warnings
+                        .push("Symbolic link or junction: only the link itself is removed".into());
+                }
+                if meta.is_dir() && !is_link {
+                    if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
+                        if repo.is_git_repo
+                            && !repo.is_rebuildable_artifact
+                            && !repo.safe_to_delete_target
+                        {
+                            if policy.protect_dirty_git_repos {
+                                push_reject(
+                                    lex,
+                                    format!(
+                                        "blocked by user policy (dirty/unverified Git repo: {})",
+                                        repo.warnings.join("; ")
+                                    ),
+                                );
+                                continue;
+                            } else {
+                                warnings.extend(repo.warnings);
+                            }
+                        }
+                    }
+                }
+                if !is_link && !is_cloud {
+                    let locks = forensics::find_locking_processes(&lex);
+                    if !locks.is_empty() {
+                        let names: Vec<&str> =
+                            locks.iter().take(3).map(|p| p.app_name.as_str()).collect();
+                        warnings.push(format!("Currently in use by: {}", names.join(", ")));
+                    }
+                }
+                let bytes = if is_link || is_cloud {
+                    0
+                } else {
+                    estimate_path_bytes(&lex, tree)
+                };
+                let risk = if safe_recycle.contains(&key) {
+                    Risk::Safe
+                } else {
+                    Risk::Review
+                };
+                let id = format!("item-{}", accepted.len() + 1);
+                accepted.push(PlanItem {
+                    item_id: id,
+                    title: item_title,
+                    category: item_cat,
+                    reason: item_reason,
+                    risk,
+                    action: PlanAction::Recycle { path: lex },
+                    estimated_bytes: bytes,
+                    warnings,
+                });
+            }
+            PlanAction::CompressLzx { ref path } => {
+                let lex = match normalize_local_path(path) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        push_reject(path.clone(), why);
+                        continue;
+                    }
+                };
+                let key = lex.to_ascii_lowercase();
+                if !seen_keys.insert(format!("compress:{key}")) {
+                    continue;
+                }
+                if let Some(why) = protected_reason(&lex) {
+                    push_reject(lex, format!("blocked by OS guard: {why}"));
+                    continue;
+                }
+                if let Some(why) = policy.policy_reason(&lex, tree, false) {
+                    push_reject(lex, format!("blocked by user policy: {why}"));
+                    continue;
+                }
+                let drive_root = format!("{}\\", &lex[..2]).to_ascii_lowercase();
+                if !ntfs_drives.contains(&drive_root) {
+                    push_reject(lex, "target is not on a fixed NTFS volume".into());
+                    continue;
+                }
+                let ext = format!(r"\\?\{lex}");
+                let Ok(meta) = fs::symlink_metadata(&ext) else {
+                    push_reject(lex, "target path does not exist on disk".into());
+                    continue;
+                };
+                let (is_link, is_cloud) = is_link_or_cloud(&meta);
+                if is_link || is_cloud {
+                    push_reject(
+                        lex,
+                        "cannot compress symbolic links, junctions, or online-only cloud files"
+                            .into(),
+                    );
+                    continue;
+                }
+                let mut warnings = Vec::new();
+                let locks = forensics::find_locking_processes(&lex);
+                if !locks.is_empty() {
+                    let names: Vec<&str> =
+                        locks.iter().take(3).map(|p| p.app_name.as_str()).collect();
+                    warnings.push(format!(
+                        "Files in use by {} (open files will be skipped by compact.exe)",
+                        names.join(", ")
+                    ));
+                }
+                let est = crate::optimize::estimate_compact_savings(&lex)
+                    .map(|r| r.estimated_savings_bytes)
+                    .unwrap_or(0);
+                let id = format!("item-{}", accepted.len() + 1);
+                accepted.push(PlanItem {
+                    item_id: id,
+                    title: item_title,
+                    category: if item_cat == "Cleanup" {
+                        "NTFS LZX compression".into()
+                    } else {
+                        item_cat
+                    },
+                    reason: item_reason,
+                    risk: Risk::Safe,
+                    action: PlanAction::CompressLzx { path: lex },
+                    estimated_bytes: est,
+                    warnings,
+                });
+            }
+            PlanAction::Uninstall {
+                ref app_id,
+                ref app_name,
+            } => {
+                let matched = apps
+                    .iter()
+                    .find(|a| !app_id.is_empty() && a.id == *app_id)
+                    .or_else(|| {
+                        let q = app_name.trim().to_ascii_lowercase();
+                        (!q.is_empty())
+                            .then(|| apps.iter().find(|a| a.name.to_ascii_lowercase() == q))
+                            .flatten()
+                    });
+                let Some(app) = matched else {
+                    push_reject(
+                        if app_name.is_empty() {
+                            app_id.clone()
+                        } else {
+                            app_name.clone()
+                        },
+                        "installed app not found; call list_apps to verify app_id".into(),
+                    );
+                    continue;
+                };
+                if !seen_keys.insert(format!("uninstall:{}", app.id)) {
+                    continue;
+                }
+                let id = format!("item-{}", accepted.len() + 1);
+                accepted.push(PlanItem {
+                    item_id: id,
+                    title: item_title,
+                    category: "Installed apps".into(),
+                    reason: item_reason,
+                    risk: Risk::Review,
+                    action: PlanAction::Uninstall {
+                        app_id: app.id.clone(),
+                        app_name: app.name.clone(),
+                    },
+                    estimated_bytes: app.size,
+                    warnings: vec![
+                        "Launches the app's own uninstaller (may prompt for confirmation/UAC)"
+                            .into(),
+                    ],
+                });
+            }
+        }
+    }
+
+    if accepted.is_empty() {
+        let reasons: Vec<String> = rejected
+            .iter()
+            .take(5)
+            .map(|r| format!("{}: {}", r.target, r.reason))
+            .collect();
+        return Err(format!(
+            "all proposed items were rejected by safety checks: {}",
+            reasons.join("; ")
+        ));
+    }
+
+    let now = now_unix();
+    let plan = CleanupPlan {
+        id: new_plan_id(),
+        title: clean_title,
+        summary: clean_summary,
+        root,
+        created_at: now,
+        updated_at: now,
+        status: PlanStatus::Pending,
+        items: accepted,
+        rejected_items: rejected,
+        receipt: None,
+    };
+
+    save_plan_in(dir, &plan)?;
+    prune_old_plans(dir, MAX_SAVED_PLANS);
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stage_plan(
+    title: &str,
+    summary: &str,
+    root: Option<String>,
+    proposed: Vec<ProposedPlanItem>,
+    tree: Option<&Tree>,
+    apps: &[App],
+    policy: &Policy,
+    env: &Env,
+) -> Result<CleanupPlan, String> {
+    let dir = plans_dir().ok_or("LOCALAPPDATA is not set")?;
+    stage_plan_in(
+        &dir, title, summary, root, proposed, tree, apps, policy, env,
+    )
+}
+
+pub fn save_plan_in(dir: &Path, plan: &CleanupPlan) -> Result<(), String> {
+    let path = plan_path_in(dir, &plan.id).ok_or("invalid plan id")?;
+    let json =
+        serde_json::to_string_pretty(plan).map_err(|e| format!("could not serialize plan: {e}"))?;
+    atomic_write(&path, &json)
+}
+
+pub fn save_plan(plan: &CleanupPlan) -> Result<(), String> {
+    let dir = plans_dir().ok_or("LOCALAPPDATA is not set")?;
+    save_plan_in(&dir, plan)
+}
+
+pub fn load_plan_in(dir: &Path, id: &str) -> Option<CleanupPlan> {
+    let path = plan_path_in(dir, id)?;
+    let raw = fs::read_to_string(path).ok()?;
+    let plan: CleanupPlan = serde_json::from_str(&raw).ok()?;
+    if plan.id != id {
+        return None;
+    }
+    Some(plan)
+}
+
+pub fn load_plan(id: &str) -> Option<CleanupPlan> {
+    let dir = plans_dir()?;
+    load_plan_in(&dir, id)
+}
+
+pub fn list_plans_in(dir: &Path) -> Vec<CleanupPlan> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !validate_plan_id(stem) {
+            continue;
+        }
+        if let Some(plan) = load_plan_in(dir, stem) {
+            out.push(plan);
+        }
+    }
+    out.sort_by_key(|p| std::cmp::Reverse(p.created_at));
+    out
+}
+
+pub fn list_plans() -> Vec<CleanupPlan> {
+    let Some(dir) = plans_dir() else {
+        return Vec::new();
+    };
+    list_plans_in(&dir)
+}
+
+pub fn dismiss_plan(id: &str) -> Result<CleanupPlan, String> {
+    let mut plan = load_plan(id).ok_or_else(|| format!("plan not found: {id}"))?;
+    if plan.status == PlanStatus::Pending {
+        plan.status = PlanStatus::Dismissed;
+        plan.updated_at = now_unix();
+        save_plan(&plan)?;
+    }
+    Ok(plan)
+}
+
+fn prune_old_plans(dir: &Path, keep: usize) {
+    let mut all = list_plans_in(dir);
+    if all.len() <= keep {
+        return;
+    }
+    // Keep all pending plans first, then newest completed/dismissed up to `keep`.
+    let pending_count = all
+        .iter()
+        .filter(|p| p.status == PlanStatus::Pending)
+        .count();
+    let keep_non_pending = keep.saturating_sub(pending_count);
+    let mut non_pending_seen = 0usize;
+    for p in all.drain(..) {
+        if p.status == PlanStatus::Pending {
+            continue;
+        }
+        non_pending_seen += 1;
+        if non_pending_seen > keep_non_pending {
+            if let Some(path) = plan_path_in(dir, &p.id) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Writes the live wake trigger file so an already-running `disk-sift` desktop
+/// instance opens the Review Cleanup Plan modal immediately.
+pub fn write_open_trigger(plan_id: &str) -> Result<(), String> {
+    if !validate_plan_id(plan_id) {
+        return Err("invalid plan id".into());
+    }
+    let dir = plans_dir().ok_or("LOCALAPPDATA is not set")?;
+    let path = dir.join("trigger.txt");
+    atomic_write(&path, plan_id)
+}
+
+/// Consumes the pending open-plan wake trigger if one exists.
+pub fn take_open_trigger() -> Option<String> {
+    let dir = plans_dir()?;
+    let path = dir.join("trigger.txt");
+    let raw = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let id = raw.trim().to_string();
+    validate_plan_id(&id).then_some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_plan_ids_and_rejects_traversal() {
+        assert!(validate_plan_id("plan-1700000000-123-0"));
+        assert!(!validate_plan_id(""));
+        assert!(!validate_plan_id("../escape"));
+        assert!(!validate_plan_id("plan/sub"));
+        assert!(!validate_plan_id("PlanUpper"));
+    }
+
+    #[test]
+    fn stage_plan_clamps_risk_blocks_clear_contents_and_enforces_policy() {
+        let base = std::env::temp_dir().join(format!("sift-plan-test-{}", std::process::id()));
+        let plans_dir = base.join("plans");
+        let work_dir = base.join("work");
+        let secret_dir = work_dir.join("Vault");
+        let junk = work_dir.join("old.tmp");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&secret_dir).unwrap();
+        fs::write(&junk, vec![7u8; 4096]).unwrap();
+        fs::write(secret_dir.join("keys.txt"), b"keep").unwrap();
+
+        let pol = Policy {
+            protected_paths: vec![secret_dir.to_string_lossy().into_owned()],
+            protected_extensions: vec![],
+            protect_dirty_git_repos: true,
+            min_age_days: None,
+        }
+        .sanitize()
+        .unwrap();
+
+        let proposed = vec![
+            // Arbitrary ClearContents must be rejected!
+            ProposedPlanItem {
+                title: "Arbitrary clear".into(),
+                category: "Test".into(),
+                reason: "Should fail".into(),
+                action: PlanAction::ClearContents {
+                    path: work_dir.to_string_lossy().into_owned(),
+                },
+            },
+            // Policy-protected path must be rejected!
+            ProposedPlanItem {
+                title: "Policy protected".into(),
+                category: "Test".into(),
+                reason: "Should fail".into(),
+                action: PlanAction::Recycle {
+                    path: secret_dir.to_string_lossy().into_owned(),
+                },
+            },
+            // OS-protected path must be rejected!
+            ProposedPlanItem {
+                title: "System32".into(),
+                category: "Test".into(),
+                reason: "Should fail".into(),
+                action: PlanAction::Recycle {
+                    path: r"C:\Windows\System32".into(),
+                },
+            },
+            // Valid recycle target must be accepted with risk clamped to Review!
+            ProposedPlanItem {
+                title: "Old temp file".into(),
+                category: "Junk".into(),
+                reason: "Test cleanup".into(),
+                action: PlanAction::Recycle {
+                    path: junk.to_string_lossy().into_owned(),
+                },
+            },
+        ];
+
+        let plan = stage_plan_in(
+            &plans_dir,
+            "Test Cleanup Plan",
+            "Verify safety clamping",
+            None,
+            proposed,
+            None,
+            &[],
+            &pol,
+            &Env::from_process(),
+        )
+        .unwrap();
+
+        assert_eq!(plan.items.len(), 1);
+        assert_eq!(plan.rejected_items.len(), 3);
+        assert_eq!(plan.items[0].risk, Risk::Review);
+        assert!(plan.items[0].estimated_bytes >= 4096);
+
+        let loaded = load_plan_in(&plans_dir, &plan.id).unwrap();
+        assert_eq!(loaded.id, plan.id);
+        assert_eq!(loaded.status, PlanStatus::Pending);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

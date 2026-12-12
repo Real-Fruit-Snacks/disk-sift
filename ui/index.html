@@ -75,6 +75,19 @@
   <div class="rfs-scroll-region" id="page-scroll" tabindex="-1">
     <main class="wrap">
 
+      <!-- Pending staged cleanup plan banner -->
+      <div id="plan-banner" class="plan-banner" role="region" aria-label="Pending cleanup plan" hidden>
+        <div class="plan-banner-copy">
+          <span class="rfs-badge b-warn"><span class="k">[!]</span> staged plan</span>
+          <strong id="plan-banner-title"></strong>
+          <span id="plan-banner-meta" class="mono mute"></span>
+        </div>
+        <div class="row">
+          <button id="plan-banner-review" class="rfs-btn rfs-btn-horizon rfs-btn-sm" type="button">Review plan</button>
+          <button id="plan-banner-dismiss" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button">Dismiss</button>
+        </div>
+      </div>
+
       <!-- Overview -->
       <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
         <div class="drive-grid" id="drive-grid"></div>
@@ -367,14 +380,18 @@
     </div>
   </dialog>
 
-  <!-- Tools / Explorer integration / MCP dialog -->
-  <dialog id="settings-dlg" class="rfs-dialog" closedby="any" aria-labelledby="set-h">
+  <!-- Tools / Explorer integration / MCP / Policy dialog -->
+  <dialog id="settings-dlg" class="rfs-dialog tools-dlg" closedby="any" aria-labelledby="set-h">
     <div class="rfs-dialog-bar" aria-hidden="true"></div>
-    <form class="rfs-dialog-body" method="dialog">
-      <span class="rfs-badge b-steel"><span class="k">[i]</span> tools &amp; integration</span>
-      <h2 class="rfs-dialog-title" id="set-h">System &amp; CLI tools</h2>
+    <div class="rfs-dialog-body tools-body">
+      <div class="row between">
+        <span class="rfs-badge b-steel"><span class="k">[i]</span> tools, mcp &amp; policy</span>
+        <button id="settings-close-x" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" aria-label="Close tools dialog" autofocus>Close</button>
+      </div>
+      <h2 class="rfs-dialog-title" id="set-h">System, MCP &amp; safety policy</h2>
+
       <div class="tool-block">
-        <div class="row between">
+        <div class="row between tool-row-nowrap">
           <div>
             <strong>Windows Explorer context menu</strong>
             <p class="mute" style="margin:0.2rem 0 0">Adds "Scan with disk-sift" when right-clicking drives or folders (per-user, no admin required).</p>
@@ -382,18 +399,116 @@
           <button id="shell-menu-toggle" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Checking...</button>
         </div>
       </div>
+
       <div class="tool-block">
-        <strong>Read-only MCP server (stdio)</strong>
-        <p class="mute" style="margin:0.2rem 0 0.5rem">Connect any Model Context Protocol client for fast read-only queries against your scan cache. Zero destructive tools are exposed.</p>
+        <div class="row between">
+          <strong>MCP server (stdio · non-destructive)</strong>
+          <span class="rfs-badge b-ok" id="mcp-caps-badge"><span class="k">[ok]</span> 22 tools · 5 prompts · 5 resources</span>
+        </div>
+        <p class="mute" style="margin:0.15rem 0 0.45rem">Connect any MCP client to inspect drives, run forensics, and stage cleanup plans that require your approval here. Zero destructive tools are exposed.</p>
         <div class="row between mcp-cmd-row">
-          <code class="mono" id="mcp-cmd-text">disk-sift-cli.exe mcp</code>
-          <button id="copy-mcp-btn" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Copy command</button>
+          <code class="mono mcp-path" id="mcp-cmd-text">disk-sift-cli.exe mcp</code>
+          <div class="row">
+            <button id="copy-mcp-btn" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Copy command</button>
+            <button id="copy-mcp-json-btn" class="rfs-btn rfs-btn-steel rfs-btn-sm" type="button">Copy MCP JSON</button>
+            <span id="mcp-copy-status" class="mute mono" role="status"></span>
+          </div>
+        </div>
+        <pre class="mcp-json-pre mono"><code id="mcp-json-code"></code></pre>
+      </div>
+
+      <div class="tool-block">
+        <div class="row between">
+          <strong>Staged cleanup plans</strong>
+          <button id="plans-refresh-btn" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button">Refresh</button>
+        </div>
+        <div id="tools-plans-list" class="tools-plans-list"></div>
+      </div>
+
+      <div class="tool-block">
+        <div class="row between">
+          <strong>Never-Touch safety policy</strong>
+          <span class="rfs-badge b-steel"><span class="k">[guard]</span> enforced in Rust</span>
+        </div>
+        <p class="mute" style="margin:0.1rem 0 0.4rem">Layered on top of OS protected-path guards. Blocks MCP plans and execution from touching pinned folders, protected extensions, or dirty Git repositories.</p>
+
+        <div class="policy-field">
+          <label for="policy-path-input">Protected folders &amp; files</label>
+          <div class="row">
+            <input id="policy-path-input" class="rfs-input" type="text" placeholder="C:\Projects\Important" autocomplete="off">
+            <button id="policy-add-path-btn" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Add</button>
+            <button id="policy-browse-btn" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button">Browse...</button>
+          </div>
+          <div id="policy-paths-list" class="policy-chips"></div>
+        </div>
+
+        <div class="policy-field">
+          <div class="row between">
+            <label for="policy-ext-input">Protected file extensions (comma-separated)</label>
+            <button id="policy-preset-secrets" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button">+ Secret defaults (.kdbx, .key, .pem, .env)</button>
+          </div>
+          <input id="policy-ext-input" class="rfs-input mono" type="text" placeholder="kdbx, key, pem, env, pfx" autocomplete="off">
+        </div>
+
+        <div class="row between policy-row-opts">
+          <label class="row policy-check-label" for="policy-git-check">
+            <input id="policy-git-check" type="checkbox" checked>
+            <span>Block deleting directories with uncommitted or unpushed Git work</span>
+          </label>
+          <div class="row">
+            <label for="policy-age-input" class="mute">Min age (days):</label>
+            <input id="policy-age-input" class="rfs-input mono policy-age" type="number" min="0" max="3650" placeholder="Off">
+          </div>
+        </div>
+
+        <div class="row between" style="margin-top:0.3rem">
+          <span id="policy-save-status" class="mute" role="status"></span>
+          <button id="policy-save-btn" class="rfs-btn rfs-btn-steel rfs-btn-sm" type="button">Save policy</button>
         </div>
       </div>
+
       <div class="rfs-dialog-actions">
-        <button class="rfs-btn rfs-btn-outline" value="close" autofocus>Close</button>
+        <button id="settings-close-btn" class="rfs-btn rfs-btn-outline" type="button">Close</button>
       </div>
-    </form>
+    </div>
+  </dialog>
+
+  <!-- Staged Cleanup Plan review & approval dialog -->
+  <dialog id="plan-dlg" class="rfs-dialog is-destructive plan-dlg" closedby="any" aria-labelledby="plan-h" aria-describedby="plan-p">
+    <div class="rfs-dialog-bar" aria-hidden="true"></div>
+    <div class="rfs-dialog-body plan-body">
+      <div class="row between">
+        <span id="plan-status-badge" class="rfs-badge b-warn"><span class="k">[!]</span> pending approval</span>
+        <span id="plan-time-meta" class="mono mute"></span>
+      </div>
+      <h2 class="rfs-dialog-title" id="plan-h">Review cleanup plan</h2>
+      <p class="rfs-dialog-copy mute" id="plan-p"></p>
+
+      <div id="plan-receipt-box" class="rfs-callout is-ok" hidden></div>
+
+      <div id="plan-sel-bar" class="row between plan-sel-bar">
+        <div class="row">
+          <button id="plan-sel-safe" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Select safe</button>
+          <button id="plan-sel-all" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button">Select all</button>
+          <button id="plan-sel-none" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button">Select none</button>
+        </div>
+        <span id="plan-sel-summary" class="mono mute">0 selected · 0 B</span>
+      </div>
+
+      <div id="plan-items-list" class="plan-items-list"></div>
+
+      <details id="plan-rejected-details" class="plan-rejected" hidden>
+        <summary id="plan-rejected-summary" class="mute"></summary>
+        <ul id="plan-rejected-list" class="plain-list mono"></ul>
+      </details>
+
+      <div class="rfs-dialog-actions">
+        <button id="plan-dismiss-btn" class="rfs-btn rfs-btn-ghost" type="button">Dismiss plan</button>
+        <span style="flex:1"></span>
+        <button id="plan-cancel-btn" class="rfs-btn rfs-btn-outline" type="button" autofocus>Cancel</button>
+        <button id="plan-exec-btn" class="rfs-btn rfs-btn-fault" type="button" disabled>Execute approved</button>
+      </div>
+    </div>
   </dialog>
 
   <dialog id="confirm" class="rfs-dialog is-destructive" closedby="any" aria-labelledby="confirm-h" aria-describedby="confirm-p">

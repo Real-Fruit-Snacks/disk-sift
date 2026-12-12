@@ -20,10 +20,11 @@ cargo build --release
 ```
 
 - **Local-first:** Runs on your machine with zero accounts, telemetry or network calls.
-- **Fast scanning, history and diffs:** Walks a fixed drive in parallel (~19 s warm for 2.1M files without admin), switches to direct NTFS `$MFT` reading when elevated, caches snapshots for instant reopen, and compares snapshots to show what grew.
-- **Search, breakdown, duplicates and apps:** Instant `Ctrl+K` drive-wide search, file-type breakdown, 2-stage SHA-256 duplicates, ranked cleanup rules (including WSL2, Docker, and model caches), desktop/Store/game libraries, CSV/JSON export, and a strictly read-only `disk-sift-cli mcp` stdio server.
-- **Nothing changes without asking:** Every removal names its exact target in a confirmation dialog. After uninstalling an app, disk-sift prompts before touching any leftover `AppData` folders.
-- **Similar to:** WinDirStat, WizTree or TreeSize for seeing what fills a drive, plus duplicate-file and unused-app suggestions.
+- **Fast scanning, history and anomalies:** Walks a fixed drive in parallel (~19 s warm for 2.1M files without admin), switches to direct NTFS `$MFT` reading when elevated, caches rolling snapshots, and tracks growth velocity, leaks and free-space runway.
+- **Forensics, search, duplicates and compression:** Instant `Ctrl+K` drive-wide search, file-type breakdown, smart canonical-ranked SHA-256 duplicates, Windows Restart Manager lock checks, Git dirty-repo guards, orphaned AppData detection, non-destructive NTFS LZX compression estimation, and desktop/Store/game library inventory.
+- **Two-key MCP server and safety policy:** `disk-sift-cli mcp` exposes 22 non-destructive tools, 5 guided prompts and 5 live `sift://` resources. Assistants can stage cleanup plans for human review inside `disk-sift`, constrained by hard-coded OS guards and your Never-Touch Policy—zero destructive MCP tools exist.
+- **Nothing changes without asking:** Every removal or compression names its exact target in a confirmation dialog. After uninstalling an app, disk-sift prompts before touching any leftover `AppData` folders.
+- **Similar to:** WinDirStat, WizTree or TreeSize for seeing what fills a drive, plus duplicate-file, unused-app, forensic and MCP-assisted cleanup workflows.
 - **Platforms:** Windows 10 and 11, x64, with the WebView2 runtime (included in Windows 11).
 
 ## Documentation
@@ -32,7 +33,7 @@ cargo build --release
 - [Usage, CLI and suggestion rules](docs/USAGE.md)
 - [Architecture and scanner design](docs/ARCHITECTURE.md)
 - [Development and testing](docs/DEVELOPMENT.md)
-- [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+- [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Issues](https://github.com/Real-Fruit-Snacks/disk-sift/issues)
 
 ## License
 
