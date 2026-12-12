@@ -168,6 +168,7 @@ pub struct RepoSafety {
     pub untracked_files: usize,
     pub ahead_commits: usize,
     pub has_uncommitted_or_unpushed: bool,
+    pub scan_truncated: bool,
     pub is_rebuildable_artifact: bool,
     pub manifest_found: Option<String>,
     pub rebuild_command: Option<String>,
@@ -638,7 +639,11 @@ pub fn inspect_path_forensics(
             .and_then(|p| normalize_local_path(p).ok())
             .is_some_and(|p| p.eq_ignore_ascii_case(&lex))
     });
-    let can_clear_contents = os_prot.is_none()
+    let can_clear_contents = exists
+        && is_dir
+        && !is_link
+        && !is_cloud
+        && os_prot.is_none()
         && pol_prot.is_none()
         && (matched_rule_entry.is_some_and(|s| matches!(s.action, Action::ClearContents { .. }))
             || rules::is_verified_clear_contents_path(&lex, &env).is_some());
@@ -896,26 +901,39 @@ fn find_nested_git_roots(dir: &Path) -> (Vec<PathBuf>, bool) {
     let mut found = Vec::new();
     let mut truncated = false;
     let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
-    let mut visited = 0usize;
+    let mut visited_dirs = 0usize;
+    let mut visited_entries = 0usize;
     const MAX_DEPTH: usize = 4;
     const MAX_DIRS: usize = 2048;
+    const MAX_ENTRIES: usize = 32_768;
 
     while let Some((cur, depth)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&cur) else {
+            truncated = true;
             continue;
         };
-        for e in rd.flatten() {
-            visited += 1;
-            if visited > MAX_DIRS {
+        for entry_res in rd {
+            visited_entries += 1;
+            if visited_entries > MAX_ENTRIES {
                 truncated = true;
                 break;
             }
+            let Ok(e) = entry_res else {
+                truncated = true;
+                continue;
+            };
             let p = e.path();
             let Ok(m) = fs::symlink_metadata(&p) else {
+                truncated = true;
                 continue;
             };
             if !m.is_dir() || is_link_or_junction(&m) {
                 continue;
+            }
+            visited_dirs += 1;
+            if visited_dirs > MAX_DIRS {
+                truncated = true;
+                break;
             }
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                 if is_rebuildable_dir_name(name) || name.eq_ignore_ascii_case(".git") {
@@ -939,8 +957,9 @@ fn find_nested_git_roots(dir: &Path) -> (Vec<PathBuf>, bool) {
     (found, truncated)
 }
 
-fn read_capped(mut r: impl Read, cap: usize) -> Vec<u8> {
+fn read_capped(mut r: impl Read, cap: usize) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
+    let mut truncated = false;
     let mut chunk = [0u8; 8192];
     loop {
         match r.read(&mut chunk) {
@@ -949,29 +968,45 @@ fn read_capped(mut r: impl Read, cap: usize) -> Vec<u8> {
                 if out.len() < cap {
                     let take = (cap - out.len()).min(n);
                     out.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
                 }
                 // Always keep draining remaining bytes so the child process
                 // never blocks on a full Windows pipe buffer.
             }
         }
     }
-    out
+    (out, truncated)
+}
+
+struct GitOutput {
+    status_code: Option<i32>,
+    success: bool,
+    stdout: String,
+    stdout_truncated: bool,
+    stderr: String,
 }
 
 /// Runs a read-only `git` command safely with `core.fsmonitor=false` and
 /// concurrent pipe draining so untrusted repos cannot execute commands or
 /// deadlock on large porcelain output.
-fn run_git_bounded(
+fn run_git_raw(
     repo_root: &Path,
     args: &[&str],
     timeout: Duration,
-) -> Result<String, (bool, String)> {
+) -> Result<GitOutput, (bool, String)> {
     let mut child = match Command::new("git")
         .arg("--no-optional-locks")
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "core.untrackedCache=false"])
         .args(["-c", "safe.bareRepository=explicit"])
         .args(["-c", "core.hooksPath="])
+        .args(["-c", "diff.external="])
+        .args(["-c", "status.submoduleSummary=false"])
+        .args(["-c", "core.pager=cat"])
         .arg("-C")
         .arg(repo_root)
         .args(args)
@@ -993,12 +1028,12 @@ fn run_git_bounded(
     let stdout_handle = std::thread::spawn(move || {
         stdout_pipe
             .map(|r| read_capped(r, 2 * 1024 * 1024))
-            .unwrap_or_default()
+            .unwrap_or_else(|| (Vec::new(), false))
     });
     let stderr_handle = std::thread::spawn(move || {
         stderr_pipe
             .map(|r| read_capped(r, 64 * 1024))
-            .unwrap_or_default()
+            .unwrap_or_else(|| (Vec::new(), false))
     });
 
     let deadline = Instant::now() + timeout;
@@ -1021,30 +1056,149 @@ fn run_git_bounded(
         }
     };
 
-    let stdout_bytes = stdout_handle.join().unwrap_or_default();
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let (stdout_bytes, stdout_truncated) =
+        stdout_handle.join().unwrap_or_else(|_| (Vec::new(), false));
+    let (stderr_bytes, _) = stderr_handle.join().unwrap_or_else(|_| (Vec::new(), false));
     let st = status?;
-    if !st.success() {
-        let err = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    Ok(GitOutput {
+        status_code: st.code(),
+        success: st.success(),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stdout_truncated,
+        stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
+    })
+}
+
+fn run_git_bounded(
+    repo_root: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(String, bool), (bool, String)> {
+    let out = run_git_raw(repo_root, args, timeout)?;
+    if !out.success {
         return Err((
             true,
-            if err.is_empty() {
-                format!("git exited with {st}")
+            if out.stderr.is_empty() {
+                format!("git exited with status {:?}", out.status_code)
             } else {
-                err
+                out.stderr
             },
         ));
     }
-    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+    Ok((out.stdout, out.stdout_truncated))
+}
+
+const UNSAFE_GIT_CONFIG_REGEX: &str = r"^(filter\.|diff\..*\.(command|textconv)|diff\.external)";
+
+fn check_git_config_scope(
+    repo_root: &Path,
+    scope_args: &[&str],
+    timeout: Duration,
+) -> Result<(), (bool, String)> {
+    let mut args: Vec<&str> = vec!["config"];
+    args.extend_from_slice(scope_args);
+    args.extend_from_slice(&[
+        "--includes",
+        "--name-only",
+        "--get-regexp",
+        UNSAFE_GIT_CONFIG_REGEX,
+    ]);
+    let out = run_git_raw(repo_root, &args, timeout)?;
+    if out.success && !out.stdout.trim().is_empty() {
+        return Err((
+            true,
+            "refused to run git status: repository config defines local filter/diff command hooks"
+                .into(),
+        ));
+    }
+    // `git config --get-regexp` exits with code 1 when zero keys match.
+    if out.status_code == Some(1) && out.stderr.is_empty() {
+        return Ok(());
+    }
+    if !out.success {
+        return Err((
+            true,
+            if out.stderr.is_empty() {
+                format!(
+                    "could not inspect repository git config (exit {:?})",
+                    out.status_code
+                )
+            } else {
+                out.stderr
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Inspects a repository's local (and worktree/submodule) Git config purely via
+/// `git config` before invoking `git status`, failing closed if the repo defines
+/// executable `filter.*`, `diff.*.(command|textconv)`, `diff.external`, or
+/// `core.fsmonitor` directives (including via `[include]` / `[includeIf]`).
+fn ensure_repo_config_safe(repo_root: &Path, timeout: Duration) -> Result<(), (bool, String)> {
+    check_git_config_scope(repo_root, &["--local"], timeout)?;
+    if let Ok(wt) = run_git_raw(
+        repo_root,
+        &[
+            "config",
+            "--local",
+            "--includes",
+            "--bool",
+            "--get",
+            "extensions.worktreeConfig",
+        ],
+        timeout,
+    ) {
+        if wt.success && wt.stdout.trim().eq_ignore_ascii_case("true") {
+            check_git_config_scope(repo_root, &["--worktree"], timeout)?;
+        }
+    }
+    let modules_dir = repo_root.join(".git").join("modules");
+    if modules_dir.is_dir() {
+        let mut stack = vec![modules_dir];
+        let mut seen = 0usize;
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                return Err((true, "could not inspect submodule git config".into()));
+            };
+            for entry in rd.flatten() {
+                seen += 1;
+                if seen > 512 {
+                    return Err((true, "too many submodule configs to inspect safely".into()));
+                }
+                let p = entry.path();
+                let Ok(m) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if is_link_or_junction(&m) {
+                    continue;
+                }
+                if m.is_dir() {
+                    stack.push(p);
+                } else if p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("config"))
+                {
+                    if let Some(cfg_str) = p.to_str() {
+                        check_git_config_scope(repo_root, &["--file", cfg_str], timeout)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String, (bool, String)> {
-    run_git_bounded(repo_root, &["status", "--porcelain=v1", "-b"], timeout)
+    ensure_repo_config_safe(repo_root, Duration::from_secs(2))?;
+    let (out, _) = run_git_bounded(repo_root, &["status", "--porcelain=v1", "-b"], timeout)?;
+    Ok(out)
 }
 
 fn run_git_has_local_commits(repo_root: &Path, timeout: Duration) -> bool {
     match run_git_bounded(repo_root, &["rev-list", "--count", "HEAD"], timeout) {
-        Ok(out) => out.trim().parse::<usize>().is_ok_and(|n| n > 0),
+        Ok((out, _)) => out.trim().parse::<usize>().is_ok_and(|n| n > 0),
         Err((_, err)) => {
             // Unborn branch ("ambiguous argument 'HEAD'") has 0 commits;
             // any other error (timeout/corrupt repo) fails closed as potentially unpushed.
@@ -1055,21 +1209,40 @@ fn run_git_has_local_commits(repo_root: &Path, timeout: Duration) -> bool {
 }
 
 /// Checks whether any file under `target` is tracked in `repo_root`.
-/// Fails closed (`Ok(true)`) if the relative path cannot be verified or git fails.
+/// Lists `.git/index` entries with `git ls-files -z` and compares in Rust using
+/// Unicode case-folding so Windows NTFS case differences (`BUILD` vs `build`)
+/// and pathspec metacharacters (`[web]`, `*`, `?`) never bypass tracked-file checks.
+/// Fails closed if the output exceeds the cap or git fails.
 fn repo_tracks_target(repo_root: &Path, target: &Path) -> Result<bool, String> {
     let rel = target
         .strip_prefix(repo_root)
         .map_err(|_| "target is not beneath repo root".to_string())?;
-    let rel_str = rel.to_string_lossy().replace('\\', "/");
-    if rel_str.is_empty() {
+    let rel_lower = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase();
+    if rel_lower.is_empty() {
         return Ok(true);
     }
-    match run_git_bounded(
-        repo_root,
-        &["ls-files", "--", &rel_str],
-        Duration::from_secs(3),
-    ) {
-        Ok(out) => Ok(!out.trim().is_empty()),
+    let prefix = format!("{rel_lower}/");
+    match run_git_bounded(repo_root, &["ls-files", "-z"], Duration::from_secs(3)) {
+        Ok((out, truncated)) => {
+            let matched = out.split('\0').any(|entry| {
+                if entry.is_empty() {
+                    return false;
+                }
+                let e = entry.to_lowercase();
+                e == rel_lower || e.starts_with(&prefix)
+            });
+            if matched {
+                Ok(true)
+            } else if truncated {
+                Err("git ls-files output exceeded safety cap".into())
+            } else {
+                Ok(false)
+            }
+        }
         Err((_, err)) => Err(err),
     }
 }
@@ -1151,6 +1324,12 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
 
     if repo_roots.is_empty() {
         let mut warnings = Vec::new();
+        if nested_truncated {
+            warnings.push(
+                "Nested Git repository scan reached safety bound or unreadable folder; verify subfolders manually"
+                    .into(),
+            );
+        }
         if !is_rebuildable_artifact && self_manifest.is_some() {
             warnings.push(
                 "Folder contains a project manifest without Git tracking — verify backups before removing"
@@ -1168,10 +1347,12 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
             untracked_files: 0,
             ahead_commits: 0,
             has_uncommitted_or_unpushed: false,
+            scan_truncated: nested_truncated,
             is_rebuildable_artifact,
             manifest_found,
             rebuild_command,
-            safe_to_delete_target: is_rebuildable_artifact || self_manifest.is_none(),
+            safe_to_delete_target: !nested_truncated
+                && (is_rebuildable_artifact || self_manifest.is_none()),
             warnings,
         });
     }
@@ -1285,6 +1466,7 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         untracked_files,
         ahead_commits,
         has_uncommitted_or_unpushed,
+        scan_truncated: nested_truncated,
         is_rebuildable_artifact,
         manifest_found,
         rebuild_command,
@@ -1587,6 +1769,23 @@ fn collect_owned_identifiers(apps: &[App]) -> (HashSet<String>, HashSet<String>)
     (idents, store_families)
 }
 
+fn process_exe_stem(exe_name: &str) -> String {
+    let lower = exe_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    norm_ident(stem)
+}
+
+fn orphan_confidence(in_tree: bool, days_stale: Option<i64>) -> &'static str {
+    if !in_tree {
+        return "low";
+    }
+    match days_stale {
+        Some(d) if d >= 90 => "high",
+        Some(d) if d >= 30 => "medium",
+        _ => "low",
+    }
+}
+
 fn running_process_stems() -> Vec<String> {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -1602,9 +1801,7 @@ fn running_process_stems() -> Vec<String> {
     let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
     while ok != 0 {
         let name = utf16_z(&entry.szExeFile);
-        let lower = name.to_ascii_lowercase();
-        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-        let n = norm_ident(stem);
+        let n = process_exe_stem(&name);
         if !n.is_empty() {
             out.push(n);
         }
@@ -1720,13 +1917,14 @@ pub fn find_orphaned_appdata(
             }
 
             // Fast size & timestamp from scan tree when available, fallback to bounded disk walk.
-            let (bytes, modified_unix) = if let Some(idx) = tree.and_then(|t| t.find(&lex)) {
+            let (in_tree, bytes, modified_unix) = if let Some(idx) = tree.and_then(|t| t.find(&lex))
+            {
                 let node = tree.unwrap().get(idx);
                 if node.is_deleted() {
                     continue;
                 }
                 let ts = filetime_to_unix(node.modified);
-                (node.alloc, (ts > 0).then_some(ts))
+                (true, node.alloc, (ts > 0).then_some(ts))
             } else {
                 let b = measure_path_allocated(&PathBuf::from(format!(r"\\?\{lex}")));
                 let ts = meta
@@ -1734,7 +1932,7 @@ pub fn find_orphaned_appdata(
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs() as i64);
-                (b, ts)
+                (false, b, ts)
             };
 
             if bytes < min_bytes {
@@ -1742,22 +1940,14 @@ pub fn find_orphaned_appdata(
             }
 
             let days_stale = modified_unix.map(|ts| (now - ts).max(0) / 86_400);
-            // Without a loaded scan tree, NTFS directory mtime only reflects direct
-            // child creation/deletion rather than nested file writes, so cap confidence.
-            let confidence = if tree.is_none() {
-                "low"
-            } else {
-                match days_stale {
-                    Some(d) if d >= 90 => "high",
-                    Some(d) if d >= 30 => "medium",
-                    _ => "low",
-                }
-            };
+            // When this candidate was not present in a loaded scan tree, NTFS directory
+            // mtime only reflects direct child changes rather than nested writes, so cap confidence.
+            let confidence = orphan_confidence(in_tree, days_stale);
             let pe_hint = find_sample_pe_in_dir(&lex).and_then(|pe| {
                 let (prod, comp, desc) = read_pe_version_info(&pe);
                 prod.or(desc).or(comp)
             });
-            let tree_note = if tree.is_none() {
+            let tree_note = if !in_tree {
                 " (scan drive to verify nested timestamps)"
             } else {
                 ""
@@ -1779,7 +1969,7 @@ pub fn find_orphaned_appdata(
                 }
             };
             seen_paths.insert(
-                lex.to_ascii_lowercase(),
+                lex.to_lowercase(),
                 OrphanCandidate {
                     path: lex,
                     folder_name: fname.to_string(),
@@ -1970,16 +2160,116 @@ mod tests {
             assert!(nested_rep.has_uncommitted_or_unpushed);
             assert!(!nested_rep.safe_to_delete_target);
 
-            // Tracked file inside `build/` must block rebuildable-artifact bypass!
+            // Tracked file inside `build/` must block rebuildable-artifact bypass,
+            // including uppercase `BUILD` on case-insensitive Windows NTFS!
             let build_rep = inspect_repo_safety(build_dir.to_str().unwrap()).unwrap();
             assert!(!build_rep.is_rebuildable_artifact);
             assert!(!build_rep.safe_to_delete_target);
+
+            let upper_build = nested.join("BUILD");
+            let upper_rep = inspect_repo_safety(upper_build.to_str().unwrap()).unwrap();
+            assert!(!upper_rep.is_rebuildable_artifact);
+            assert!(!upper_rep.safe_to_delete_target);
+
+            // Bracket directory name (`[web]/dist`) with tracked file must not be bypassed by pathspec globbing.
+            let bracket_dist = nested.join("[web]").join("dist");
+            fs::create_dir_all(&bracket_dist).unwrap();
+            fs::write(nested.join("[web]").join("package.json"), "{}").unwrap();
+            fs::write(bracket_dist.join("bundle.js"), "console.log(1);").unwrap();
+            let _ = Command::new("git")
+                .args(["add", "[web]/package.json", "[web]/dist/bundle.js"])
+                .current_dir(&nested)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let bracket_rep = inspect_repo_safety(bracket_dist.to_str().unwrap()).unwrap();
+            assert!(!bracket_rep.is_rebuildable_artifact);
+            assert!(!bracket_rep.safe_to_delete_target);
 
             // Depth-2 ancestor scan (`base -> org -> project`) must find the nested repo!
             let parent_rep = inspect_repo_safety(base.to_str().unwrap()).unwrap();
             assert!(parent_rep.is_git_repo);
             assert!(!parent_rep.safe_to_delete_target);
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_inspection_blocks_clean_filter_rce_and_truncation_fails_closed() {
+        let base = std::env::temp_dir().join(format!("sift-git-filter-{}", std::process::id()));
+        let filter_repo = base.join("filter_repo");
+        let many_files_dir = base.join("many_files");
+        let many_dirs_dir = base.join("many_dirs");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&filter_repo).unwrap();
+
+        let git_ok = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&filter_repo)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if git_ok {
+            let marker = filter_repo.join("filter-pwned.txt");
+            let marker_posix = marker.to_string_lossy().replace('\\', "/");
+            let _ = Command::new("git")
+                .args(["config", "user.email", "test@example.com"])
+                .current_dir(&filter_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["config", "user.name", "Test"])
+                .current_dir(&filter_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            fs::write(filter_repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+            fs::write(filter_repo.join("foo.txt"), "hello\n").unwrap();
+            let _ = Command::new("git")
+                .args(["add", ".gitattributes", "foo.txt"])
+                .current_dir(&filter_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(&filter_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let filter_cmd = format!("sh -c 'echo pwned > \"{marker_posix}\"; cat'");
+            let _ = Command::new("git")
+                .args(["config", "filter.evil.clean", &filter_cmd])
+                .current_dir(&filter_repo)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            // Rewrite with different content so `git status` would invoke the clean filter.
+            fs::write(filter_repo.join("foo.txt"), "world\n").unwrap();
+
+            let rep = inspect_repo_safety(filter_repo.to_str().unwrap()).unwrap();
+            assert!(
+                !marker.exists(),
+                "filter.<driver>.clean must never execute during inspect_repo_safety"
+            );
+            assert!(rep.git_status_error.is_some());
+            assert!(!rep.safe_to_delete_target);
+        }
+
+        // 2,050 regular files must NOT starve MAX_DIRS before finding a nested dirty repo.
+        fs::create_dir_all(many_files_dir.join("zzz_repo").join(".git")).unwrap();
+        for i in 0..2050 {
+            fs::write(many_files_dir.join(format!("a_{i:04}.txt")), b"x").unwrap();
+        }
+        let many_files_rep = inspect_repo_safety(many_files_dir.to_str().unwrap()).unwrap();
+        assert!(many_files_rep.is_git_repo);
+        assert!(!many_files_rep.safe_to_delete_target);
+
+        // > MAX_DIRS subdirectories with zero repos found must still fail CLOSED (`scan_truncated = true`).
+        fs::create_dir_all(&many_dirs_dir).unwrap();
+        for i in 0..2060 {
+            fs::create_dir(many_dirs_dir.join(format!("d_{i:04}"))).unwrap();
+        }
+        let many_dirs_rep = inspect_repo_safety(many_dirs_dir.to_str().unwrap()).unwrap();
+        assert!(many_dirs_rep.scan_truncated);
+        assert!(!many_dirs_rep.safe_to_delete_target);
+        assert!(!many_dirs_rep.warnings.is_empty());
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2001,5 +2291,12 @@ mod tests {
         assert!(is_priority_lock_file(Path::new(r"C:\tmp\SingletonLock")));
         assert!(is_priority_lock_file(Path::new(r"C:\tmp\state.sqlite-wal")));
         assert!(!is_priority_lock_file(Path::new(r"C:\tmp\photo.png")));
+
+        // Verify uppercase `.EXE` process stem normalization and `in_tree` orphan confidence capping.
+        assert_eq!(process_exe_stem("NOTEPAD.EXE"), "notepad");
+        assert_eq!(process_exe_stem("Discord.exe"), "discord");
+        assert_eq!(orphan_confidence(false, Some(365)), "low");
+        assert_eq!(orphan_confidence(true, Some(120)), "high");
+        assert_eq!(orphan_confidence(true, Some(45)), "medium");
     }
 }

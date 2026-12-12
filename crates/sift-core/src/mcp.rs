@@ -1243,7 +1243,9 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                 norm.as_deref()
                     .and_then(|lex| forensics::inspect_repo_safety(lex).ok())
                     .filter(|r| {
-                        r.is_git_repo && !r.is_rebuildable_artifact && !r.safe_to_delete_target
+                        (r.is_git_repo || r.scan_truncated)
+                            && !r.is_rebuildable_artifact
+                            && !r.safe_to_delete_target
                     })
                     .map(|r| format!("dirty/unverified Git repo: {}", r.warnings.join("; ")))
             } else {
@@ -1253,10 +1255,14 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                 .as_deref()
                 .and_then(|lex| rules::is_verified_clear_contents_path(lex, &Env::from_process()))
                 .is_some();
+            let is_real_dir = meta.as_ref().is_some_and(|m| m.is_dir()) && !is_link && !is_cloud;
             let allowed_recycle =
                 exists && os_reason.is_none() && pol_reason.is_none() && git_repo_reason.is_none();
-            let allowed_clear_contents =
-                exists && is_verified_clear && os_reason.is_none() && pol_reason.is_none();
+            let allowed_clear_contents = exists
+                && is_real_dir
+                && is_verified_clear
+                && os_reason.is_none()
+                && pol_reason.is_none();
             let allowed_compress = exists
                 && is_ntfs
                 && !is_link
@@ -2010,5 +2016,59 @@ mod tests {
         assert_eq!(parsed_missing["exists"], false);
         assert_eq!(parsed_missing["allowed_recycle"], false);
         assert_eq!(parsed_missing["allowed_compress_lzx"], false);
+
+        // disk_health_report with a non-matching root must NOT reuse an unrelated session scan tree.
+        let mut isolated = Session::new();
+        isolated.scan = Some((
+            ScanResult {
+                root: r"C:\FakeScanA".into(),
+                tree: crate::tree::Tree {
+                    nodes: vec![crate::tree::Node {
+                        name: r"C:\FakeScanA".into(),
+                        parent: crate::tree::NO_PARENT,
+                        first_child: 0,
+                        child_count: 0,
+                        size: 4096,
+                        alloc: 4096,
+                        files: 1,
+                        modified: 0,
+                        accessed: 0,
+                        flags: crate::tree::FLAG_DIR,
+                    }],
+                },
+                files: 1,
+                dirs: 1,
+                denied: 0,
+                elapsed_ms: 1,
+                threads: 1,
+                cancelled: false,
+                method: crate::ScanMethod::Walk,
+            },
+            1_700_000_000,
+        ));
+        let health_other = handle_message(
+            &mut isolated,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {
+                    "name": "disk_health_report",
+                    "arguments": { "root": "Z:\\UnscannedRoot999" }
+                }
+            }),
+        )
+        .unwrap();
+        let parsed_health: Value = serde_json::from_str(
+            health_other["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed_health["scan_root"], "Z:\\UnscannedRoot999");
+        assert!(
+            parsed_health["breakdown"].is_null(),
+            "disk_health_report must not attach FakeScanA tree to Z:\\UnscannedRoot999"
+        );
     }
 }

@@ -1126,12 +1126,18 @@ pub fn compress_lzx(path: &str) -> Outcome {
             }
         }
         if !has_reparse_or_cloud {
+            // Try fast recursive `/s` without `/i` first. If every file succeeds,
+            // return immediately; if any file is locked or inaccessible, fall
+            // through to the per-directory/per-file loop so unlocked siblings are
+            // still compressed and locked files are accurately counted as skipped.
             let res = std::process::Command::new(&compact)
                 .current_dir(&lex)
-                .args(["/c", "/s", "/i", "/q", "/exe:lzx"])
+                .args(["/c", "/s", "/q", "/exe:lzx"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
-            return finalize_compact_outcome(&lex, p, before, res);
+            if res.as_ref().is_ok_and(|o| o.status.success()) {
+                return finalize_compact_outcome(&lex, p, before, res);
+            }
         }
         if scanned > MAX_SCAN {
             return Outcome {
@@ -1145,10 +1151,15 @@ pub fn compress_lzx(path: &str) -> Outcome {
         let mut attempted = 0u64;
         let mut succeeded = 0u64;
         let compress_batch = |dir: &Path, batch: &[std::ffi::OsString]| -> (u64, u64) {
+            // Omit `/i` so `compact.exe` returns a non-zero exit code on locked or
+            // inaccessible files, allowing accurate per-file fallback and failure reporting.
             let ok = std::process::Command::new(&compact)
                 .current_dir(dir)
-                .args(["/c", "/i", "/q", "/exe:lzx"])
+                .args(["/c", "/q", "/exe:lzx"])
                 .args(batch)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .is_ok_and(|s| s.success());
@@ -1160,8 +1171,11 @@ pub fn compress_lzx(path: &str) -> Outcome {
             for item in batch {
                 let single_ok = std::process::Command::new(&compact)
                     .current_dir(dir)
-                    .args(["/c", "/i", "/q", "/exe:lzx"])
+                    .args(["/c", "/q", "/exe:lzx"])
                     .arg(item)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
                     .creation_flags(CREATE_NO_WINDOW)
                     .status()
                     .is_ok_and(|s| s.success());
@@ -1260,7 +1274,7 @@ pub fn compress_lzx(path: &str) -> Outcome {
     }
     let res = std::process::Command::new(&compact)
         .current_dir(parent)
-        .args(["/c", "/i", "/q", "/exe:lzx"])
+        .args(["/c", "/q", "/exe:lzx"])
         .arg(name)
         .creation_flags(CREATE_NO_WINDOW)
         .output();
@@ -1421,5 +1435,34 @@ mod tests {
             "C:\\Users\\Caf\u{00E9}\\doc.txt",
             "C:\\Users\\CAF\u{00C9}"
         ));
+    }
+
+    #[test]
+    fn compress_lzx_reports_failure_when_all_files_are_exclusively_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!("sift-lzx-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let locked = base.join("locked.txt");
+        let data = "compressible payload line for locked lzx test\n".repeat(1024);
+        std::fs::write(&locked, data.as_bytes()).unwrap();
+
+        let _guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+
+        let dir_out = compress_lzx(base.to_str().unwrap());
+        assert!(!dir_out.ok, "expected failure when only file is locked");
+        assert_eq!(dir_out.skipped, 1);
+
+        let file_out = compress_lzx(locked.to_str().unwrap());
+        assert!(!file_out.ok, "expected single-file failure on locked file");
+
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

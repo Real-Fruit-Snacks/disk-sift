@@ -419,6 +419,20 @@ pub fn stage_plan_in(
                     );
                     continue;
                 };
+                let ext = format!(r"\\?\{lex}");
+                let Ok(meta) = fs::symlink_metadata(&ext) else {
+                    push_reject(lex, "target cache folder does not exist on disk".into());
+                    continue;
+                };
+                let (is_link, is_cloud) = is_link_or_cloud(&meta);
+                if !meta.is_dir() || is_link || is_cloud {
+                    push_reject(
+                        lex,
+                        "ClearContents target must be a real local directory (not a file, link, or cloud placeholder)"
+                            .into(),
+                    );
+                    continue;
+                }
                 let mut warnings = Vec::new();
                 let locks = forensics::find_locking_processes(&lex);
                 if !locks.is_empty() {
@@ -500,7 +514,7 @@ pub fn stage_plan_in(
                 }
                 if meta.is_dir() && !is_link {
                     if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
-                        if repo.is_git_repo
+                        if (repo.is_git_repo || repo.scan_truncated)
                             && !repo.is_rebuildable_artifact
                             && !repo.safe_to_delete_target
                         {
@@ -634,9 +648,9 @@ pub fn stage_plan_in(
                     .iter()
                     .find(|a| !app_id.is_empty() && a.id == *app_id)
                     .or_else(|| {
-                        let q = app_name.trim().to_ascii_lowercase();
+                        let q = app_name.trim().to_lowercase();
                         (!q.is_empty())
-                            .then(|| apps.iter().find(|a| a.name.to_ascii_lowercase() == q))
+                            .then(|| apps.iter().find(|a| a.name.to_lowercase() == q))
                             .flatten()
                     });
                 let Some(app) = matched else {
@@ -859,6 +873,19 @@ pub fn reverify_plan_for_display(
                             } else {
                                 estimate_path_bytes(&lex, tree)
                             };
+                            if policy.protect_dirty_git_repos && meta.is_dir() && !is_link {
+                                if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
+                                    if (repo.is_git_repo || repo.scan_truncated)
+                                        && !repo.is_rebuildable_artifact
+                                        && !repo.safe_to_delete_target
+                                    {
+                                        push_warn(
+                                            "Blocked by user policy: dirty or unverified Git repository"
+                                                .into(),
+                                        );
+                                    }
+                                }
+                            }
                         } else {
                             item.estimated_bytes = 0;
                         }
@@ -882,13 +909,20 @@ pub fn reverify_plan_for_display(
                 if is_pending {
                     match normalize_local_path(path) {
                         Ok(lex) => {
+                            let max_possible = estimate_path_bytes(&lex, tree);
+                            if item.estimated_bytes > max_possible {
+                                item.estimated_bytes = max_possible;
+                            }
                             if let Some(why) = protected_reason(&lex) {
                                 push_warn(format!("Blocked by OS guard: {why}"));
                             } else if let Some(why) = policy.policy_reason(&lex, tree, false) {
                                 push_warn(format!("Blocked by user policy: {why}"));
                             }
                         }
-                        Err(why) => push_warn(format!("Invalid target path: {why}")),
+                        Err(why) => {
+                            item.estimated_bytes = 0;
+                            push_warn(format!("Invalid target path: {why}"));
+                        }
                     }
                 }
             }
@@ -898,7 +932,7 @@ pub fn reverify_plan_for_display(
                     if is_pending {
                         item.estimated_bytes = app.size;
                     }
-                    if !app.name.eq_ignore_ascii_case(app_name) {
+                    if app.name.to_lowercase() != app_name.to_lowercase() {
                         push_warn(format!(
                             "App name mismatch: app_id belongs to \"{}\" (plan claimed \"{}\"); execution will be blocked",
                             app.name, app_name

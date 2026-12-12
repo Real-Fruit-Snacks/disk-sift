@@ -411,17 +411,32 @@ impl Policy {
     }
 
     /// Checks whether an installed app uninstall is blocked by user policy
-    /// (for example when `policy.json` is fail-closed or the app's install
-    /// folder overlaps a user-protected path).
-    pub fn check_app_uninstall(&self, app: &App, tree: Option<&Tree>) -> Option<String> {
+    /// (fail-closed `policy.json` or an install folder overlapping a user-protected
+    /// path). Intentionally skips recursive extension scans so bundled CA `.pem`
+    /// files or malformed registry `InstallLocation` strings do not block uninstalls.
+    pub fn check_app_uninstall(&self, app: &App, _tree: Option<&Tree>) -> Option<String> {
         if let Some(ref err) = self.load_error {
             return Some(format!(
                 "user policy failed to load (fail-closed; fix or re-save in Tools): {err}"
             ));
         }
-        if let Some(ref loc) = app.install_location {
-            if let Some(why) = self.policy_reason(loc, tree, false) {
-                return Some(why);
+        if self.protected_paths.is_empty() {
+            return None;
+        }
+        let loc = app.install_location.as_deref()?;
+        let Ok(lex) = normalize_local_path(loc) else {
+            return None;
+        };
+        if let Some(why) = self.match_protected_path(&lex) {
+            return Some(why);
+        }
+        for open_link in [true, false] {
+            if let Some(raw_final) = resolve_final_dos_path(&lex, open_link) {
+                if let Ok(norm) = normalize_local_path(&raw_final) {
+                    if let Some(why) = self.match_protected_path(&norm) {
+                        return Some(why);
+                    }
+                }
             }
         }
         None
@@ -666,6 +681,72 @@ mod tests {
         assert!(pol_uni
             .policy_reason(sub.join("secret.kdbx").to_str().unwrap(), None, false)
             .is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_app_uninstall_skips_extension_scan_and_check_dir_min_age_catches_nested_file() {
+        let base = std::env::temp_dir().join(format!("sift-pol-app-age-{}", std::process::id()));
+        let app_dir = base.join("PythonApp");
+        let nested_dir = base.join("AgeDir").join("deep");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&nested_dir).unwrap();
+        fs::write(app_dir.join("cacert.pem"), b"cert").unwrap();
+        fs::write(nested_dir.join("fresh.txt"), b"new").unwrap();
+
+        let app = App {
+            id: "py-1".into(),
+            name: "Python Tool".into(),
+            publisher: "Org".into(),
+            version: "1.0".into(),
+            size: 1024,
+            size_measured: true,
+            installed: None,
+            install_location: Some(app_dir.to_string_lossy().into_owned()),
+            uninstall: Some(r"C:\uninstall.exe".into()),
+            quiet_uninstall: None,
+            icon: None,
+            icon_index: 0,
+            per_user: false,
+            store: false,
+            package_full_name: None,
+            source: "Desktop",
+            is_game: false,
+            last_used: None,
+            last_used_source: None,
+            launch_count: None,
+        };
+
+        // Protected `.pem` extension must NOT block uninstalling an app that bundles CA certs.
+        let pol_ext = Policy {
+            protected_extensions: vec!["pem".into()],
+            ..Policy::default()
+        }
+        .sanitize()
+        .unwrap();
+        assert!(pol_ext.check_app_uninstall(&app, None).is_none());
+
+        // Protected path MUST block uninstalling the app.
+        let pol_path = Policy {
+            protected_paths: vec![app_dir.to_string_lossy().into_owned()],
+            ..Policy::default()
+        }
+        .sanitize()
+        .unwrap();
+        assert!(pol_path.check_app_uninstall(&app, None).is_some());
+
+        // `check_dir_min_age` catches nested fresh files directly even if top-level dir mtime wasn't checked.
+        let pol_age = Policy {
+            min_age_days: Some(30),
+            ..Policy::default()
+        }
+        .sanitize()
+        .unwrap();
+        let age_root = normalize_local_path(base.join("AgeDir").to_str().unwrap()).unwrap();
+        let cutoff = now_unix().saturating_sub(30 * 86_400);
+        assert!(pol_age.check_dir_min_age(&age_root, cutoff, 30).is_some());
 
         let _ = fs::remove_dir_all(&base);
     }

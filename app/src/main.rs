@@ -949,6 +949,28 @@ fn validate_action_with_policy(
             if let Some(why) = policy_err {
                 return Err(format!("blocked by user policy: {why}"));
             }
+            if pol.protect_dirty_git_repos {
+                if let Ok(lex) = actions::normalize_local_path(path) {
+                    if let Ok(meta) = std::fs::symlink_metadata(format!(r"\\?\{lex}")) {
+                        use std::os::windows::fs::FileTypeExt;
+                        let is_link =
+                            meta.file_type().is_symlink_dir() || meta.file_type().is_symlink_file();
+                        if meta.is_dir() && !is_link {
+                            if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
+                                if (repo.is_git_repo || repo.scan_truncated)
+                                    && !repo.is_rebuildable_artifact
+                                    && !repo.safe_to_delete_target
+                                {
+                                    return Err(
+                                        "blocked by user policy: dirty or unverified Git repo"
+                                            .into(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let in_leftovers = state.allowed_leftovers.read().unwrap().contains(&key);
             if !in_scan && !in_leftovers {
                 return Err("path is not a recognized scan target or app leftover".into());
@@ -1306,10 +1328,23 @@ async fn pick_policy_folder() -> Result<Option<String>, String> {
 async fn list_cleanup_plans(handle: tauri::AppHandle) -> Result<Vec<CleanupPlan>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
-        let apps = state.apps.read().unwrap().clone();
+        let mut list = plans::list_plans();
+        let has_uninstall = list.iter().any(|p| {
+            p.items
+                .iter()
+                .any(|it| matches!(it.action, PlanAction::Uninstall { .. }))
+        });
+        let apps = {
+            let cur = state.apps.read().unwrap().clone();
+            if cur.is_empty() && has_uninstall {
+                let scan_guard = state.scan.read().unwrap();
+                load_apps(scan_guard.as_ref().map(|d| &d.result.tree))
+            } else {
+                cur
+            }
+        };
         let pol = policy::load();
         let env = Env::from_process();
-        let mut list = plans::list_plans();
         let scan_guard = state.scan.read().unwrap();
         let tree = scan_guard.as_ref().map(|d| &d.result.tree);
         for plan in &mut list {
@@ -1386,7 +1421,7 @@ fn validate_plan_item_execution(
                 .iter()
                 .find(|a| a.id == *app_id)
                 .ok_or_else(|| "app not found; reload the app list".to_string())?;
-            if !app_name.is_empty() && !app.name.eq_ignore_ascii_case(app_name) {
+            if app.name.to_lowercase() != app_name.to_lowercase() {
                 return Err(format!(
                     "tampered plan rejected: app_id belongs to \"{}\" instead of \"{}\"",
                     app.name, app_name
@@ -1427,7 +1462,7 @@ fn validate_plan_item_execution(
                 if let Ok(meta) = std::fs::symlink_metadata(format!(r"\\?\{lex}")) {
                     if meta.is_dir() {
                         if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
-                            if repo.is_git_repo
+                            if (repo.is_git_repo || repo.scan_truncated)
                                 && !repo.is_rebuildable_artifact
                                 && !repo.safe_to_delete_target
                             {
@@ -2525,7 +2560,7 @@ mod tests {
             &env,
         )
         .is_err());
-        // Tampered Uninstall where app_name disagrees with installed App must fail!
+        // Tampered Uninstall where app_name disagrees or is empty must fail!
         assert!(validate_plan_item_execution(
             &PlanAction::Uninstall {
                 app_id: "vpn-1".into(),
@@ -2533,11 +2568,58 @@ mod tests {
             },
             None,
             &allowed_clear,
-            &[sample_app],
+            std::slice::from_ref(&sample_app),
             &pol,
             &env,
         )
         .is_err());
+        assert!(validate_plan_item_execution(
+            &PlanAction::Uninstall {
+                app_id: "vpn-1".into(),
+                app_name: String::new(),
+            },
+            None,
+            &allowed_clear,
+            std::slice::from_ref(&sample_app),
+            &pol,
+            &env,
+        )
+        .is_err());
+
+        // Direct desktop Action::Recycle must honor policy.protect_dirty_git_repos.
+        let dirty_repo = base.join("DirtyRepo");
+        std::fs::create_dir_all(dirty_repo.join(".git")).unwrap();
+        std::fs::write(dirty_repo.join("unsaved.rs"), "fn main() {}").unwrap();
+        let repo_state = AppState::default();
+        repo_state
+            .allowed_leftovers
+            .write()
+            .unwrap()
+            .insert(norm_key(&dirty_repo.to_string_lossy()));
+        assert!(validate_action_with_policy(
+            &repo_state,
+            &Action::Recycle {
+                path: dirty_repo.to_string_lossy().into_owned(),
+            },
+            None,
+            &Policy {
+                protect_dirty_git_repos: true,
+                ..Policy::default()
+            },
+        )
+        .is_err());
+        assert!(validate_action_with_policy(
+            &repo_state,
+            &Action::Recycle {
+                path: dirty_repo.to_string_lossy().into_owned(),
+            },
+            None,
+            &Policy {
+                protect_dirty_git_repos: false,
+                ..Policy::default()
+            },
+        )
+        .is_ok());
 
         let _ = std::fs::remove_dir_all(&base);
     }

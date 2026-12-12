@@ -725,6 +725,7 @@ pub fn parse_date(s: &str) -> Option<i64> {
 /// independent of whether a scan tree is currently loaded for that drive.
 pub fn is_verified_clear_contents_path(path: &str, env: &Env) -> Option<Risk> {
     let lex = crate::actions::normalize_local_path(path).ok()?;
+    let lex_lower = lex.to_lowercase();
     for k in KNOWN {
         let base = (k.base)(env);
         let raw = if k.rel.is_empty() {
@@ -733,18 +734,17 @@ pub fn is_verified_clear_contents_path(path: &str, env: &Env) -> Option<Risk> {
             format!("{base}\\{}", k.rel)
         };
         if let Ok(norm) = crate::actions::normalize_local_path(&raw) {
-            if norm.eq_ignore_ascii_case(&lex) {
+            if norm.to_lowercase() == lex_lower {
                 return Some(Risk::Safe);
             }
         }
     }
-    let lex_lower = lex.to_ascii_lowercase();
     for &(rel, _) in BROWSERS {
         let raw_base = format!("{}\\{rel}", env.local_app_data);
         let Ok(base_norm) = crate::actions::normalize_local_path(&raw_base) else {
             continue;
         };
-        let prefix = format!("{}\\", base_norm.to_ascii_lowercase());
+        let prefix = format!("{}\\", base_norm.to_lowercase());
         let Some(rest) = lex_lower.strip_prefix(&prefix) else {
             continue;
         };
@@ -755,10 +755,7 @@ pub fn is_verified_clear_contents_path(path: &str, env: &Env) -> Option<Risk> {
         if profile_seg.is_empty() || profile_seg.contains('\\') {
             continue;
         }
-        if BROWSER_CACHES
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(cache_sub))
-        {
+        if BROWSER_CACHES.iter().any(|c| c.to_lowercase() == cache_sub) {
             return Some(Risk::Safe);
         }
     }
@@ -1027,5 +1024,29 @@ mod tests {
         assert!(REVIEW_KNOWN
             .iter()
             .any(|k| k.rel.eq_ignore_ascii_case(r"pnpm\store")));
+    }
+
+    #[test]
+    fn verified_clear_contents_handles_unicode_profile_case_folding() {
+        let env = Env {
+            user_profile: "C:\\Users\\Caf\u{00E9}".into(),
+            local_app_data: "C:\\Users\\Caf\u{00E9}\\AppData\\Local".into(),
+            app_data: "C:\\Users\\Caf\u{00E9}\\AppData\\Roaming".into(),
+            temp: "C:\\Users\\Caf\u{00E9}\\AppData\\Local\\Temp".into(),
+            windir: r"C:\Windows".into(),
+            system_drive: "C:".into(),
+            now: 0,
+        };
+        assert_eq!(
+            is_verified_clear_contents_path("C:\\Users\\CAF\u{00C9}\\AppData\\Local\\Temp", &env),
+            Some(Risk::Safe)
+        );
+        assert_eq!(
+            is_verified_clear_contents_path(
+                "C:\\Users\\CAF\u{00C9}\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache",
+                &env
+            ),
+            Some(Risk::Safe)
+        );
     }
 }

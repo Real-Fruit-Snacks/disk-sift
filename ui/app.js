@@ -1887,6 +1887,10 @@ $("#policy-preset-secrets").addEventListener("click", () => {
 });
 $("#policy-save-btn").addEventListener("click", async () => {
   const status = $("#policy-save-status");
+  const pathInp = $("#policy-path-input");
+  const pendingPath = pathInp.value.trim();
+  const paths = [...(currentPolicy.protected_paths || [])];
+  if (pendingPath) paths.push(pendingPath);
   const exts = $("#policy-ext-input").value
     .split(/[,\s]+/)
     .map((s) => s.trim().replace(/^\./, "").toLowerCase())
@@ -1894,13 +1898,14 @@ $("#policy-save-btn").addEventListener("click", async () => {
   const rawAge = $("#policy-age-input").value.trim();
   const minAge = rawAge === "" ? null : Number.parseInt(rawAge, 10);
   const payload = {
-    protected_paths: currentPolicy.protected_paths || [],
+    protected_paths: paths,
     protected_extensions: exts,
     protect_dirty_git_repos: $("#policy-git-check").checked,
     min_age_days: Number.isFinite(minAge) && minAge > 0 ? minAge : null,
   };
   try {
     currentPolicy = await invoke("save_policy", { policy: payload });
+    pathInp.value = "";
     renderPolicyForm();
     status.textContent = "Policy saved.";
     toast("ok", "Never-Touch safety policy saved.");
