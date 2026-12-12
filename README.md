@@ -33,8 +33,9 @@ cargo build --release
 - [Usage, CLI and suggestion rules](docs/USAGE.md)
 - [Architecture and scanner design](docs/ARCHITECTURE.md)
 - [Development and testing](docs/DEVELOPMENT.md)
-- [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Issues](https://github.com/Real-Fruit-Snacks/disk-sift/issues)
+- [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+- [Issues](https://github.com/Real-Fruit-Snacks/disk-sift/issues): questions and bug reports
 
 ## License
 
-MIT
+Free to use, modify, and share under the [MIT License](LICENSE).

@@ -9,29 +9,6 @@
   <title>disk-sift — Find large files and unused apps on Windows drives</title>
   <meta name="description" content="Local-first Windows drive scanner, duplicate finder, app inventory, forensics, and non-destructive MCP server in Rust. Nothing is deleted without asking.">
   <link rel="canonical" href="https://real-fruit-snacks.github.io/disk-sift/">
-  <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "SoftwareApplication",
-    "name": "disk-sift",
-    "applicationCategory": "UtilitiesApplication",
-    "operatingSystem": "Windows 10, Windows 11",
-    "softwareVersion": "0.2.1",
-    "license": "https://opensource.org/licenses/MIT",
-    "url": "https://real-fruit-snacks.github.io/disk-sift/",
-    "codeRepository": "https://github.com/Real-Fruit-Snacks/disk-sift",
-    "author": {
-      "@type": "Organization",
-      "name": "Real-Fruit-Snacks",
-      "url": "https://real-fruit-snacks.github.io/"
-    },
-    "offers": {
-      "@type": "Offer",
-      "price": "0",
-      "priceCurrency": "USD"
-    }
-  }
-  </script>
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://real-fruit-snacks.github.io/disk-sift/">
   <meta property="og:title" content="disk-sift — Find large files and unused apps on Windows drives">
@@ -52,6 +29,34 @@
   <link rel="stylesheet" href="assets/rfs.css">
   <link rel="stylesheet" href="assets/rfs-components.css">
   <link rel="stylesheet" href="styles.css">
+<!-- rfs:jsonld -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "disk-sift",
+  "description": "Local-first Windows drive scanner, duplicate finder, app inventory, forensics, and non-destructive MCP server in Rust. Nothing is deleted without asking.",
+  "url": "https://real-fruit-snacks.github.io/disk-sift/",
+  "codeRepository": "https://github.com/Real-Fruit-Snacks/disk-sift",
+  "sameAs": "https://github.com/Real-Fruit-Snacks/disk-sift",
+  "applicationCategory": "UtilitiesApplication",
+  "operatingSystem": "Windows 10, Windows 11",
+  "softwareVersion": "0.2.1",
+  "license": "https://opensource.org/licenses/MIT",
+  "isAccessibleForFree": true,
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+  },
+  "author": {
+    "@type": "Organization",
+    "name": "Real-Fruit-Snacks",
+    "url": "https://real-fruit-snacks.github.io/"
+  }
+}
+</script>
+<!-- /rfs:jsonld -->
 </head>
 <body class="rfs-shell">
   <a class="skip-link visually-hidden" href="#top">Skip to content</a>
@@ -173,7 +178,7 @@
 
           <div class="pipeline-frame">
             <div class="top-beam" aria-hidden="true"></div>
-            <div class="pipeline-scroll">
+            <div class="pipeline-scroll" tabindex="0" role="region" aria-label="Pipeline diagram (scroll horizontally on small screens)">
               <svg class="pipeline-svg" viewBox="0 0 980 132" role="img" aria-label="Pipeline: Drive enters Scanner, builds flat Tree and App signals, ranks Suggestions, prompts Confirm dialog, and runs Protected Action">
                 <defs>
                   <marker id="arr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
