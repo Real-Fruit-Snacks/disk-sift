@@ -2,6 +2,23 @@
 
 All notable changes to disk-sift. Versions follow SemVer; tags are `vX.Y.Z`.
 
+## 0.3.0
+
+### New Features
+- **Two-Key Staged Cleanup Plans & Receipts (`stage_cleanup_plan`, `open_cleanup_plan`, `list_cleanup_plans`, `disk-sift-cli plans`):** MCP clients can stage validated, non-destructive cleanup proposals under `%LOCALAPPDATA%\tools.rfs.disk-sift\plans\` and wake the desktop app (`--plan <id>` or live trigger) straight onto a **Review Cleanup Plan** modal. Every item's risk level is clamped in Rust, sizes are live-measured, overlapping ancestor/descendant targets and malformed/tampered plans are rejected, and nothing changes on disk until the user ticks individual items and confirms. Executed plans persist full per-item JSON receipts.
+- **User Never-Touch Safety Policy (`policy.json`, Tools modal, `check_path_safety`, `sift://policy`):** Layered above hard-coded OS and user-profile guards to protect user-pinned folders/files (exact, descendant, ancestor, and canonical symlink targets), protected file extensions (checked live on disk), uncommitted/unpushed Git repositories, and minimum file age (`min_age_days`). Enforced consistently across desktop actions, suggestion filtering, MCP tools, staging, and plan execution; corrupt or unreadable `policy.json` fails closed until fixed or re-saved.
+- **Windows Forensics & Orphaned AppData Hunter (`inspect_path_forensics`, `inspect_repo_safety`, `find_orphaned_appdata`, `disk-sift-cli inspect` / `orphans`):**
+  - Active file-lock detection via Windows Restart Manager (`rstrtmgr.dll`), prioritizing lock files alongside large files.
+  - PE version-info owner attribution (`version.dll`), NTFS hard-link counting, WOF/NTFS compression status, and cloud placeholder detection.
+  - Git dirty/untracked/unpushed commit and nested-repository safety inspection with manifest-matched rebuildable artifact detection (`git ls-files -z` case-insensitive tracking, canonical path resolution, isolated submodule vetting, and untrusted local filter/diff/fsmonitor hook blocking).
+  - Abandoned `AppData`, `ProgramData`, Microsoft Store `Packages` (cross-checked against registered `AppModel\Repository\Packages`), and profile dotfile hunter.
+- **Non-Destructive Space Reclamation & Longitudinal Health (`estimate_compact_savings`, `inspect_vhdx_bloat`, `detect_growth_anomalies`, `disk_health_report`, `disk-sift-cli compact-estimate` / `anomalies` / `health`):**
+  - Pure-Rust LZ77 + Shannon entropy estimator calibrated for Windows NTFS LZX / XPRESS16K transparent compression, paired with a desktop `CompressLzx` plan action (`compact.exe /c /q /exe:lzx` with nested reparse/cloud guards, per-file locked fallback, and in-memory tree allocation sync).
+  - WSL2 / Docker Desktop / Hyper-V `.vhdx` sparse bloat inspector with PowerShell 5.1 Unicode-safe quoting and `diskpart` compaction commands.
+  - Multi-snapshot growth velocity, free-space runway, and spike/steady-leak anomaly detection, plus a composite `DiskHealthReport` briefing.
+- **Expanded Non-Destructive MCP Server (`disk-sift-cli mcp`):** Expanded from 11 to **22 non-destructive tools** (`destructiveHint: false` on every tool), **5 guided prompts** (`recover_space_safely`, `hunt_orphaned_appdata`, `why_did_my_drive_fill_up`, `audit_dev_environment`, `reclaim_without_deleting`), and **5 live JSON resources** (`sift://health`, `sift://drives`, `sift://suggestions`, `sift://policy`, `sift://plans/pending`), with one-click MCP command & JSON config copy in the desktop Tools modal.
+- **Canonical Duplicate Ranking (`[keep]`):** Duplicate groups now score and highlight the recommended canonical copy (`Documents`/`Pictures`/`Projects` over `Downloads`/copy suffixes like `(1)`..`(99)` or `- Copy`) in the desktop UI, CLI, and MCP output, promoting the next copy if the canonical one is recycled.
+
 ## 0.2.1
 
 - Redesigned the desktop header into a balanced 2-tier layout with a joined Drive + **Scan** control, quiet **Folder** action, recessed **Search scan… (`Ctrl K`)** command trigger, gear **Tools** button, unified control height, and mode/admin controls docked on the right side of the navigation rail.
