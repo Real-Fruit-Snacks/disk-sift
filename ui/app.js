@@ -137,6 +137,9 @@ const tabs = ["overview", "suggest", "folders", "files", "dupes", "changes", "ap
 let activeTab = "overview";
 function showTab(name) {
   activeTab = name;
+  hideMapMenu();
+  $("#map-tip").hidden = true;
+  updateWorkspace();
   for (const t of tabs) {
     const on = t === name;
     const btn = $(`#tab-${t}`);
@@ -146,6 +149,7 @@ function showTab(name) {
   }
   $("#page-scroll").scrollTop = 0;
   if (name === "apps" && !state.appsLoaded) loadApps();
+  if (name !== "overview" && name !== "apps" && (state.scanning || !state.summary)) return;
   if (name === "files" && state.summary && !state.filesLoaded) loadFiles();
   if (name === "folders" && state.summary && !state.folder) loadFolder(0);
   if (name === "dupes") renderDupes();
@@ -157,8 +161,8 @@ for (const t of tabs) $(`#tab-${t}`).addEventListener("click", () => showTab(t))
 $(".rfs-tablist").addEventListener("keydown", (e) => {
   const idx = tabs.indexOf(activeTab);
   let next = idx;
-  if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
-  else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+  if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (idx + 1) % tabs.length;
+  else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (idx - 1 + tabs.length) % tabs.length;
   else if (e.key === "Home") next = 0;
   else if (e.key === "End") next = tabs.length - 1;
   else return;
@@ -168,7 +172,10 @@ $(".rfs-tablist").addEventListener("keydown", (e) => {
 });
 document.addEventListener("click", (e) => {
   const g = e.target.closest("[data-goto]");
-  if (g) showTab(g.dataset.goto);
+  if (g) {
+    showTab(g.dataset.goto);
+    $("#tab-" + activeTab).focus({preventScroll:true});
+  }
 });
 
 // ---------- theme ----------
@@ -176,6 +183,8 @@ function syncTheme() {
   const meta = $('meta[name="color-scheme"]');
   const light = meta.content === "light";
   const btn = $("#theme-btn");
+  document.documentElement.dataset.theme = light ? "light" : "dark";
+  btn.title = light ? "Switch to dark mode" : "Switch to light mode";
   btn.setAttribute("aria-pressed", String(light));
   $('meta[name="theme-color"]').content = light ? "#f5f7f9" : "#050507";
   invoke("set_caption", { light }).catch(() => {});
@@ -191,7 +200,7 @@ $("#theme-btn").addEventListener("click", (evt) => {
     drawOverviewMap();
     drawFolderMap();
   };
-  if (!document.startViewTransition) {
+  if (!document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches) {
     apply();
     return;
   }
@@ -206,74 +215,126 @@ $("#theme-btn").addEventListener("click", (evt) => {
   document.startViewTransition(apply);
 });
 
-// ---------- drives ----------
-async function loadDrives() {
-  state.drives = await invoke("list_drives");
+// ---------- drives and scan states ----------
+const scanViews = {
+  suggest: ["Suggestions", "See which caches, apps and files are worth reviewing.", "check-circle"],
+  folders: ["Folders", "Explore folders by size and open the storage map.", "folder"],
+  files: ["Large files", "Find the largest files and their locations.", "file"],
+  dupes: ["Duplicates", "Choose where to look for identical files.", "copy"],
+  changes: ["Changes", "Compare a complete scan with an earlier scan of the same location.", "diff"],
+};
+
+for (const [key, [title, hint, symbol]] of Object.entries(scanViews)) {
+  const panel = $(`#panel-${key}`);
+  const content = document.createElement("div");
+  content.className = "scan-content";
+  content.append(...panel.childNodes);
+  const gate = document.createElement("div");
+  gate.className = "scan-required";
+  gate.innerHTML = `${icon(symbol)}<h2>${title}</h2><p></p><button type="button" class="rfs-btn rfs-btn-outline" data-goto="overview"></button>`;
+  gate.dataset.hint = hint;
+  panel.append(content, gate);
+}
+
+function updateWorkspace() {
+  const ready = !!state.summary && !state.scanning;
+  $("#overview-empty").hidden = state.scanning || ready;
+  $("#overview-result").hidden = !ready;
+  $("#scan-progress").hidden = !state.scanning;
+  $("#search-open-btn").disabled = !ready;
+  $("#new-scan").hidden = state.scanning || (!ready && activeTab === "overview");
+  for (const gate of document.querySelectorAll(".scan-required")) {
+    gate.hidden = ready;
+    gate.previousElementSibling.hidden = !ready;
+    if (!ready) {
+      $("p", gate).textContent = state.scanning ? "This view will be ready when the scan finishes." : gate.dataset.hint;
+      $("button", gate).textContent = state.scanning ? "View progress" : "Choose a location";
+    }
+  }
+}
+
+function renderDrives() {
   const sel = $("#drive-select");
   const prev = sel.value;
-  sel.replaceChildren(
-    ...state.drives.map((d) => {
-      const o = document.createElement("option");
-      o.value = d.root;
-      o.textContent = `${d.root.slice(0, 2)} ${d.label || "Local Disk"} — ${bytes(d.free)} free`;
-      return o;
-    }),
-  );
-  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
-  $("#drive-grid").innerHTML = state.drives
-    .map((d) => {
-      const used = d.total - d.free;
-      const pct = d.total ? (used / d.total) * 100 : 0;
-      return `<div class="rfs-card drive">
-        <div class="drive-head"><span class="drive-name">${esc(d.root.slice(0, 2))}</span><span class="mute">${esc(d.label || "Local Disk")} · ${esc(d.filesystem)}</span></div>
-        <div class="meter ${pct > 90 ? "is-full" : ""}" role="img" aria-label="${pct.toFixed(0)} percent used"><span style="inline-size:${pct.toFixed(1)}%"></span></div>
-        <div class="row between mono"><span>${bytes(used)} used</span><span>${bytes(d.free)} free of ${bytes(d.total)}</span></div>
-        <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-scan="${esc(d.root)}">${icon("search", "rfs-icon-sm")}<span>Scan ${esc(d.root.slice(0, 2))}</span></button>
-      </div>`;
-    })
-    .join("");
+  sel.replaceChildren(...state.drives.map(d =>
+    new Option(`${d.label || "Local disk"} (${d.root.slice(0, 2)}) · ${bytes(d.free)} free`, d.root)));
+  if (state.drives.some(d => d.root === prev)) sel.value = prev;
+  if (!state.drives.length) sel.add(new Option("No drives available", ""));
+  sel.disabled = $("#scan-btn").disabled = !state.drives.length;
+  $("#drive-grid").innerHTML = state.drives.map(d => {
+    const label = d.label || "Local disk";
+    const name = d.root.slice(0, 2);
+    const used = Math.max(0, d.total - d.free);
+    const pct = d.total ? Math.min(100, used * 100 / d.total) : 0;
+    return `<article class="drive">
+      <div class="drive-head">
+        <span class="drive-letter">${esc(name)}</span>
+        <div><h4>${esc(label)}</h4><span>${esc(d.filesystem || "Local drive")}</span></div>
+      </div>
+      <div class="capacity">
+        <div><span>${bytes(d.free)} free of ${bytes(d.total)}</span><span>${pct.toFixed(0)}% used</span></div>
+        <div class="meter ${pct >= 90 ? "is-full" : ""}" aria-hidden="true"><span style="inline-size:${pct.toFixed(1)}%"></span></div>
+      </div>
+      <button class="rfs-btn rfs-btn-outline" type="button" data-scan="${esc(d.root)}" aria-label="Scan ${esc(name)} ${esc(label)}">Scan ${esc(name)} ${icon("arrow-right", "rfs-icon-sm")}</button>
+    </article>`;
+  }).join("") || '<div class="rfs-state-box is-empty">No fixed drives found. Refresh the list or choose a folder.</div>';
 }
-$("#drive-grid").addEventListener("click", (e) => {
-  const b = e.target.closest("[data-scan]");
-  if (!b) return;
-  $("#drive-select").value = b.dataset.scan;
-  startScan(b.dataset.scan);
-});
 
-// ---------- scanning ----------
-async function startScan(customRoot) {
-  const root = customRoot || $("#drive-select").value;
-  if (!root || state.scanning) return;
+let driveRequest = 0;
+async function loadDrives() {
+  const request = ++driveRequest;
+  $("#reload-drives").disabled = true;
   try {
-    await invoke("start_scan", { root });
-  } catch (e) {
-    toast("fail", String(e));
-    return;
+    const drives = await invoke("list_drives");
+    if (request !== driveRequest) return;
+    state.drives = drives;
+    renderDrives();
+  } catch (err) {
+    if (request !== driveRequest) return;
+    state.drives = [];
+    renderDrives();
+    $("#drive-grid").textContent = "Couldn’t load drives. Try Refresh or choose a folder.";
+    toast("fail", String(err));
+  } finally {
+    if (request === driveRequest) $("#reload-drives").disabled = false;
   }
-  state.scanning = true;
-  state.scanGen++;
-  state.files = [];
-  state.filesLoaded = false;
-  state.folder = null;
-  state.folderMapItems = null;
-  state.dupes = null;
-  state.selected.clear();
-  $("#scan-btn").disabled = true;
-  $("#pick-folder-btn").disabled = true;
-  $("#cancel-btn").hidden = false;
-  $("#scan-progress").hidden = false;
-  $("#overview-empty").hidden = true;
-  $("#prog-root").textContent = root;
-  showTab("overview");
 }
-$("#scan-btn").addEventListener("click", () => startScan());
-$("#pick-folder-btn").addEventListener("click", async () => {
-  const folder = await invoke("pick_folder");
-  if (folder) startScan(folder);
-});
-$("#cancel-btn").addEventListener("click", () => invoke("cancel_scan"));
 
-listen("scan-progress", ({ payload: p }) => {
+$("#reload-drives").addEventListener("click", loadDrives);
+$("#drive-grid").addEventListener("click", e => {
+  const button = e.target.closest("[data-scan]");
+  if (button) {
+    $("#drive-select").value = button.dataset.scan;
+    startScan(button.dataset.scan);
+  }
+});
+$("#new-scan").addEventListener("click", async () => {
+  await loadDrives();
+  if (!state.scanning && !$("#choose-scan").open) $("#choose-scan").showModal();
+});
+$("#cancel-choose").addEventListener("click", () => $("#choose-scan").close());
+$("#choose-scan form").addEventListener("submit", e => {
+  e.preventDefault();
+  if (!$("#drive-select").value) return;
+  $("#choose-scan").close();
+  startScan();
+});
+$("#rescan").addEventListener("click", () => startScan(state.summary?.root));
+async function chooseFolder() {
+  if (state.scanning) return;
+  try {
+    const folder = await invoke("pick_folder");
+    if (!folder) return;
+    $("#choose-scan").close();
+    await startScan(folder);
+  } catch (err) {
+    toast("fail", String(err));
+  }
+}
+$("#welcome-folder").addEventListener("click", chooseFolder);
+$("#pick-folder-btn").addEventListener("click", chooseFolder);
+
+function showProgress(p) {
   $("#prog-files").textContent = num(p.files);
   $("#prog-dirs").textContent = num(p.dirs);
   $("#prog-bytes").textContent = bytes(p.bytes);
@@ -281,75 +342,154 @@ listen("scan-progress", ({ payload: p }) => {
   const rate = p.elapsed_ms > 0 ? Math.round((p.files * 1000) / p.elapsed_ms) : 0;
   $("#prog-rate").textContent = `${num(rate)} files/s`;
   $("#prog-current").textContent = p.current;
+  $("#prog-current").title = p.current;
+}
+
+async function startScan(customRoot) {
+  if (state.scanning) return;
+  if (state.dupesRunning) { toast("info", "Finish or stop the duplicate check before a new scan."); return; }
+  const root = customRoot || $("#drive-select").value;
+  if (!root) { chooseFolder(); return; }
+  // A tiny folder can finish before start_scan resolves. Enter the busy state first.
+  const gen = ++state.scanGen;
+  state.scanning = true;
+  state.scanRoot = root;
+  $("#scan-state").textContent = "Scanning";
+  $("#prog-root").textContent = root;
+  $("#cancel-btn").disabled = false;
+  showProgress({files:0, dirs:0, bytes:0, elapsed_ms:0, current:"Preparing scan…"});
+  showTab("overview");
+  $("#cancel-btn").focus({preventScroll:true});
+  try {
+    await invoke("start_scan", { root });
+  } catch (e) {
+    if (state.scanGen !== gen || !state.scanning) return;
+    state.scanning = false;
+    updateWorkspace();
+    toast("fail", String(e));
+  }
+}
+
+$("#cancel-btn").addEventListener("click", async () => {
+  $("#cancel-btn").disabled = true;
+  $("#scan-state").textContent = "Stopping scan";
+  try { await invoke("cancel_scan"); }
+  catch (e) {
+    $("#cancel-btn").disabled = false;
+    $("#scan-state").textContent = "Scanning";
+    toast("fail", String(e));
+  }
 });
-listen("scan-phase", ({ payload }) => { $("#prog-current").textContent = payload; });
-listen("scan-done", async ({ payload: s }) => {
-  state.scanning = false;
-  $("#scan-btn").disabled = false;
-  $("#pick-folder-btn").disabled = false;
-  $("#cancel-btn").hidden = true;
-  $("#scan-progress").hidden = true;
-  await applySummary(s);
-  const via = s.method === "mft" ? " via NTFS MFT" : "";
-  toast(s.cancelled ? "warn" : "ok", s.cancelled
-    ? `Scan stopped after ${num(s.files)} files. Results are partial.`
-    : `Scanned ${num(s.files)} files in ${(s.elapsed_ms / 1000).toFixed(1)} s${via}.`);
-});
-listen("cache-loaded", async ({ payload: s }) => {
-  if (!state.scanning && !state.summary) await applySummary(s);
-});
+
+const scanListeners = [
+  listen("scan-progress", ({ payload: p }) => {
+    if (state.scanning && p.root === state.scanRoot) showProgress(p);
+  }),
+  listen("scan-phase", ({ payload }) => {
+    if (!state.scanning) return;
+    $("#prog-current").textContent = payload;
+    $("#prog-current").title = payload;
+  }),
+  listen("scan-done", async ({ payload: s }) => {
+    state.scanning = false;
+    const result = applySummary(s);
+    const gen = state.scanGen;
+    await result;
+    if (gen !== state.scanGen) return;
+    toast(s.cancelled ? "warn" : "ok", s.cancelled
+      ? `Scan stopped at ${num(s.files)} files. Results are partial.`
+      : `Scanned ${num(s.files)} files in ${(s.elapsed_ms / 1000).toFixed(1)} s.`);
+  }),
+  listen("cache-loaded", async ({ payload: s }) => {
+    if (!state.scanning && !state.summary) await applySummary(s);
+  }),
+];
+
+function renderSummary(s) {
+  $("#sum-safe").textContent = bytes(s.reclaim_safe);
+  $("#sum-review").textContent = bytes(s.reclaim_review);
+  $("#sum-scan-tag").textContent = s.cancelled ? "Partial scan" : s.cached ? "Saved scan"
+    : s.method === "mft" ? "NTFS scan" : "Scan results";
+  $("#result-path").textContent = s.root;
+  $("#sum-scan").textContent = num(s.files);
+  $("#sum-scan-note").textContent = `${num(s.dirs)} folders · ${bytes(s.allocated)} on disk`;
+  const cacheNote = $("#cache-note");
+  cacheNote.hidden = !s.cached;
+  cacheNote.textContent = s.cached ? `Saved ${s.saved_at ? shortAgo(s.saved_at) : "previously"}. Rescan to see current sizes.` : "";
+  const partial = $("#partial-note");
+  partial.hidden = !s.cancelled;
+  partial.textContent = s.cancelled ? "You stopped this scan. The totals cover only the items Disk Sift reached." : "";
+  const note = $("#denied-note");
+  note.hidden = !s.denied;
+  if (s.denied) {
+    note.textContent = `Disk Sift could not read ${num(s.denied)} ${s.denied === 1 ? "folder" : "folders"}. These totals may be low. `;
+    if (!s.elevated) {
+      const admin = document.createElement("button");
+      admin.type = "button";
+      admin.className = "rfs-btn rfs-btn-ghost rfs-btn-sm";
+      admin.id = "denied-elevate";
+      admin.textContent = "About admin mode";
+      admin.onclick = askElevate;
+      note.append(admin);
+    }
+  }
+}
 
 async function applySummary(s) {
   state.summary = s;
-  $("#overview-empty").hidden = true;
-  $("#overview-result").hidden = false;
-  $("#sum-safe").textContent = bytes(s.reclaim_safe);
-  $("#sum-review").textContent = bytes(s.reclaim_review);
-  $("#sum-scan-tag").textContent = s.method === "mft" ? "mft scan" : "scan";
-  $("#sum-scan").textContent = `${num(s.files)} files`;
-  $("#sum-scan-note").textContent = `${s.root} · ${num(s.dirs)} folders, ${bytes(s.allocated)} on disk, ${(s.elapsed_ms / 1000).toFixed(1)} s`;
-
-  const cacheNote = $("#cache-note");
-  if (s.cached) {
-    cacheNote.hidden = false;
-    const when = s.saved_at ? shortAgo(s.saved_at) : "previously";
-    cacheNote.innerHTML = `<strong>Cached</strong>Showing saved scan of <span class="mono">${esc(s.root)}</span> from ${esc(when)}. <button class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" id="rescan-cached">Rescan now</button>`;
-    $("#rescan-cached").onclick = () => startScan(s.root);
-  } else {
-    cacheNote.hidden = true;
+  const gen = ++state.scanGen;
+  ++folderReq; ++filesReq; ++searchReq;
+  clearTimeout(folderFilterTimer);
+  clearTimeout(fileFilterTimer);
+  clearTimeout(searchTimer);
+  state.files = [];
+  state.filesLoaded = state.appsLoaded = false;
+  state.folder = state.folderMapItems = state.dupes = null;
+  state.selected.clear();
+  state.suggestions = [];
+  state.dismissed = [];
+  state.overviewItems = [];
+  state.overviewRects = [];
+  state.folderRects = [];
+  $("#select-safe-btn").disabled = true;
+  updateCleanButton();
+  $("#folder-filter").value = $("#file-filter").value = "";
+  $("#folder-table tbody").replaceChildren();
+  $("#file-table tbody").replaceChildren();
+  $("#breakdown-section").hidden = true;
+  $("#dupes-count").textContent = "";
+  $("#apps-count").textContent = "";
+  $("#suggest-count").textContent = "";
+  $("#top-suggest").replaceChildren();
+  $("#suggest-body").replaceChildren();
+  $("#dismissed-box").hidden = true;
+  renderSummary(s);
+  updateWorkspace();
+  showTab(activeTab);
+  if (activeTab === "overview" && document.activeElement === document.body) $("#rescan").focus({preventScroll:true});
+  try {
+    const [, , top] = await Promise.all([loadSuggestions(), loadBreakdown(), invoke("children", { id:0, limit:80 }), loadDrives()]);
+    if (gen === state.scanGen) {
+      state.overviewItems = top.items;
+      drawOverviewMap();
+    }
+  } catch (error) {
+    if (gen === state.scanGen) toast("fail", String(error));
   }
-
-  const note = $("#denied-note");
-  if (s.denied > 0 && !s.elevated) {
-    note.hidden = false;
-    note.className = "rfs-callout is-note";
-    note.innerHTML = `<strong>Note</strong>${num(s.denied)} folders need admin rights to read, so totals are a little low. <button class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" id="denied-elevate">Run as administrator</button>`;
-    $("#denied-elevate").onclick = askElevate;
-  } else {
-    note.hidden = true;
-  }
-
-  await loadSuggestions();
-  await loadBreakdown();
-  const top = await invoke("children", { id: 0, limit: 80 });
-  state.overviewItems = top.items;
-  drawOverviewMap();
-  if (activeTab === "changes") loadSnapshots();
-  state.appsLoaded = false;
-  if (!$("#panel-apps").hidden) loadApps();
-  await loadDrives();
 }
 
 // ---------- suggestions ----------
 const RISKS = [
-  ["safe", "ok", "ok", "Safe to clear"],
+  ["safe", "ok", "ok", "Lower risk"],
   ["review", "warn", "!", "Review first"],
   ["info", "steel", "i", "Information"],
 ];
 const selectable = (s) => ["clear_contents", "recycle", "empty_recycle_bin"].includes(s.action.kind);
 
 async function loadSuggestions() {
+  const gen = state.scanGen;
   const payload = await invoke("suggestions");
+  if (gen !== state.scanGen) return;
   state.suggestions = payload.active || [];
   state.dismissed = payload.dismissed || [];
   const ids = new Set(state.suggestions.map((s) => s.id));
@@ -388,10 +528,6 @@ function suggRow(s, withControls) {
 function renderSuggestions() {
   const list = state.suggestions;
   $("#suggest-count").textContent = list.length ? String(list.length) : "";
-  const safeSelectable = list.filter((s) => s.risk === "safe" && selectable(s));
-  $("#select-safe-btn").disabled = safeSelectable.length === 0;
-  const allSafeSelected = safeSelectable.length > 0 && safeSelectable.every((s) => state.selected.has(s.id));
-  $("#select-safe-btn").textContent = allSafeSelected ? "Clear safe selection" : `Select all safe (${safeSelectable.length})`;
 
   const body = $("#suggest-body");
   if (!state.summary) {
@@ -436,6 +572,20 @@ function renderSuggestions() {
   $("#top-suggest").innerHTML = top.length
     ? top.map((s) => suggRow(s, false)).join("")
     : `<div class="rfs-state-box is-empty">${badge("ok", "ok", "clean")}<p>Nothing crossed the size thresholds.</p></div>`;
+  syncSuggestionSelection();
+}
+
+function syncSuggestionSelection() {
+  const included = s => state.selected.has(s.id);
+  for (const button of document.querySelectorAll("[data-group-sel]")) {
+    const selectableItems = state.suggestions.filter(s => s.risk === button.dataset.groupSel && selectable(s));
+    button.textContent = selectableItems.every(included) ? "Deselect group" : "Select group";
+  }
+  const safe = state.suggestions.filter(s => s.risk === "safe" && selectable(s));
+  $("#select-safe-btn").textContent = safe.length && safe.every(included)
+    ? "Deselect lower risk" : "Select lower risk (" + safe.length + ")";
+  $("#select-safe-btn").disabled = !safe.length;
+  for (const box of document.querySelectorAll("[data-sel]")) box.checked = state.selected.has(box.dataset.sel);
   updateCleanButton();
 }
 
@@ -443,14 +593,14 @@ function updateCleanButton() {
   const chosen = state.suggestions.filter((s) => state.selected.has(s.id));
   const total = chosen.reduce((a, s) => a + s.bytes, 0);
   $("#clean-btn").disabled = chosen.length === 0;
-  $("#clean-label").textContent = chosen.length ? `Clean ${chosen.length} selected (${bytes(total)})` : "Clean selected";
+  $("#clean-label").textContent = chosen.length ? `Review ${chosen.length} selected (${bytes(total)})` : "Review selection";
 }
 
 $("#select-safe-btn").addEventListener("click", () => {
   const safe = state.suggestions.filter((s) => s.risk === "safe" && selectable(s));
   const allOn = safe.length > 0 && safe.every((s) => state.selected.has(s.id));
   for (const s of safe) allOn ? state.selected.delete(s.id) : state.selected.add(s.id);
-  renderSuggestions();
+  syncSuggestionSelection();
 });
 $("#restore-all-btn").addEventListener("click", async () => {
   await invoke("restore_suggestion", { id: null });
@@ -462,23 +612,23 @@ document.addEventListener("change", (e) => {
   const c = e.target.closest("[data-sel]");
   if (!c) return;
   c.checked ? state.selected.add(c.dataset.sel) : state.selected.delete(c.dataset.sel);
-  updateCleanButton();
-  const safe = state.suggestions.filter((s) => s.risk === "safe" && selectable(s));
-  const allSafeSelected = safe.length > 0 && safe.every((s) => state.selected.has(s.id));
-  $("#select-safe-btn").textContent = allSafeSelected ? "Clear safe selection" : `Select all safe (${safe.length})`;
+  syncSuggestionSelection();
 });
 
 $("#clean-btn").addEventListener("click", async () => {
   const chosen = state.suggestions.filter((s) => state.selected.has(s.id));
   if (!chosen.length) return;
-  const deletes = chosen.filter((s) => s.action.kind !== "recycle").length;
-  const recycles = chosen.length - deletes;
+  const deletes = chosen.filter((s) => s.action.kind === "clear_contents").length;
+  const recycles = chosen.filter((s) => s.action.kind === "recycle").length;
   const parts = [];
-  if (deletes) parts.push(`${deletes} cache or temporary location${deletes > 1 ? "s" : ""} will be emptied permanently`);
-  if (recycles) parts.push(`${recycles} item${recycles > 1 ? "s" : ""} will move to the Recycle Bin`);
+  if (deletes) parts.push("Permanently clear the contents of " + deletes + (deletes === 1 ? " folder." : " folders."));
+  if (chosen.some((s) => s.action.kind === "empty_recycle_bin")) {
+    parts.push("Permanently empty the Recycle Bin on all drives.");
+  }
+  if (recycles) parts.push("Move " + recycles + (recycles === 1 ? " item" : " items") + " to the Recycle Bin.");
   const ok = await confirmAction({
-    title: `Clean ${chosen.length} item${chosen.length > 1 ? "s" : ""}?`,
-    copy: `Are you sure? ${parts.join("; ")}. Files that are in use are skipped.`,
+    title: "Clean " + chosen.length + (chosen.length === 1 ? " item?" : " items?"),
+    copy: parts.join(" ") + " Files in use are skipped.",
     items: chosen.map((s) => [s.path || s.title, bytes(s.bytes)]),
     confirmLabel: `Clean ${bytes(chosen.reduce((a, s) => a + s.bytes, 0))}`,
   });
@@ -497,14 +647,13 @@ $("#clean-btn").addEventListener("click", async () => {
 });
 
 async function refreshAfterChange() {
+  const gen = state.scanGen;
   await loadSuggestions();
   const st = await invoke("status");
+  if (gen !== state.scanGen || state.scanning) return;
   if (st.summary) {
     state.summary = st.summary;
-    $("#sum-safe").textContent = bytes(st.summary.reclaim_safe);
-    $("#sum-review").textContent = bytes(st.summary.reclaim_review);
-    $("#sum-scan").textContent = `${num(st.summary.files)} files`;
-    $("#sum-scan-note").textContent = `${st.summary.root} · ${num(st.summary.dirs)} folders, ${bytes(st.summary.allocated)} on disk, ${(st.summary.elapsed_ms / 1000).toFixed(1)} s`;
+    renderSummary(st.summary);
   }
   state.files = [];
   state.filesLoaded = false;
@@ -513,7 +662,7 @@ async function refreshAfterChange() {
   if (state.folder) await loadFolder(state.folder.id, true);
   if ($("#search-dlg").open) await runSearch();
   const top = await invoke("children", { id: 0, limit: 80 }).catch(() => null);
-  if (top) { state.overviewItems = top.items; drawOverviewMap(); }
+  if (top && gen === state.scanGen) { state.overviewItems = top.items; drawOverviewMap(); }
   await loadDrives();
 }
 
@@ -524,7 +673,7 @@ document.addEventListener("click", async (e) => {
     const items = state.suggestions.filter((s) => s.risk === gs.dataset.groupSel && selectable(s));
     const allOn = items.length > 0 && items.every((s) => state.selected.has(s.id));
     for (const s of items) allOn ? state.selected.delete(s.id) : state.selected.add(s.id);
-    renderSuggestions();
+    syncSuggestionSelection();
     return;
   }
   const dis = e.target.closest("[data-dismiss]");
@@ -722,11 +871,11 @@ function renderFolderRows() {
         const kind = it.is_dir ? "folder" : "file";
         const flags = [it.denied ? badge("warn", "!", "no access") : "", it.link ? badge("steel", "link", "not followed") : "", it.cloud ? badge("steel", "cloud", it.is_dir ? "cloud folder" : "online only") : ""].join(" ");
         const name = it.is_dir && it.children > 0
-          ? `<button class="dirlink" type="button" data-folder="${it.id}">${icon("folder", "rfs-icon-sm rfs-icon-steel")}<span>${esc(it.name)}</span></button>`
+          ? `<button class="dirlink" type="button" data-folder="${it.id}" title="${esc(it.name)}">${icon("folder", "rfs-icon-sm rfs-icon-steel")}<span>${esc(it.name)}</span></button>`
           : `<span class="name">${icon(kind, "rfs-icon-sm rfs-icon-mute")}<span>${esc(it.name)}</span></span>`;
         const path = `${f.path.replace(/\\$/, "")}\\${it.name}`;
         return `<tr>
-          <td><div class="name">${name} ${flags}</div></td>
+          <td><div class="name">${name} ${flags}<span class="share-info mute">${pct.toFixed(1)}%</span></div></td>
           <td><div class="share" title="${pct.toFixed(1)}%"><span style="inline-size:${pct.toFixed(2)}%"></span></div></td>
           <td class="num">${bytes(it.allocated)}</td>
           <td class="num">${it.is_dir ? num(it.files) : ""}</td>
@@ -790,40 +939,68 @@ function squarify(items, x, y, w, h) {
 
 function drawMap(canvas, items, onRects) {
   if (!canvas || !items || canvas.offsetParent === null) return;
+  // The height attribute describes physical pixels once the bitmap is sized.
+  // Read the layout size from CSS for every draw, including on a monitor change.
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (!w || !h) return;
   const dpr = window.devicePixelRatio || 1;
-  const cssW = canvas.clientWidth;
-  const cssH = Number(canvas.getAttribute("height"));
-  canvas.width = Math.round(cssW * dpr);
-  canvas.height = Math.round(cssH * dpr);
-  canvas.style.height = `${cssH}px`;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
   const ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  const cs = getComputedStyle(document.documentElement);
-  const col = (v) => cs.getPropertyValue(v).trim();
-  ctx.fillStyle = col("--rfs-code-bg");
-  ctx.fillRect(0, 0, cssW, cssH);
-  const list = items.filter((it) => it.allocated > 0).slice(0, 120).map((it) => ({ ...it, v: it.allocated }));
-  const rects = squarify(list, 0, 0, cssW, cssH);
-  const steel = col("--rfs-steel"), beacon = col("--rfs-beacon"), mute = col("--rfs-viz-6"), bg = col("--rfs-bg"), text = col("--rfs-text");
-  rects.forEach((r, i) => {
-    ctx.globalAlpha = r.is_dir ? Math.max(0.35, 0.9 - i * 0.012) : 0.35;
-    ctx.fillStyle = i === 0 ? beacon : r.is_dir ? steel : mute;
-    ctx.fillRect(r.x, r.y, r.w, r.h);
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = bg;
-    ctx.lineWidth = 2;
-    ctx.strokeRect(r.x, r.y, r.w, r.h);
-    if (r.w > 70 && r.h > 34) {
-      ctx.fillStyle = text;
-      ctx.font = "600 12px 'Albert Sans', system-ui, sans-serif";
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(r.x + 4, r.y + 2, r.w - 8, r.h - 4);
-      ctx.clip();
-      ctx.fillText(r.name, r.x + 8, r.y + 18);
-      ctx.font = "500 11px 'Azeret Mono', ui-monospace, monospace";
-      ctx.fillText(bytes(r.allocated), r.x + 8, r.y + 32);
-      ctx.restore();
+  ctx.setTransform(canvas.width / w, 0, 0, canvas.height / h, 0, 0);
+  const styles = getComputedStyle(document.documentElement);
+  const color = token => styles.getPropertyValue("--rfs-" + token).trim();
+  const list = items.filter(it => it.allocated > 0).slice(0, 120).map(it => ({ ...it, v:it.allocated }));
+  const rects = squarify(list, 0, 0, w, h);
+  const total = list.reduce((sum, item) => sum + item.v, 0);
+  const light = document.documentElement.dataset.theme === "light";
+  const contrast = matchMedia("(forced-colors: active)").matches;
+  const range = light
+    ? ["#E3AC83", "#92C5E9", "#B6D9EE", "#D9E8F1", "#CCDFEE", "#BDD1E0"]
+    : ["#F06E2B", "#1F547A", "#194669", "#143857", "#102D48", "#102239"];
+  const fit = (word, width) => {
+    if (ctx.measureText(word).width <= width) return word;
+    const chars = Array.from(word);
+    let a = 0, b = chars.length;
+    while (a + 1 < b) {
+      const mid = Math.floor((a + b) / 2);
+      if (ctx.measureText(chars.slice(0, mid).join("") + "…").width <= width) a = mid;
+      else b = mid;
+    }
+    return chars.slice(0, a).join("") + "…";
+  };
+  ctx.fillStyle = contrast ? "CanvasText" : color("bg");
+  ctx.fillRect(0, 0, w, h);
+  if (!rects.length) {
+    ctx.fillStyle = contrast ? "Canvas" : color("mute");
+    ctx.textAlign = "center";
+    ctx.font = "600 15px 'Albert Sans', sans-serif";
+    ctx.fillText("No items with a size on disk", w / 2, h / 2);
+  }
+  rects.forEach((r, index) => {
+    const width = Math.round(r.x + r.w) - Math.round(r.x) - 3;
+    const height = Math.round(r.y + r.h) - Math.round(r.y) - 3;
+    if (width < 1 || height < 1) return;
+    const x = Math.round(r.x) + 1.5, y = Math.round(r.y) + 1.5;
+    ctx.fillStyle = contrast ? "Canvas" : range[index < 3 ? index : 3 + (index % 3)];
+    ctx.beginPath();
+    ctx.roundRect(x, y, width, height, Math.min(6, width / 4, height / 4));
+    ctx.fill();
+    if (width < 48 || height < 26) return;
+    const roomy = width >= 148 && height >= 84;
+    const pad = roomy ? 15 : 7;
+    const room = width - 2 * pad;
+    ctx.fillStyle = contrast ? "CanvasText" : index === 0 || light ? "#050507" : "#F5F7F9";
+    ctx.font = `680 ${roomy ? 17 : 13}px 'Albert Sans', sans-serif`;
+    ctx.fillText(fit(r.name, room), x + pad, y + pad + (roomy ? 15 : 12));
+    if (height >= 47) {
+      ctx.font = `500 ${roomy ? 13 : 11}px 'Azeret Mono', monospace`;
+      const size = bytes(r.allocated);
+      if (ctx.measureText(size).width <= room) ctx.fillText(size, x + pad, y + pad + (roomy ? 38 : 30));
+    }
+    if (roomy && height > 107) {
+      ctx.font = "620 13px 'Albert Sans', sans-serif";
+      ctx.fillText(`${(100 * r.v / total).toFixed(1)}% of map`, x + pad, y + height - pad);
     }
   });
   onRects(rects);
@@ -856,7 +1033,7 @@ function wireMap(canvas, getRects, getBasePath) {
     tip.textContent = `${r.name}  ${bytes(r.allocated)}${r.is_dir ? `  ${num(r.files)} files` : ""}`;
     tip.hidden = false;
     tip.style.left = `${Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 8)}px`;
-    tip.style.top = `${e.clientY + 16}px`;
+    tip.style.top = `${Math.min(e.clientY + 16, window.innerHeight - tip.offsetHeight - 8)}px`;
   });
   canvas.addEventListener("mouseleave", () => {
     tip.hidden = true;
@@ -933,7 +1110,12 @@ function drawOverviewMap() { drawMap($("#overview-map"), state.overviewItems, (r
 function drawFolderMap() { drawMap($("#folder-map"), state.folderMapItems || state.folder?.items, (r) => { state.folderRects = r; }); }
 wireMap($("#overview-map"), () => state.overviewRects, () => state.summary?.root || "");
 wireMap($("#folder-map"), () => state.folderRects, () => state.folder?.path || "");
-new ResizeObserver(() => { drawOverviewMap(); drawFolderMap(); }).observe($("#page-scroll"));
+const repaintMaps = () => { drawOverviewMap(); drawFolderMap(); };
+const mapObserver = new ResizeObserver(repaintMaps);
+mapObserver.observe($("#overview-map"));
+mapObserver.observe($("#folder-map"));
+window.addEventListener("resize", repaintMaps);
+document.fonts.ready.then(repaintMaps);
 
 // ---------- large files ----------
 let filesReq = 0;
@@ -956,6 +1138,10 @@ async function loadFiles() {
     state.files = rows;
     state.filesLoaded = true;
   } catch (e) {
+    if (req !== filesReq) return;
+    state.filesLoaded = false;
+    state.files = [];
+    $("#file-table tbody").innerHTML = '<tr><td colspan="5">Couldn’t load files. Retry the filter or reopen Large files.</td></tr>';
     toast("fail", String(e));
     return;
   }
@@ -1004,7 +1190,7 @@ $("#dupe-run-btn").addEventListener("click", async () => {
     if (state.dupes.cancelled) {
       toast("warn", `Duplicate check stopped after ${num(state.dupes.candidates)} candidates.`);
     } else {
-      toast("ok", `Found ${state.dupes.groups.length} duplicate groups (${bytes(state.dupes.wasted_bytes)} wasted) in ${(state.dupes.elapsed_ms / 1000).toFixed(1)} s.`);
+      toast("ok", `Checked ${num(state.dupes.candidates)} possible duplicates in ${(state.dupes.elapsed_ms / 1000).toFixed(1)} s.`);
     }
   } catch (e) {
     if (gen === state.scanGen && req === dupeReq) toast("fail", String(e));
@@ -1039,7 +1225,7 @@ function renderDupes() {
     return;
   }
   body.innerHTML = `<div class="row between" style="margin-bottom:0.5rem">
-    ${badge("warn", "!", `${d.groups.length} duplicate groups · ${bytes(d.wasted_bytes)} reclaimable`)}
+    ${badge("warn", "!", `${d.groups.length} duplicate ${d.groups.length === 1 ? "group" : "groups"} · ${bytes(d.wasted_bytes)} reclaimable`)}
     <span class="mute mono">${num(d.candidates)} candidates checked in ${(d.elapsed_ms / 1000).toFixed(1)} s</span>
   </div>
   <div class="sugg-list">${d.groups.slice(0, 100).map((g) => `<div class="dupe-card">
@@ -1047,10 +1233,10 @@ function renderDupes() {
       <div class="row">
         <strong>${bytes(g.size)} each</strong>
         <span class="rfs-badge b-warn"><span class="k">[wasted]</span> ${bytes(g.wasted)}</span>
-        <span class="rfs-badge b-steel"><span class="k">[sha256]</span> ${esc(g.hash)}</span>
       </div>
       <span class="mute mono">${g.files.length} copies</span>
     </div>
+    <div class="hash mono"><b>SHA-256</b> ${esc(g.hash)}</div>
     <div class="dupe-files">${g.files.map((f) => {
       const name = f.path.split("\\").pop();
       return `<div class="dupe-file">
@@ -1067,29 +1253,45 @@ function renderDupes() {
 }
 
 // ---------- apps ----------
+let appsReq = 0;
 async function fetchApps(cmd) {
+  const req = ++appsReq;
   state.appsLoaded = true;
-  $("#app-table tbody").innerHTML = `<tr><td colspan="6"><div class="rfs-skeleton" style="block-size:2rem" aria-label="Loading apps"></div></td></tr>`;
+  $("#reload-apps-btn").disabled = true;
+  $("#app-table tbody").innerHTML = '<tr><td colspan="5">Loading installed apps…</td></tr>';
   try {
-    state.apps = await invoke(cmd);
+    const apps = await invoke(cmd);
+    if (req !== appsReq) return;
+    state.apps = apps;
+    $("#apps-count").textContent = String(apps.length);
+    $("#apps-note").textContent = state.summary
+      ? "Sizes marked [est] come from the installer. Disk Sift measured the rest."
+      : "Sizes are installer estimates until a scan measures them.";
+    renderApps();
+    if (cmd === "reload_apps") toast("ok", "Reloaded " + apps.length + " installed apps.");
+    const map = await invoke("app_icons").catch(() => null);
+    if (!map || req !== appsReq) return;
+    state.appIcons = map;
+    // Don’t rebuild the table while someone is using a row action.
+    const byId = new Map(apps.map(a => [a.id, a]));
+    for (const holder of document.querySelectorAll("[data-app-icon]")) {
+      const app = byId.get(holder.dataset.appIcon);
+      if (app) holder.innerHTML = appGlyph(app);
+    }
   } catch (e) {
+    if (req !== appsReq) return;
+    state.apps = [];
+    state.appsLoaded = false;
+    $("#apps-count").textContent = "";
+    $("#apps-note").textContent = "";
+    $("#app-table tbody").innerHTML = '<tr><td colspan="5">Couldn’t load installed apps. Try Refresh.</td></tr>';
     toast("fail", String(e));
-    return;
+  } finally {
+    if (req === appsReq) $("#reload-apps-btn").disabled = false;
   }
-  $("#apps-count").textContent = String(state.apps.length);
-  $("#apps-note").textContent = state.summary
-    ? "Sizes marked [est] come from the installer; the rest were measured by the scan."
-    : "Sizes are installer estimates until a scan measures them.";
-  renderApps();
-  invoke("app_icons")
-    .then((map) => { state.appIcons = map || {}; renderApps(); })
-    .catch(() => {});
 }
 const loadApps = () => fetchApps("list_apps");
-const reloadApps = async () => {
-  await fetchApps("reload_apps");
-  toast("ok", `Reloaded ${state.apps.length} installed apps.`);
-};
+const reloadApps = () => fetchApps("reload_apps");
 $("#reload-apps-btn").addEventListener("click", reloadApps);
 
 let leftoverItems = [];
@@ -1289,7 +1491,7 @@ function appGlyph(a) {
 function lastUsedCell(a) {
   if (!a.last_used) return '<span class="mute">no record</span>';
   if (a.last_used_source === "running") return '<span class="is-running">running now</span>';
-  return `${esc(ago(a.last_used))} <span class="mute">(${esc(a.last_used_source)})</span>`;
+  return `${esc(ago(a.last_used))} <span class="mute source">${esc(a.last_used_source || "")}</span>`;
 }
 function renderApps() {
   const q = $("#app-filter").value.trim().toLowerCase();
@@ -1312,8 +1514,7 @@ function renderApps() {
           ? `<span class="rfs-badge ${a.is_game ? "b-beacon" : "b-steel"}"><span class="k">[${esc(a.source.toLowerCase())}]</span></span>`
           : "";
         return `<tr>
-        <td><span class="name">${appGlyph(a)}<span title="${esc(a.name)}">${esc(a.name)}</span>${srcTag}</span></td>
-        <td class="mute" title="${esc(a.publisher)}">${esc(a.publisher)}</td>
+        <td><div class="app-name"><span data-app-icon="${esc(a.id)}">${appGlyph(a)}</span><div>${esc(a.name)} ${srcTag}<small>${esc(a.publisher || "")}</small></div></div></td>
         <td class="num">${a.size ? bytes(a.size) : "—"} ${a.size && !a.size_measured ? '<span class="mute">[est]</span>' : ""}</td>
         <td class="mute mono">${esc(a.installed || "—")}</td>
         <td>${lastUsedCell(a)}</td>
@@ -1323,7 +1524,7 @@ function renderApps() {
           ${a.uninstall || a.quiet_uninstall ? `<button class="rfs-btn rfs-btn-fault-outline rfs-btn-sm" type="button" data-uninstall="${esc(a.id)}" data-name="${esc(a.name)}">Uninstall</button>` : ""}
         </div></td></tr>`;
       }).join("")
-    : `<tr><td colspan="6" class="mute">[empty] no apps match the filter</td></tr>`;
+    : `<tr><td colspan="5" class="mute">${state.apps.length ? "No apps match these filters." : "No installed apps found."}</td></tr>`;
 }
 $("#app-filter").addEventListener("input", renderApps);
 $("#app-kind").addEventListener("change", renderApps);
@@ -1331,25 +1532,27 @@ $("#app-sort").addEventListener("change", renderApps);
 
 // ---------- file-type breakdown ----------
 const CAT_COLORS = {
-  videos: "var(--rfs-beacon)",
-  vm_images: "var(--rfs-fault)",
-  models_data: "var(--rfs-accent)",
-  games_assets: "var(--rfs-steel)",
-  archives: "var(--rfs-steel-ink)",
-  media_audio: "var(--rfs-signal)",
-  code_docs: "var(--rfs-viz-4, #8896a8)",
-  other: "var(--rfs-viz-6, #5a6472)",
+  videos: "var(--rfs-viz-1)",
+  vm_images: "var(--rfs-viz-5)",
+  models_data: "var(--rfs-viz-3)",
+  games_assets: "var(--rfs-viz-2)",
+  archives: "var(--rfs-viz-4)",
+  media_audio: "var(--series-lilac)",
+  code_docs: "var(--series-deep)",
+  other: "var(--rfs-viz-6)",
 };
 
 async function loadBreakdown() {
+  const gen = state.scanGen;
   const sec = $("#breakdown-section");
   if (!state.summary) { sec.hidden = true; return; }
   try {
     const rep = await invoke("category_breakdown");
+    if (gen !== state.scanGen) return;
     if (!rep || !rep.categories || !rep.categories.length) { sec.hidden = true; return; }
     sec.hidden = false;
     $("#breakdown-bar").innerHTML = rep.categories
-      .map((c) => `<button type="button" tabindex="-1" aria-hidden="true" style="flex:${Math.max(c.share_pct, 0.5).toFixed(2)};background:${CAT_COLORS[c.id] || CAT_COLORS.other}" data-open-cat="${esc(c.id)}" title="${esc(c.label)}: ${bytes(c.bytes)} (${c.share_pct.toFixed(1)}%)"></button>`)
+      .map(c => `<span style="flex:${Math.max(0,c.share_pct)};background:${CAT_COLORS[c.id] || CAT_COLORS.other}"></span>`)
       .join("");
     $("#breakdown-legend").innerHTML = rep.categories
       .map((c) => `<button type="button" class="cat-pill" data-open-cat="${esc(c.id)}">
@@ -1361,12 +1564,12 @@ async function loadBreakdown() {
     const staleBtn = $("#stale-pill-btn");
     if (rep.stale_large_files > 0) {
       staleBtn.hidden = false;
-      staleBtn.textContent = `Stale >= 100 MB (180d+): ${bytes(rep.stale_large_bytes)} (${num(rep.stale_large_files)} files)`;
+      staleBtn.textContent = `Last changed 180+ days ago · ${num(rep.stale_large_files)} files of at least 100 MB · ${bytes(rep.stale_large_bytes)}`;
     } else {
       staleBtn.hidden = true;
     }
   } catch {
-    sec.hidden = true;
+    if (gen === state.scanGen) sec.hidden = true;
   }
 }
 
@@ -1386,9 +1589,16 @@ function signedBytes(delta) {
   return `${sign}${bytes(Math.abs(delta))}`;
 }
 
+let diffReq = 0;
 async function loadSnapshots() {
+  const req = ++diffReq;
+  const gen = state.scanGen;
   const body = $("#diff-body");
   const sel = $("#diff-snap");
+  const previous = sel.value;
+  sel.replaceChildren();
+  sel.disabled = $("#diff-run-btn").disabled = true;
+  body.textContent = "Checking saved scans…";
   if (!state.summary) {
     sel.replaceChildren();
     body.innerHTML = `<div class="rfs-state-box is-empty">${badge("steel", "empty", "no scan yet")}<p>Scan a drive or folder first to track growth over time.</p></div>`;
@@ -1396,6 +1606,7 @@ async function loadSnapshots() {
   }
   try {
     const snaps = await invoke("list_snapshots", { root: state.summary.root });
+    if (gen !== state.scanGen || req !== diffReq) return;
     const currentTs = state.summary.saved_at || 0;
     const earlier = snaps.filter((s) => !currentTs || s.saved_at < currentTs);
     sel.replaceChildren(
@@ -1407,7 +1618,8 @@ async function loadSnapshots() {
         return o;
       }),
     );
-    $("#diff-run-btn").disabled = earlier.length === 0;
+    if (earlier.some(s => s.id === previous)) sel.value = previous;
+    sel.disabled = $("#diff-run-btn").disabled = earlier.length === 0;
     if (earlier.length === 0) {
       const countLabel = snaps.length === 0 ? "0 snapshots saved" : "1 snapshot saved";
       body.innerHTML = `<div class="rfs-state-box is-empty">${badge("steel", "ready", countLabel)}<p>Run another full scan of <span class="mono">${esc(state.summary.root)}</span> later to see exactly which folders grew or shrank.</p></div>`;
@@ -1415,6 +1627,7 @@ async function loadSnapshots() {
     }
     await runDiff();
   } catch (e) {
+    if (gen !== state.scanGen || req !== diffReq) return;
     body.innerHTML = `<div class="rfs-state-box is-empty">${badge("fail", "x", "error")}<p>${esc(String(e))}</p></div>`;
   }
 }
@@ -1422,11 +1635,14 @@ async function loadSnapshots() {
 async function runDiff() {
   const fromId = $("#diff-snap").value;
   if (!fromId || !state.summary) return;
-  const minMb = Number($("#diff-min").value) || 5;
+  const gen = state.scanGen;
+  const req = ++diffReq;
+  const minMb = Number($("#diff-min").value);
   const body = $("#diff-body");
   body.innerHTML = `<div class="rfs-skeleton" style="block-size:4rem" aria-label="Comparing snapshots"></div>`;
   try {
     const rep = await invoke("diff_snapshots", { fromId, minMb });
+    if (gen !== state.scanGen || req !== diffReq) return;
     const rowHtml = (entry) => {
       const up = entry.delta_bytes >= 0;
       return `<div class="diff-row">
@@ -1462,6 +1678,7 @@ async function runDiff() {
     ${rep.shrunk.length ? `<div class="section-head"><h2>Freed most</h2></div><div class="diff-list">${rep.shrunk.map(rowHtml).join("")}</div>` : ""}
     ${!rep.grown.length && !rep.shrunk.length ? `<div class="rfs-state-box is-empty">${badge("ok", "ok", "no large changes")}<p>No folder changed by at least ${minMb} MB between these snapshots.</p></div>` : ""}`;
   } catch (e) {
+    if (gen !== state.scanGen || req !== diffReq) return;
     toast("fail", String(e));
     body.innerHTML = `<div class="rfs-state-box is-empty">${badge("fail", "x", "error")}<p>${esc(String(e))}</p></div>`;
   }
@@ -1475,7 +1692,8 @@ let searchReq = 0;
 let searchTimer = null;
 
 function openSearchDialog(preset = {}) {
-  if (!state.summary) { toast("warn", "Scan a drive or folder first."); return; }
+  if (state.scanning) { toast("info", "Search will be available when the scan finishes."); return; }
+  if (!state.summary) { $("#new-scan").click(); return; }
   const dlg = $("#search-dlg");
   $("#search-q").value = preset.query || "";
   $("#search-cat").value = preset.category || "";
@@ -1502,6 +1720,7 @@ async function runSearch() {
     limit: 250,
   };
   try {
+    $("#search-meta").textContent = "Searching…";
     const rep = await invoke("search_scan", { query });
     if (req !== searchReq) return;
     $("#search-meta").textContent = `${num(rep.total_matches)} matches · ${bytes(rep.total_bytes)}`;
@@ -1523,6 +1742,9 @@ async function runSearch() {
         }).join("")
       : `<tr><td colspan="5" class="mute">[empty] no matching items</td></tr>`;
   } catch (e) {
+    if (req !== searchReq) return;
+    $("#search-meta").textContent = "Search failed";
+    $("#search-table tbody").replaceChildren();
     toast("fail", String(e));
   }
 }
@@ -1569,7 +1791,16 @@ async function syncMcpConfig() {
   try {
     const info = await invoke("mcp_config_info");
     $("#mcp-cmd-text").textContent = info.cli_command;
-    $("#mcp-json-code").textContent = info.mcp_json;
+    const snippet = $("#mcp-json-code");
+    snippet.replaceChildren();
+    for (const token of info.mcp_json.split(/("(?:\\.|[^"\\])*")/g)) {
+      if (token.startsWith('"')) {
+        const span = document.createElement("span");
+        span.className = "rfs-tok-str";
+        span.textContent = token;
+        snippet.append(span);
+      } else snippet.append(token);
+    }
     $("#mcp-caps-badge").innerHTML = `<span class="k">[ok]</span> ${info.tool_count} tools · ${info.prompt_count} prompts · ${info.resource_count} resources`;
   } catch (e) {
     $("#mcp-json-code").textContent = String(e);
@@ -1681,7 +1912,7 @@ function planActionTag(action) {
   switch (action.kind) {
     case "clear_contents": return badge("warn", "empty", "Empty folder");
     case "recycle": return badge("warn", "recycle", "Recycle Bin");
-    case "empty_recycle_bin": return badge("ok", "bin", "Empty Recycle Bin");
+    case "empty_recycle_bin": return badge("warn", "bin", "Empty Recycle Bin");
     case "compress_lzx": return badge("steel", "lzx", "Compress (LZX)");
     case "uninstall": return badge("warn", "app", "Uninstall");
     default: return badge("steel", "i", action.kind);
@@ -1705,15 +1936,9 @@ function syncPlanSelectionUi() {
   const execBtn = $("#plan-exec-btn");
   execBtn.hidden = !isPending;
   execBtn.disabled = planExecuting || !isPending || chosen.length === 0;
-  const hasDestructive = chosen.length
-    ? chosen.some((it) => it.action?.kind !== "compress_lzx")
-    : activePlan.items.some((it) => it.action?.kind !== "compress_lzx");
-  execBtn.className = hasDestructive ? "rfs-btn rfs-btn-fault" : "rfs-btn rfs-btn-steel";
   execBtn.textContent = planExecuting
-    ? "Running approved items..."
-    : chosen.length
-      ? `${hasDestructive ? "Execute approved" : "Compress approved"} (${chosen.length})`
-      : "Execute approved";
+    ? "Applying changes…"
+    : chosen.length ? "Review selected (" + chosen.length + ")" : "Review selected";
   $("#plan-dismiss-btn").hidden = !isPending;
   $("#plan-sel-bar").hidden = !isPending;
 }
@@ -1758,13 +1983,13 @@ function renderPlanModal() {
 
   const receiptById = new Map((p.receipt?.results || []).map((r) => [r.item_id, r]));
   const safeCount = p.items.filter((it) => it.risk === "safe").length;
-  $("#plan-sel-safe").textContent = `Select safe (${safeCount})`;
+  $("#plan-sel-safe").textContent = `Select lower risk (${safeCount})`;
   $("#plan-sel-safe").disabled = safeCount === 0;
 
   $("#plan-items-list").innerHTML = p.items.map((it) => {
     const target = planActionPath(it.action);
     const riskBadge = it.risk === "safe"
-      ? badge("ok", "ok", "safe")
+      ? badge("ok", "ok", "Lower risk")
       : badge("warn", "!", "review");
     const rec = receiptById.get(it.item_id);
     const recLine = rec
@@ -1797,7 +2022,7 @@ function renderPlanModal() {
   const rej = p.rejected_items || [];
   const rejBox = $("#plan-rejected-details");
   if (rej.length) {
-    $("#plan-rejected-summary").textContent = `${rej.length} proposed item${rej.length === 1 ? "" : "s"} automatically blocked by Rust safety guards or your policy`;
+    $("#plan-rejected-summary").textContent = `${rej.length} proposed item${rej.length === 1 ? "" : "s"} excluded by Disk Sift or your policy`;
     $("#plan-rejected-list").innerHTML = rej
       .map((r) => `<li>${esc(r.target)} — ${esc(r.reason)}</li>`)
       .join("");
@@ -1811,7 +2036,7 @@ function renderPlanModal() {
 
 async function openCleanupPlanModal(planId) {
   const dlg = $("#plan-dlg");
-  if (dlg.open && (planExecuting || (activePlan && activePlan.id === planId))) {
+  if ($("#confirm").open || (dlg.open && (planExecuting || (activePlan && activePlan.id === planId)))) {
     return;
   }
   try {
@@ -1908,7 +2133,7 @@ $("#policy-save-btn").addEventListener("click", async () => {
     pathInp.value = "";
     renderPolicyForm();
     status.textContent = "Policy saved.";
-    toast("ok", "Never-Touch safety policy saved.");
+    toast("ok", "Saved the cleanup exclusions.");
     await refreshAfterChange();
   } catch (e) {
     status.textContent = String(e);
@@ -1989,13 +2214,34 @@ document.addEventListener("change", (e) => {
   syncPlanSelectionUi();
 });
 $("#plan-exec-btn").addEventListener("click", async () => {
-  if (!activePlan || planExecuting || planSelected.size === 0) return;
+  if (!activePlan || planExecuting || !planSelected.size || activePlan.status !== "pending") return;
+  const plan = activePlan;
+  const items = plan.items.filter(item => planSelected.has(item.item_id));
+  if (!items.length) return;
+  const actions = {
+    clear_contents:"Empty permanently", empty_recycle_bin:"Empty permanently", uninstall:"Uninstall",
+    recycle:"Move to Recycle Bin", compress_lzx:"Compress",
+  };
+  const permanent = items.some(it => ["clear_contents", "empty_recycle_bin"].includes(it.action.kind));
+  const ok = await confirmAction({
+    title: "Apply " + items.length + (items.length === 1 ? " change?" : " changes?"),
+    copy: permanent
+      ? "Check each location. Permanently emptied files can’t be restored from the Recycle Bin."
+      : "Disk Sift will apply only the changes listed below.",
+    items: items.map(it => [
+      (actions[it.action.kind] || it.action.kind) + " · " + (planActionPath(it.action) || it.title || it.item_id),
+      bytes(it.estimated_bytes || 0),
+    ]),
+    confirmLabel: "Apply changes",
+    kind: "Review changes",
+  });
+  if (!ok || activePlan !== plan || planExecuting || !$("#plan-dlg").open) return;
   planExecuting = true;
   syncPlanSelectionUi();
   try {
     const updated = await invoke("execute_cleanup_plan", {
-      planId: activePlan.id,
-      approvedItemIds: Array.from(planSelected),
+      planId: plan.id,
+      approvedItemIds: items.map(item => item.item_id),
     });
     activePlan = updated;
     planExecuting = false;
@@ -2018,7 +2264,7 @@ $("#plan-exec-btn").addEventListener("click", async () => {
 });
 
 function hasBlockingModal() {
-  return ["#confirm", "#leftovers-dlg", "#settings-dlg", "#elevate-dlg", "#plan-dlg"].some((sel) => $(sel).open);
+  return ["#choose-scan", "#confirm", "#leftovers-dlg", "#settings-dlg", "#elevate-dlg", "#plan-dlg"].some((sel) => $(sel).open);
 }
 
 // ---------- keyboard shortcuts ----------
@@ -2048,14 +2294,15 @@ document.addEventListener("keydown", (e) => {
     }
     const map = { folders: "#folder-filter", files: "#file-filter", apps: "#app-filter" };
     const input = map[activeTab] && $(map[activeTab]);
-    if (input) { e.preventDefault(); input.focus(); input.select(); }
+    if (input && input.getClientRects().length) { e.preventDefault(); input.focus(); input.select(); }
     return;
   }
   if ($("#search-dlg").open) return;
   if (e.key === "F5") {
     e.preventDefault();
     if (!state.scanning) {
-      startScan(state.summary?.root || undefined);
+      if (state.summary) startScan(state.summary.root);
+      else $("#new-scan").click();
     }
     return;
   }
@@ -2082,11 +2329,13 @@ $("#elevate-btn").addEventListener("click", askElevate);
 // ---------- start ----------
 (async function init() {
   syncTheme();
+  updateWorkspace();
+  await Promise.all(scanListeners);
   const st = await invoke("status");
   state.elevated = st.elevated;
   if (st.elevated) {
-    $("#mode-badge").className = "rfs-badge b-ok";
-    $("#mode-badge").innerHTML = '<span class="k">[ok]</span> administrator';
+    $("#mode-badge").className = "admin";
+    $("#mode-badge").innerHTML = icon("shield-check") + " Administrator";
     $("#elevate-btn").hidden = true;
   }
   await loadDrives();
@@ -2095,8 +2344,8 @@ $("#elevate-btn").addEventListener("click", askElevate);
   const initialScan = await invoke("take_initial_scan").catch(() => null);
   const initialPlan = await invoke("take_initial_plan").catch(() => null);
   if (initialScan) {
-    startScan(initialScan);
-  } else if (st.summary) {
+    await startScan(initialScan);
+  } else if (st.summary && !state.summary && !state.scanning) {
     await applySummary(st.summary);
   }
   await refreshPendingBanner();
@@ -2109,4 +2358,7 @@ $("#elevate-btn").addEventListener("click", askElevate);
       await openCleanupPlanModal(ev.payload);
     }
   });
-})();
+})().catch(error => {
+  toast("fail", "Could not finish loading Disk Sift. " + error);
+  loadDrives();
+});

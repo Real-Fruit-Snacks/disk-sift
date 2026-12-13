@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Disk Sift">
+  <defs>
+    <linearGradient id="app-ico-cyc-rise" x2="0%" y2="100%">
+      <stop offset="0" stop-color="#050507" />
+      <stop offset=".52" stop-color="#050507" />
+      <stop offset="1" stop-color="#245D85" stop-opacity=".24" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#050507" />
+  <rect width="64" height="64" rx="14" fill="url(#app-ico-cyc-rise)" opacity=".72" />
+  <rect x=".625" y=".625" width="62.75" height="62.75" rx="13.375" fill="none" stroke="#374653" stroke-width="1.25" />
+  <g id="app-sym-disk-sift">
+    <path fill="#F5F7F9" d="M10 20l6-6h12v40H10z" />
+    <path fill="#B7D6EA" d="m10 54 18-18v18z" />
+    <path fill="#74B8E8" d="M32 34h18v14l-6 6H32z" />
+    <path fill="#1F547A" d="m32 54 18-18v12l-6 6z" />
+    <path fill="#F06E2B" d="M34 10h20v20H34z" />
+    <path fill="#FF9254" d="M34 10h20L34 30z" />
+  </g>
+</svg>

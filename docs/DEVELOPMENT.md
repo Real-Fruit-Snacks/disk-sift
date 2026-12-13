@@ -1,54 +1,51 @@
-# Development
+# Building Disk Sift
 
-## Requirements
-
-- Windows 10 or 11, x64
-- Rust 1.85 or newer with the MSVC toolchain
-- WebView2 runtime (ships with Windows 11)
-- Python 3.11+ with Pillow and `resvg_py` only for regenerating icons
-
-No Node.js or frontend build step: `ui/` is served as-is and embedded into the exe at compile time.
+Use Windows 10 or 11 x64, current stable Rust with the MSVC toolchain, the Visual Studio C++ build tools, the Windows SDK and WebView2.
 
 ## Build and run
 
 ```powershell
-cargo build --release                 # disk-sift.exe and disk-sift-cli.exe
+cargo build --release --locked
 .\target\release\disk-sift.exe
-.\target\release\disk-sift-cli.exe suggest C:
+.\target\release\disk-sift-cli.exe --help
 ```
 
-`cargo run -p disk-sift` gives a debug build with a console window for logs. Dependencies are optimized even in debug (`[profile.dev.package."*"]`), so debug scans stay usable. Release builds link the MSVC CRT statically via `.cargo/config.toml`.
+Keep both executables in the same folder. Use `cargo run -p disk-sift` for a debug build. The workspace links the MSVC runtime statically. A plain Cargo build stages and embeds the frontend without a Node.js toolchain.
 
-## Tests and checks
+The UI lives in `ui/`. The shared icon, styles, fonts, sprite and landscape come from `docs/`. When adding a desktop asset, include it in `app/build.rs`. The build checks `app/gen/frontend/` for unexpected files. That directory is generated locally and stays out of Git.
+
+## Test the change
 
 ```powershell
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --release -- -D warnings
-cargo test --workspace --release
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
 ```
 
-Tests build throwaway folder trees under `%TEMP%` and read the real registry; they never modify anything outside `%TEMP%`.
+The CLI integration tests run against their own source folder. Core tests create temporary fixtures. For UI checks, use a small sample folder and verify a fresh scan, saved results, search, stopping a scan and the cleanup confirmation. Cancel any action that would remove data. Check both themes at the minimum window size and at 200% display scale.
 
-## Icons and brand assets
+## App icon and artwork
 
-```powershell
-python tools\make-icon.py
-```
-
-`tools/make-icon.py` regenerates the disk-sift logo across `ui/assets/mark.svg`, `docs/assets/icon.svg`, `docs/favicon.ico`, `docs/apple-touch-icon.png`, `docs/assets/icon-{192,512}.png`, and `app/icons/*`. `tools/make-winget.py` generates Winget 1.6 manifests from a published release version and SHA-256 hash.
-
-With `rfs-brand` cloned next to this repository:
+Use the [RFS brand kit](https://github.com/Real-Fruit-Snacks/rfs-brand) v3.1.0 in a sibling `rfs-brand` checkout. The generators use Python 3.11 or newer and the rendering dependencies listed in the kit.
 
 ```powershell
-python ..\rfs-brand\tools\verify-brand.py --repo .
+python ..\rfs-brand\tools\make-app-icon.py --svg docs\icon.svg --out docs --favicon-pngs --desktop-ico app\icons\icon.ico
+python tools\cover.py
 python ..\rfs-brand\tools\make-cover.py docs\assets\cover.toml
+python ..\rfs-brand\tools\verify-brand.py --repo .
 ```
 
-Brand stylesheets and fonts in `ui/assets/` and `docs/assets/` (`rfs.css`, `rfs-components.css`, `rfs-icons.svg`, `fonts/`) are vendored verbatim from `rfs-brand`.
+The product drawing lives in `docs/icon.svg`. The public site and both covers reuse `docs/assets/lift.svg`. The cover helper combines it with both landscapes. Only the two README SVGs and the dark social preview PNG are needed as rendered exports.
 
-## Safety invariants
+## Release checks
 
-- Disk-changing code lives only in `crates/sift-core/src/actions.rs`, and every entry point calls `protected_reason` first.
-- `disk-sift-cli mcp` exposes zero destructive tools (`destructiveHint: false` on every tool). Staged cleanup plans validate every item against `protected_reason`, user `Policy`, active cache rules, and Git dirty-tree safety at both staging time (`plans.rs`) and execution time (`app/src/main.rs`).
-- Every destructive UI action and staged cleanup plan confirms through `<dialog class="rfs-dialog is-destructive">` with `autofocus` on Cancel (no native `alert`, `confirm`, or `prompt`).
-- Strings from disk, the registry, or staged plans reach the DOM only through `esc()` or `textContent`.
+Keep the workspace, lockfile, Tauri configuration, page and README download links on the same version. The release workflow builds a portable ZIP and `SHA256SUMS.txt`. It leaves publication to the repository owner.
+
+Test the extracted archive on Windows. Compare `Get-FileHash` against the checksum and verify both programs show the expected version and icon. To generate local WinGet manifests for a published archive, supply the version and ZIP hash to `tools/make-winget.py`. The generated manifests stay outside the source tree.
+
+## Review requirements
+
+- Keep disk-changing actions behind the checks in `crates/sift-core/src/actions.rs`.
+- Validate staged changes against the active policy and scan rules at review and execution. The MCP client cannot approve a cleanup.
+- Confirm destructive actions in a native `<dialog>` with Cancel focused by default.
+- Escape names and paths when rendering them. Prefer `textContent` to HTML interpolation.

@@ -1918,7 +1918,7 @@ async fn export_report(
     let default_name = format!("disk-sift-{kind}.{ext}");
     let out_path = tauri::async_runtime::spawn_blocking(move || {
         rfd::FileDialog::new()
-            .set_title("Export disk-sift report")
+            .set_title("Export Disk Sift report")
             .set_file_name(&default_name)
             .add_filter(if is_json { "JSON" } else { "CSV" }, &[ext])
             .save_file()
@@ -2278,7 +2278,7 @@ fn main() {
             set_caption
         ])
         .run(tauri::generate_context!())
-        .expect("disk-sift failed to start");
+        .expect("Disk Sift failed to start");
 }
 
 #[cfg(test)]

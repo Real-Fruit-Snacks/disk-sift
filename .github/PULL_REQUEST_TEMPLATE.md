@@ -1,10 +1,12 @@
-## Summary
+## What changed
 
-- Plain summary of what changed and why.
+Describe the problem and the change a Disk Sift user will see.
 
-## Verification
+## How you checked it
 
-- [ ] Tested locally on target OS/runtime (note OS & version below)
-- [ ] CLI honors `NO_COLOR`, non-TTY stdout, and exit codes `0` / `1` / `2` (if applicable)
-- [ ] Web UI uses `rfs.css` + `rfs-components.css`, below-header scrollbars, and zero native `alert()`/`confirm()`/`prompt()` (if applicable)
-- [ ] Updated README / `cover.toml` if commands or screenshots changed
+List the Windows version, commands and sample data you used. Remove private paths and filenames from screenshots.
+
+- [ ] Ran formatting, Clippy and the workspace tests from [Development](https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/DEVELOPMENT.md)
+- [ ] Checked the affected desktop views with the keyboard and both themes, or tested text and JSON output for CLI changes
+- [ ] Checked cancellation and the final review before any file changes
+- [ ] Updated the relevant guide for changed behavior

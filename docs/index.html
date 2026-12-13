@@ -1,523 +1,315 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#050507">
-  <script src="assets/theme-boot.js"></script>
   <title>disk-sift — Find large files and unused apps on Windows drives</title>
-  <meta name="description" content="Local-first Windows drive scanner, duplicate finder, app inventory, forensics, and non-destructive MCP server in Rust. Nothing is deleted without asking.">
+  <meta name="description" content="See what fills your Windows drive. Compare folder sizes, find duplicate files and review cleanup suggestions before changing anything. Free and open source.">
   <link rel="canonical" href="https://real-fruit-snacks.github.io/disk-sift/">
   <meta property="og:type" content="website">
+  <meta property="og:title" content="Disk Sift — Find large files and unused apps on Windows drives">
+  <meta property="og:description" content="See what fills your Windows drive. Compare folder sizes, find duplicate files and review cleanup suggestions before changing anything. Free and open source.">
   <meta property="og:url" content="https://real-fruit-snacks.github.io/disk-sift/">
-  <meta property="og:title" content="disk-sift — Find large files and unused apps on Windows drives">
-  <meta property="og:description" content="Local-first Windows drive scanner, duplicate finder, app inventory, forensics, and non-destructive MCP server in Rust. Nothing is deleted without asking.">
   <meta property="og:image" content="https://real-fruit-snacks.github.io/disk-sift/assets/social-dark.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="disk-sift: a Windows drive goes in, ranked removal suggestions come out">
+  <meta property="og:image:alt" content="Disk Sift. An orange block lifts from a steel storage map over an alpine lake.">
   <meta name="twitter:card" content="summary_large_image">
-  <link rel="icon" href="favicon.ico" sizes="32x32">
-  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <meta name="twitter:image" content="https://real-fruit-snacks.github.io/disk-sift/assets/social-dark.png">
+  <meta name="twitter:image:alt" content="Disk Sift. An orange block lifts from a steel storage map over an alpine lake.">
+  <link rel="icon" href="favicon.ico" sizes="16x16 32x32 48x48">
+  <link rel="icon" type="image/png" sizes="16x16" href="favicon-16.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+  <link rel="icon" type="image/png" sizes="48x48" href="favicon-48.png">
+  <link rel="icon" type="image/svg+xml" href="icon.svg">
   <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <link rel="manifest" href="manifest.webmanifest">
-  <link rel="preload" href="assets/fonts/big-shoulders-stencil-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="assets/fonts/albert-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="assets/fonts/azeret-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="assets/fonts.css">
-  <link rel="stylesheet" href="assets/rfs.css">
-  <link rel="stylesheet" href="assets/rfs-components.css">
-  <link rel="stylesheet" href="styles.css">
-<!-- rfs:jsonld -->
-<script type="application/ld+json">
-{
-  "@context": "https://schema.org",
-  "@type": "SoftwareApplication",
-  "name": "disk-sift",
-  "description": "Local-first Windows drive scanner, duplicate finder, app inventory, forensics, and non-destructive MCP server in Rust. Nothing is deleted without asking.",
-  "url": "https://real-fruit-snacks.github.io/disk-sift/",
-  "codeRepository": "https://github.com/Real-Fruit-Snacks/disk-sift",
-  "sameAs": "https://github.com/Real-Fruit-Snacks/disk-sift",
-  "applicationCategory": "UtilitiesApplication",
-  "operatingSystem": "Windows 10, Windows 11",
-  "softwareVersion": "0.3.0",
-  "license": "https://opensource.org/licenses/MIT",
-  "isAccessibleForFree": true,
-  "offers": {
-    "@type": "Offer",
-    "price": "0",
-    "priceCurrency": "USD"
-  },
-  "author": {
-    "@type": "Organization",
-    "name": "Real-Fruit-Snacks",
-    "url": "https://real-fruit-snacks.github.io/"
-  }
-}
-</script>
-<!-- /rfs:jsonld -->
+  <script src="assets/appearance.js"></script>
+  <link rel="stylesheet" href="assets/rfs-fonts.css">
+  <link rel="stylesheet" href="assets/rfs.css?v=3.1.0">
+  <link rel="stylesheet" href="assets/rfs-components.css?v=3.1.0">
+  <link rel="stylesheet" href="styles.css?v=0.4.0">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "Disk Sift",
+      "description": "Find large files and unused apps on Windows drives",
+      "url": "https://real-fruit-snacks.github.io/disk-sift/",
+      "image": "https://real-fruit-snacks.github.io/disk-sift/assets/social-dark.png",
+      "license": "https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/LICENSE",
+      "author": {
+        "@type": "Organization",
+        "name": "Real-Fruit-Snacks",
+        "url": "https://github.com/Real-Fruit-Snacks"
+      },
+      "operatingSystem": "Windows 10 and 11 x64",
+      "applicationCategory": "UtilitiesApplication",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      "softwareVersion": "0.4.0"
+    }
+  </script>
+  <script defer src="assets/rfs-motion.js?v=3.1.0"></script>
+  <script defer src="site.js?v=0.4.0"></script>
 </head>
 <body class="rfs-shell">
-  <a class="skip-link visually-hidden" href="#top">Skip to content</a>
-
-  <header class="rfs-shell-header hdr">
-    <div class="wrap hdr-inner">
-      <a class="brand" href="#top">
-        <img src="assets/icon.svg" alt="" width="30" height="30">
-        <span>disk-sift</span>
-      </a>
-      <nav class="nav" aria-label="On this page">
-        <a class="nav-link" href="#pipeline">Pipeline</a>
-        <a class="nav-link" href="#rules">Rules</a>
-        <a class="nav-link" href="#safety">Safety</a>
-        <a class="nav-link" href="#install">Build &amp; CLI</a>
-        <a class="nav-link" href="https://github.com/Real-Fruit-Snacks/disk-sift">GitHub</a>
+  <a class="skip" href="#top">Skip to content</a>
+  <header class="rfs-shell-header site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top"><img src="icon.svg" alt="" width="38" height="38">Disk Sift</a>
+      <nav aria-label="Main">
+        <a class="medium" href="#preview">Storage map</a>
+        <a class="wide" href="#pipeline">Scanning</a>
+        <a class="wide" href="#rules">Cleanup</a>
+        <a href="#install">Get started</a>
+        <a class="wide" href="https://github.com/Real-Fruit-Snacks/disk-sift">GitHub <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-up-right"></use></svg></a>
       </nav>
-      <button id="theme-btn" class="theme-toggle" type="button" aria-pressed="false" aria-label="Switch between LX 263 Dark and LX 512 Light">
-        <span class="sw" aria-hidden="true"></span>
-        <span class="t-dark">LX 263 Dark</span>
-        <span class="t-light">LX 512 Light</span>
-      </button>
+      <button id="theme" class="icon-button" type="button" aria-label="Use light theme" title="Use light theme"><svg class="rfs-icon only-dark" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-sun"></use></svg><svg class="rfs-icon only-light" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-moon"></use></svg></button>
     </div>
   </header>
-
-  <div class="rfs-scroll-region" id="page-scroll" tabindex="0" role="region" aria-label="Main content">
-    <main id="top">
-
-      <div class="hero-band">
-        <section class="wrap hero-grid" aria-labelledby="hero-title">
-          <div class="hero-copy">
-            <div class="row">
-              <span class="rfs-badge b-steel"><span class="k">[rust]</span> Windows 10 &amp; 11 x64</span>
-              <span class="rfs-badge b-ok"><span class="k">[ok]</span> local-first · zero telemetry</span>
-            </div>
-            <h1 id="hero-title">DISK-SIFT</h1>
-            <div class="hero-rule" aria-hidden="true"></div>
-            <p class="lede">Find large files, duplicate copies, caches, stale build output, and unused desktop or Microsoft Store apps on Windows drives. Runs without admin rights by default, switches to direct NTFS <code>$MFT</code> reading when elevated, and never deletes anything without asking.</p>
-            <div class="row">
-              <a class="rfs-btn rfs-btn-horizon" href="https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.3.0/disk-sift-v0.3.0-x86_64-pc-windows-msvc.zip">Download v0.3.0 (.zip)</a>
-              <a class="rfs-btn rfs-btn-outline" href="https://github.com/Real-Fruit-Snacks/disk-sift/releases">Releases</a>
-              <a class="rfs-btn rfs-btn-ghost" href="https://github.com/Real-Fruit-Snacks/disk-sift">GitHub</a>
-            </div>
-            <p class="release-meta">v0.3.0 · portable archive (<code>disk-sift.exe</code> + <code>disk-sift-cli.exe</code>) · <a href="https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.3.0/SHA256SUMS.txt">SHA256SUMS.txt</a> · MIT</p>
+  <div class="rfs-scroll-region" id="page-scroll" tabindex="-1">
+    <main id="top" tabindex="-1">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="sky" aria-hidden="true">
+            <img src="assets/afterglow-dark-static.png" class="only-dark" width="1600" height="800" fetchpriority="high" alt="">
+            <img src="assets/afterglow-light-static.png" class="only-light" width="1600" height="800" alt="">
+            <img src="assets/lift.svg" class="lift" width="528" height="448" alt="">
           </div>
-
-          <div class="specimen" aria-label="Interactive drive breakdown preview">
-            <div class="top-beam" aria-hidden="true"></div>
-            <div class="spec-head">
-              <span class="rfs-badge b-steel"><span class="k">[scan]</span> C:\</span>
-              <span class="spec-meta">2,139,646 files · 19.1 s · standard user</span>
+        <div class="wrap hero-inner">
+          <div class="intro">
+            <p class="eyebrow">Real-Fruit-Snacks</p>
+            <h1 id="hero-title"><span class="visually-hidden">Disk Sift</span><svg class="wordmark" viewBox="0 0 385.45 83.71" aria-hidden="true" focusable="false"><path d="M1 81.85V1.85H14.92V81.85ZM21.19 81.85V69.57H21.7Q24.91 69.57 26.54 68.15Q28.17 66.72 28.26 63.97Q28.32 58.28 28.42 52.77Q28.52 47.27 28.52 41.81Q28.52 36.35 28.42 30.82Q28.32 25.29 28.22 19.64Q28.17 16.94 26.52 15.54Q24.88 14.14 21.62 14.14H21.19V1.85H21.62Q32.36 1.85 37.16 6.38Q41.95 10.9 42.14 21.27Q42.29 28.61 42.34 35.21Q42.39 41.81 42.34 48.41Q42.29 55.01 42.14 62.35Q41.95 72.77 37.17 77.31Q32.39 81.85 21.7 81.85Z M56.14 81.85V1.85H70.06V81.85Z M101.05 82.71Q92.04 82.08 87.92 77.63Q83.8 73.17 83.42 63.66Q83.37 61.87 83.37 59.86Q83.37 57.85 83.46 55.84Q83.55 53.82 83.78 52.02H96.9Q96.7 55.78 96.66 59.42Q96.61 63.05 96.9 66.19Q97.05 68.09 98.09 69.29Q99.13 70.49 101.05 71.01ZM107.36 82.71V70.97Q109.04 70.44 110.01 69.24Q110.97 68.04 111.17 66.19Q111.37 64.41 111.44 62.61Q111.51 60.81 111.43 59.01Q111.36 57.21 111.17 55.44Q110.99 53.05 109.45 51.26Q107.92 49.46 105.37 48.91L96.76 46.93Q91.68 45.75 88.74 43.3Q85.8 40.84 84.51 37.13Q83.21 33.41 83.06 28.41Q83.01 26.06 83.02 24.06Q83.02 22.06 83.07 19.94Q83.44 10.48 87.65 6.03Q91.85 1.58 101.05 1V12.7Q99.17 13.22 98.2 14.39Q97.23 15.57 97 17.43Q96.72 20.17 96.72 22.92Q96.72 25.66 97 28.41Q97.23 30.76 98.37 32.49Q99.51 34.22 102.09 34.79L109.71 36.41Q115.16 37.59 118.52 40.12Q121.88 42.64 123.46 46.49Q125.04 50.33 125.23 55.44Q125.29 56.74 125.29 58.15Q125.29 59.56 125.24 60.96Q125.2 62.37 125.14 63.66Q124.76 73.12 120.6 77.63Q116.44 82.13 107.36 82.71ZM111.24 31.51Q111.39 27.9 111.43 24.4Q111.48 20.9 111.33 17.43Q111.27 15.54 110.26 14.34Q109.25 13.13 107.36 12.65V1Q116.29 1.63 120.38 6.08Q124.47 10.53 124.84 19.96Q124.94 22.26 124.87 25.45Q124.8 28.64 124.66 31.51Z M138.24 81.85V39.88H154.73L159.93 20.91L166.89 1.85H182.05L152.44 69.47V81.85ZM168.66 81.85 162.37 60.35 170.79 41.4 182.74 81.85ZM138.24 34.84V1.85H153.07L152.94 20.66L151 34.84Z M235.61 82.71Q226.6 82.08 222.47 77.63Q218.35 73.17 217.98 63.66Q217.93 61.87 217.93 59.86Q217.92 57.85 218.02 55.84Q218.11 53.82 218.34 52.02H231.46Q231.26 55.78 231.21 59.42Q231.17 63.05 231.46 66.19Q231.6 68.09 232.64 69.29Q233.68 70.49 235.61 71.01ZM241.91 82.71V70.97Q243.6 70.44 244.56 69.24Q245.52 68.04 245.73 66.19Q245.93 64.41 246 62.61Q246.06 60.81 245.99 59.01Q245.92 57.21 245.73 55.44Q245.54 53.05 244.01 51.26Q242.48 49.46 239.93 48.91L231.32 46.93Q226.24 45.75 223.3 43.3Q220.36 40.84 219.06 37.13Q217.77 33.41 217.62 28.41Q217.57 26.06 217.57 24.06Q217.58 22.06 217.63 19.94Q218 10.48 222.2 6.03Q226.41 1.58 235.61 1V12.7Q233.73 13.22 232.76 14.39Q231.79 15.57 231.56 17.43Q231.27 20.17 231.27 22.92Q231.28 25.66 231.56 28.41Q231.79 30.76 232.93 32.49Q234.06 34.22 236.65 34.79L244.27 36.41Q249.72 37.59 253.08 40.12Q256.43 42.64 258.01 46.49Q259.6 50.33 259.79 55.44Q259.85 56.74 259.85 58.15Q259.85 59.56 259.8 60.96Q259.75 62.37 259.7 63.66Q259.32 73.12 255.16 77.63Q251 82.13 241.91 82.71ZM245.79 31.51Q245.94 27.9 245.99 24.4Q246.04 20.9 245.89 17.43Q245.83 15.54 244.82 14.34Q243.8 13.13 241.91 12.65V1Q250.85 1.63 254.94 6.08Q259.02 10.53 259.4 19.96Q259.5 22.26 259.43 25.45Q259.36 28.64 259.22 31.51Z M272.8 81.85V1.85H286.72V81.85Z M301.45 81.85V1.85H315.37V81.85ZM321.67 47.36V35.08H335.46V47.36ZM321.67 14.14V1.85H336.46V14.14Z M357.04 81.85V18.58H370.96V81.85ZM343.46 14.14V1.85H384.45V14.14Z" fill="currentColor"/></svg></h1>
+            <p class="lead">See what’s filling your drive. Find large folders, duplicate files and unused apps, then decide what to keep.</p>
+            <div class="actions">
+              <a class="rfs-btn rfs-btn-beacon" id="primary" href="https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.4.0/disk-sift-v0.4.0-x86_64-pc-windows-msvc.zip"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-download"></use></svg> Download for Windows</a>
+              <a class="rfs-btn rfs-btn-outline" href="#preview">Try the map <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-right"></use></svg></a>
             </div>
-            <div class="spec-body">
-              <div class="treemap-demo" role="group" aria-label="Sample drive treemap — click a folder to inspect">
-                <button type="button" class="tm-tile is-steel" data-tile="users" aria-pressed="true">
-                  <span class="tm-name">Users</span>
-                  <span class="tm-size">284.6 GB</span>
-                </button>
-                <div class="tm-right">
-                  <button type="button" class="tm-tile is-beacon" data-tile="projects" aria-pressed="false">
-                    <span class="tm-name">Projects · build caches</span>
-                    <span class="tm-size">92.4 GB</span>
-                  </button>
-                  <div class="tm-bottom">
-                    <button type="button" class="tm-tile" data-tile="programs" aria-pressed="false">
-                      <span class="tm-name">Program Files</span>
-                      <span class="tm-size">118.2 GB</span>
-                    </button>
-                    <button type="button" class="tm-tile" data-tile="windows" aria-pressed="false">
-                      <span class="tm-name">Windows</span>
-                      <span class="tm-size">67.2 GB</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="spec-readout" aria-live="polite">
-                <div class="spec-readout-main">
-                  <span class="spec-readout-path" id="spec-path">C:\Users\me</span>
-                  <span class="spec-readout-note" id="spec-note">Browser caches, package stores, Downloads, and project builds</span>
-                </div>
-                <span class="rfs-badge b-ok" id="spec-badge"><span class="k">[ok]</span> 24.8 GB safe</span>
-              </div>
-
-              <div class="spec-stats">
-                <div class="spec-stat">
-                  <span>Safe to clear</span>
-                  <strong class="t-ok">43.2 GB</strong>
-                </div>
-                <div class="spec-stat">
-                  <span>Worth a look</span>
-                  <strong class="t-warn">61.9 GB</strong>
-                </div>
-                <div class="spec-stat">
-                  <span>Apps indexed</span>
-                  <strong class="t-steel">148</strong>
-                </div>
-              </div>
-            </div>
+            <p class="release"><a href="https://github.com/Real-Fruit-Snacks/disk-sift/releases/tag/v0.4.0">v0.4.0</a> · Windows 10 and 11 · x64 · Portable ZIP</p>
+          </div>
+        </div>
+      </section>
+      <div class="wrap">
+        <section aria-labelledby="at-a-glance">
+          <h2 class="visually-hidden" id="at-a-glance">At a glance</h2>
+          <div class="benefits">
+          <article><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-folder"></use></svg><h3>Scan a drive or folder</h3><p>Start with standard Windows access.</p></article>
+          <article><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-diff"></use></svg><h3>Compare saved scans</h3><p>See which folders grew since last time.</p></article>
+          <article><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-lock"></use></svg><h3>Keep results on your PC</h3><p>No account or telemetry.</p></article>
           </div>
         </section>
-      </div>
-
-      <div class="wrap sections">
-
-        <section class="stack-lg" id="pipeline" aria-labelledby="pipeline-title">
-          <div class="section-bar">
-            <div class="stack" style="gap:0.35rem">
-              <p class="eyebrow">Read-only metadata pass</p>
-              <h2 id="pipeline-title">How a scan runs</h2>
-              <p class="lede">Every scan reads metadata only—never hydrating OneDrive placeholders or following junctions—and caches the snapshot locally for instant reopen.</p>
-            </div>
-            <div id="mode-seg" class="rfs-segmented" role="radiogroup" aria-label="Privilege mode" style="--rfs-seg-count:2;--rfs-seg-idx:0">
-              <span class="rfs-seg-indicator" aria-hidden="true"></span>
-              <button type="button" role="radio" aria-checked="true" tabindex="0" data-mode="standard">Standard user</button>
-              <button type="button" role="radio" aria-checked="false" tabindex="-1" data-mode="admin">Administrator</button>
-            </div>
-          </div>
-
-          <div class="pipeline-frame">
-            <div class="top-beam" aria-hidden="true"></div>
-            <div class="pipeline-scroll" tabindex="0" role="region" aria-label="Pipeline diagram (scroll horizontally on small screens)">
-              <svg class="pipeline-svg" viewBox="0 0 980 132" role="img" aria-label="Pipeline: Drive enters Scanner, builds flat Tree and App signals, ranks Suggestions, prompts Confirm dialog, and runs Protected Action">
-                <defs>
-                  <marker id="arr" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-                    <path d="M 0 1.5 L 8 5 L 0 8.5 Z" fill="var(--rfs-line-strong)"/>
-                  </marker>
-                </defs>
-                <g fill="var(--rfs-raised)" stroke="var(--rfs-line-strong)" stroke-width="1.2">
-                  <rect x="18" y="22" width="146" height="88" rx="6"/>
-                  <rect x="198" y="22" width="204" height="88" rx="6"/>
-                  <rect x="436" y="22" width="184" height="88" rx="6"/>
-                  <rect x="654" y="22" width="144" height="88" rx="6"/>
-                  <rect x="832" y="22" width="130" height="88" rx="6"/>
-                </g>
-                <g stroke="var(--rfs-line-strong)" stroke-width="1.5" marker-end="url(#arr)">
-                  <line x1="168" y1="66" x2="192" y2="66"/>
-                  <line x1="406" y1="66" x2="430" y2="66"/>
-                  <line x1="624" y1="66" x2="648" y2="66"/>
-                  <line x1="802" y1="66" x2="826" y2="66"/>
-                </g>
-                <g font-family="var(--rfs-font-mono)" font-size="11" font-weight="600">
-                  <text x="32" y="46" fill="var(--rfs-steel-ink)">[in] DRIVE</text>
-                  <text x="212" y="46" fill="var(--rfs-steel-ink)">[scan] METADATA</text>
-                  <text x="450" y="46" fill="var(--rfs-beacon-ink)">[rank] RULES + APPS</text>
-                  <text x="668" y="46" fill="var(--rfs-accent)">[!] CONFIRM</text>
-                  <text x="846" y="46" fill="var(--rfs-signal)">[ok] ACTION</text>
-                </g>
-                <g font-family="var(--rfs-font-sans)" font-size="12.5" fill="var(--rfs-text)">
-                  <text x="32" y="72">Fixed NTFS drive</text>
-                  <text x="32" y="92" fill="var(--rfs-mute)">or single folder</text>
-
-                  <text id="svg-scan-1" x="212" y="72">NtQueryDirectoryFile</text>
-                  <text id="svg-scan-2" x="212" y="92" fill="var(--rfs-mute)">28 threads · ~19 s warm</text>
-
-                  <text x="450" y="72">Flat tree + SHA-256</text>
-                  <text id="svg-rank-2" x="450" y="92" fill="var(--rfs-mute)">PCA / Steam / UserAssist</text>
-
-                  <text x="668" y="72">Names exact path</text>
-                  <text x="668" y="92" fill="var(--rfs-mute)">Cancel focused</text>
-
-                  <text x="846" y="72">Recycle / empty</text>
-                  <text x="846" y="92" fill="var(--rfs-mute)">Protected guard</text>
-                </g>
-              </svg>
+        <section class="section preview" id="preview" aria-labelledby="sample-title">
+          <p class="eyebrow">Interactive preview</p>
+          <h2 id="sample-title">Explore a sample drive</h2>
+          <p class="explain">Bigger tiles use more space. Select one to see what’s inside. This example uses fictional files and never reads your drive.</p>
+          <div class="demo">
+            <div class="map-head"><span><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-folder"></use></svg> Studio (D:)</span><span>400 GB used</span></div>
+            <div class="map-layout">
+              <div class="tiles" role="group" aria-label="Sample folders">
+                <button type="button" data-tile="Users" aria-pressed="true" aria-controls="detail"><span>Users</span><small>160 GB</small><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-check"></use></svg></button>
+                <button type="button" data-tile="Applications" aria-pressed="false" aria-controls="detail"><span>Applications</span><small>120 GB</small><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-check"></use></svg></button>
+                <button type="button" data-tile="Projects" aria-pressed="false" aria-controls="detail"><span>Projects</span><small>60 GB</small><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-check"></use></svg></button>
+                <button type="button" data-tile="System" aria-pressed="false" aria-controls="detail"><span>System</span><small>36 GB</small><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-check"></use></svg></button>
+                <button type="button" data-tile="Other" aria-pressed="false" aria-controls="detail"><span>Other</span><small>24 GB</small><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-check"></use></svg></button>
+              </div>
+              <div id="detail" aria-live="polite" aria-atomic="true">
+                <h3 id="tile-name">Users</h3>
+                <p id="tile-size">160 GB · 40% of used space</p>
+                <dl id="tile-list">
+                  <div><dt>Videos</dt><dd>92 GB</dd></div>
+                  <div><dt>Photos</dt><dd>40 GB</dd></div>
+                  <div><dt>Downloads</dt><dd>28 GB</dd></div>
+                </dl>
+                <p id="tile-note">Start with large videos. Check for duplicate copies before recycling one.</p>
+              </div>
             </div>
           </div>
+          <p class="tip"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-search"></use></svg> <span>In the desktop app, press <kbd>Ctrl</kbd> + <kbd>K</kbd> to find a name or extension anywhere in your scan.</span></p>
+        </section>
 
-          <div class="mode-grid">
-            <div class="rfs-card mode-card">
-              <span class="rfs-badge b-steel"><span class="k">[scan]</span> Engine</span>
-              <div class="val" id="m-scanner">NtQueryDirectoryFile + relative NtOpenFile</div>
-              <p class="note" id="m-scanner-note">Parallel rayon pool (one thread per logical CPU). About 19 s warm or 55 s cold on 2.14M files. Never follows junctions or hydrates OneDrive files.</p>
-            </div>
-            <div class="rfs-card mode-card">
-              <span class="rfs-badge b-steel"><span class="k">[disk]</span> Hard links</span>
-              <div class="val" id="m-links">Counted per directory entry</div>
-              <p class="note" id="m-links-note">Hard-linked OS folders such as <code>C:\Windows\WinSxS</code> read larger than physical disk usage until elevated.</p>
-            </div>
-            <div class="rfs-card mode-card">
-              <span class="rfs-badge b-beacon"><span class="k">[apps]</span> Last-used signals</span>
-              <div class="val" id="m-usage">Processes, Windows PCA, Steam, UserAssist</div>
-              <p class="note" id="m-usage-note">Matches running processes, Windows 11 PCA launch logs, Steam manifests and <code>localconfig.vdf</code>, and Explorer UserAssist across desktop and Store apps.</p>
-            </div>
-            <div class="rfs-card mode-card">
-              <span class="rfs-badge b-ok"><span class="k">[act]</span> Cleanup reach</span>
-              <div class="val" id="m-cleanup">User temp, caches, build folders, Recycle Bin, uninstallers</div>
-              <p class="note" id="m-cleanup-note">System-owned caches (<code>C:\Windows\Temp</code> and <code>SoftwareDistribution\Download</code>) stay read-only until elevated.</p>
-            </div>
+        <section class="section modes" id="pipeline" aria-labelledby="pipeline-title">
+          <div>
+            <p class="eyebrow">Windows access</p>
+            <h2 id="pipeline-title">How a scan works</h2>
+            <p class="explain">Start with a normal scan. Disk Sift reports folders it couldn’t read. You can review those results or restart as administrator for broader access.</p>
+            <div class="options" role="group" aria-label="Compare scan modes">
+  <button type="button" data-mode="standard" aria-pressed="true">Standard</button>
+  <button type="button" data-mode="admin" aria-pressed="false">Administrator</button>
+</div>
+          </div>
+          <div class="mode-copy" aria-live="polite" aria-atomic="true">
+            <div><h3 id="method">Standard access</h3><p id="mode-scan">Disk Sift lists files in parallel and reads their sizes. It skips junctions and leaves online-only files in the cloud.</p></div>
+            <div><h3>Hard links</h3><p id="mode-links">Several names can point to one file. A standard scan counts each name, so some Windows folders can look larger than they are.</p></div>
+            <div><h3>Cleanup options</h3><p id="mode-scope">Review your caches, downloads and build output. Some system folders remain unavailable.</p></div>
           </div>
         </section>
 
-        <section class="stack" id="rules" aria-labelledby="rules-title">
-          <div class="section-bar">
-            <div class="stack" style="gap:0.35rem">
-              <p class="eyebrow">Deterministic ranking</p>
-              <h2 id="rules-title">Suggestion rules</h2>
-              <p class="lede">Ranked safe → review → info, largest first. Nested suggestions are deduplicated and any item can be dismissed across sessions.</p>
-            </div>
-            <div id="risk-seg" class="rfs-segmented" role="radiogroup" aria-label="Filter rules by risk" style="--rfs-seg-count:4;--rfs-seg-idx:0">
-              <span class="rfs-seg-indicator" aria-hidden="true"></span>
-              <button type="button" role="radio" aria-checked="true" tabindex="0" data-risk="all">All</button>
-              <button type="button" role="radio" aria-checked="false" tabindex="-1" data-risk="safe">Safe</button>
-              <button type="button" role="radio" aria-checked="false" tabindex="-1" data-risk="review">Review</button>
-              <button type="button" role="radio" aria-checked="false" tabindex="-1" data-risk="info">Info</button>
-            </div>
+        <section class="section" id="rules" aria-labelledby="rules-title">
+          <p class="eyebrow">Cleanup suggestions</p>
+          <h2 id="rules-title">Choose what to review</h2>
+          <p class="explain">Size and age help Disk Sift flag items for review. Lower risk can still mean permanent deletion. Check the path and action for every selection.</p>
+          <div class="filter-row">
+            <div class="options" role="group" aria-label="Filter by level">
+  <button type="button" data-risk="all" aria-pressed="true">All</button>
+  <button type="button" data-risk="lower" aria-pressed="false">Lower risk</button>
+  <button type="button" data-risk="review" aria-pressed="false">Review first</button>
+  <button type="button" data-risk="info" aria-pressed="false">Information</button>
+</div>
+            <div id="rule-count" role="status">15 examples</div>
           </div>
-
-          <div class="rfs-table-wrap">
-            <table class="rules-table">
-              <thead>
-                <tr>
-                  <th>Category</th>
-                  <th>Targets</th>
-                  <th>Minimum</th>
-                  <th>Risk</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
+          <div class="rules-table">
+            <table aria-label="Examples of cleanup suggestions">
+              <thead><tr><th scope="col">Category</th><th scope="col">Minimum</th><th scope="col">Level</th><th scope="col">Action</th></tr></thead>
               <tbody id="rules-body">
-                <tr data-risk="safe">
-                  <td>Temporary &amp; dumps</td>
-                  <td><code>%TEMP%</code>, <code>C:\Windows\Temp</code>, <code>Minidump</code>, <code>CrashDumps</code>, WER</td>
-                  <td class="mono">10–50 MB</td>
-                  <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
-                  <td>Empty folder</td>
-                </tr>
-                <tr data-risk="safe">
-                  <td>Windows Update</td>
-                  <td><code>C:\Windows\SoftwareDistribution\Download</code> (admin)</td>
-                  <td class="mono">100 MB</td>
-                  <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
-                  <td>Empty folder</td>
-                </tr>
-                <tr data-risk="safe">
-                  <td>Shader &amp; browser caches</td>
-                  <td>D3DSCache, NVIDIA &amp; AMD shader caches, Chrome, Edge, Brave, Vivaldi caches, Playwright</td>
-                  <td class="mono">200–300 MB</td>
-                  <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
-                  <td>Empty folder</td>
-                </tr>
-                <tr data-risk="safe">
-                  <td>Package caches</td>
-                  <td>npm, pip, Yarn, Go, Cargo (cache + unpacked src), uv, Gradle, NuGet</td>
-                  <td class="mono">200 MB–1 GB</td>
-                  <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
-                  <td>Empty folder</td>
-                </tr>
-                <tr data-risk="safe">
-                  <td>Stale build output</td>
-                  <td><code>node_modules</code>, Cargo <code>target</code>, <code>.next</code>, <code>obj</code>, Gradle <code>build</code> untouched 14+ days</td>
-                  <td class="mono">100 MB</td>
-                  <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
-                  <td>Recycle</td>
-                </tr>
-                <tr data-risk="safe">
-                  <td>Recycle Bin</td>
-                  <td>Recycle Bin across all fixed drives</td>
-                  <td class="mono">100 MB</td>
-                  <td><span class="rfs-badge b-ok"><span class="k">[ok]</span> safe</span></td>
-                  <td>Empty Recycle Bin</td>
-                </tr>
-                <tr data-risk="review">
-                  <td>Active builds, stores &amp; IDEs</td>
-                  <td>Active build folders, Python <code>.venv</code>, pnpm store, Conda/Mamba, Rustup toolchains, JetBrains caches</td>
-                  <td class="mono">100 MB–1 GB</td>
-                  <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
-                  <td>Recycle / empty</td>
-                </tr>
-                <tr data-risk="review">
-                  <td>Model caches</td>
-                  <td>Hugging Face, Ollama, LM Studio, and PyTorch model weight caches</td>
-                  <td class="mono">500 MB–1 GB</td>
-                  <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
-                  <td>Empty folder</td>
-                </tr>
-                <tr data-risk="review">
-                  <td>Emulators &amp; disk images</td>
-                  <td>Android SDK system images / AVDs, old <code>.iso .img .vhd .vmdk .qcow2 .wim</code> (30+ days)</td>
-                  <td class="mono">500 MB–1 GB</td>
-                  <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
-                  <td>Recycle</td>
-                </tr>
-                <tr data-risk="review">
-                  <td>Old downloads &amp; large files</td>
-                  <td>Installers and archives in Downloads (30+ days), large videos and other files (180+ days)</td>
-                  <td class="mono">100 MB–2 GB</td>
-                  <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
-                  <td>Recycle</td>
-                </tr>
-                <tr data-risk="review">
-                  <td>Unused apps</td>
-                  <td>Desktop, Store, and game library apps unused 120+ days, or no record and installed 180+ days ago (1 GB+)</td>
-                  <td class="mono">300 MB</td>
-                  <td><span class="rfs-badge b-warn"><span class="k">[!]</span> review</span></td>
-                  <td>Uninstall + prompt</td>
-                </tr>
-                <tr data-risk="info">
-                  <td>Virtual disks &amp; OS files</td>
-                  <td>WSL2 (distro-named via Lxss) / Docker Desktop / Hyper-V <code>.vhdx</code> compaction hints, <code>hiberfil.sys</code>, <code>Windows.old</code></td>
-                  <td class="mono">2–4 GB+ / OS</td>
-                  <td><span class="rfs-badge b-steel"><span class="k">[i]</span> info</span></td>
-                  <td>Guidance only</td>
-                </tr>
+              <tr data-kind="lower">
+                <th scope="row">Temporary files<span>User and Windows temp folders</span></th>
+                <td data-label="Minimum">50 MB</td>
+                <td data-label="Level"><span class="rfs-badge b-ok"><span class="k">[ok]</span> Lower risk</span></td>
+                <td data-label="Action">Empty folder</td>
+              </tr>
+              <tr data-kind="lower">
+                <th scope="row">Crash reports<span>Minidumps and Windows error reports</span></th>
+                <td data-label="Minimum">10–50 MB</td>
+                <td data-label="Level"><span class="rfs-badge b-ok"><span class="k">[ok]</span> Lower risk</span></td>
+                <td data-label="Action">Empty folder</td>
+              </tr>
+              <tr data-kind="lower">
+                <th scope="row">Windows updates<span>Downloaded updates with admin access</span></th>
+                <td data-label="Minimum">100 MB</td>
+                <td data-label="Level"><span class="rfs-badge b-ok"><span class="k">[ok]</span> Lower risk</span></td>
+                <td data-label="Action">Empty folder</td>
+              </tr>
+              <tr data-kind="lower">
+                <th scope="row">Browser and shader caches<span>Local browser and graphics caches</span></th>
+                <td data-label="Minimum">200–300 MB</td>
+                <td data-label="Level"><span class="rfs-badge b-ok"><span class="k">[ok]</span> Lower risk</span></td>
+                <td data-label="Action">Empty folder</td>
+              </tr>
+              <tr data-kind="lower">
+                <th scope="row">Package caches<span>npm, pip, Cargo, Gradle and NuGet</span></th>
+                <td data-label="Minimum">200 MB–1 GB</td>
+                <td data-label="Level"><span class="rfs-badge b-ok"><span class="k">[ok]</span> Lower risk</span></td>
+                <td data-label="Action">Empty folder</td>
+              </tr>
+              <tr data-kind="lower">
+                <th scope="row">Old build folders<span>Build output unchanged for 14 days</span></th>
+                <td data-label="Minimum">100 MB</td>
+                <td data-label="Level"><span class="rfs-badge b-ok"><span class="k">[ok]</span> Lower risk</span></td>
+                <td data-label="Action">Recycle</td>
+              </tr>
+              <tr data-kind="lower">
+                <th scope="row">Recycle Bin<span>Deleted files on all drives</span></th>
+                <td data-label="Minimum">100 MB</td>
+                <td data-label="Level"><span class="rfs-badge b-ok"><span class="k">[ok]</span> Lower risk</span></td>
+                <td data-label="Action">Empty bin</td>
+              </tr>
+              <tr data-kind="review">
+                <th scope="row">Active builds<span>Current build folders and Python environments</span></th>
+                <td data-label="Minimum">100 MB</td>
+                <td data-label="Level"><span class="rfs-badge b-warn"><span class="k">[!]</span> Review first</span></td>
+                <td data-label="Action">Recycle</td>
+              </tr>
+              <tr data-kind="review">
+                <th scope="row">Models and tools<span>Model downloads, toolchains and IDE caches</span></th>
+                <td data-label="Minimum">500 MB–1 GB</td>
+                <td data-label="Level"><span class="rfs-badge b-warn"><span class="k">[!]</span> Review first</span></td>
+                <td data-label="Action">Empty folder</td>
+              </tr>
+              <tr data-kind="review">
+                <th scope="row">Old downloads<span>Installers and archives unchanged for 30 days</span></th>
+                <td data-label="Minimum">100–500 MB</td>
+                <td data-label="Level"><span class="rfs-badge b-warn"><span class="k">[!]</span> Review first</span></td>
+                <td data-label="Action">Recycle</td>
+              </tr>
+              <tr data-kind="review">
+                <th scope="row">Disk images<span>Install media unchanged for 30 days</span></th>
+                <td data-label="Minimum">500 MB</td>
+                <td data-label="Level"><span class="rfs-badge b-warn"><span class="k">[!]</span> Review first</span></td>
+                <td data-label="Action">Recycle</td>
+              </tr>
+              <tr data-kind="review">
+                <th scope="row">Large files<span>Videos and other files unchanged for 180 days</span></th>
+                <td data-label="Minimum">1–2 GB</td>
+                <td data-label="Level"><span class="rfs-badge b-warn"><span class="k">[!]</span> Review first</span></td>
+                <td data-label="Action">Recycle</td>
+              </tr>
+              <tr data-kind="review">
+                <th scope="row">Unused apps<span>No recorded use in the past 120 days</span></th>
+                <td data-label="Minimum">300 MB</td>
+                <td data-label="Level"><span class="rfs-badge b-warn"><span class="k">[!]</span> Review first</span></td>
+                <td data-label="Action">Uninstall</td>
+              </tr>
+              <tr data-kind="info">
+                <th scope="row">Virtual disks<span>Space in WSL and other virtual disks</span></th>
+                <td data-label="Minimum">2–4 GB</td>
+                <td data-label="Level"><span class="rfs-badge b-steel"><span class="k">[i]</span> Information</span></td>
+                <td data-label="Action">See options</td>
+              </tr>
+              <tr data-kind="info">
+                <th scope="row">Windows files<span>Hibernation files and previous Windows installs</span></th>
+                <td data-label="Minimum">Varies</td>
+                <td data-label="Level"><span class="rfs-badge b-steel"><span class="k">[i]</span> Information</span></td>
+                <td data-label="Action">See options</td>
+              </tr>
               </tbody>
             </table>
           </div>
+          <p class="footnote">App activity comes from local launch records. Gaps in those records can make an app appear unused. <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/USAGE.md#suggestion-rules">Read the full rules</a></p>
         </section>
 
-        <section class="two-col" id="safety" aria-labelledby="safety-title">
-          <div class="rfs-card stack">
-            <span class="rfs-badge b-ok"><span class="k">[ok]</span> explicit confirmation</span>
-            <h2 id="safety-title">What each action does</h2>
-            <dl class="spec-list">
-              <div>
-                <dt>Empty folder</dt>
-                <dd>Deletes contents inside verified cache or temp directories and keeps the directory. Locked or in-use files are skipped and reported.</dd>
-              </div>
-              <div>
-                <dt>Move to Recycle Bin</dt>
-                <dd>Uses COM <code>IFileOperation</code> with <code>FOFX_ADDUNDORECORD</code> and <code>FOFX_RECYCLEONDELETE</code> so long paths work reliably and Windows warns if an item exceeds the bin limit.</dd>
-              </div>
-              <div>
-                <dt>Uninstall &amp; leftover prompt</dt>
-                <dd>Runs each desktop app’s own registered uninstaller (converting <code>MsiExec /I</code> to <code>/X</code>) or <code>Remove-AppxPackage</code> for Store apps. When the uninstaller finishes, disk-sift lists remaining app data folders and prompts before moving anything to the Recycle Bin.</dd>
-              </div>
-              <div>
-                <dt>Duplicate finder &amp; LZX compression</dt>
-                <dd>On-demand 2-stage parallel SHA-256 duplicate finder (with smart canonical <code>[keep]</code> ranking) plus non-destructive NTFS LZX transparent compression (<code>compact.exe /exe:lzx</code>) for reclaiming space without deleting files.</dd>
-              </div>
-              <div>
-                <dt>Two-key MCP plans &amp; Never-Touch policy</dt>
-                <dd><code>disk-sift-cli mcp</code> exposes 22 non-destructive tools (including Restart Manager lock checks, Git repo guards, and orphaned AppData detection) and stages cleanup plans that can only run after your physical click inside <code>disk-sift</code>.</dd>
-              </div>
-            </dl>
+        <section class="section" id="safety" aria-labelledby="safety-title">
+          <p class="eyebrow">Before you confirm</p>
+          <h2 id="safety-title">What changes on disk</h2>
+          <div class="actions-grid">
+            <article><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-trash"></use></svg><h3>Empty a folder</h3><p>Clearing a cache deletes its contents permanently. Emptying the Recycle Bin affects every drive.</p></article>
+            <article><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-archive"></use></svg><h3>Recycle a file</h3><p>Windows moves the item to the Recycle Bin when possible. Watch for warnings about items too large to recycle.</p></article>
+            <article><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-package"></use></svg><h3>Uninstall an app</h3><p>The app’s uninstaller runs first. Disk Sift asks separately about any remaining data folders.</p></article>
           </div>
-
-          <div class="rfs-card stack">
-            <span class="rfs-badge b-fail"><span class="k">[x]</span> hard-coded guard</span>
-            <h2>Protected paths in Rust</h2>
-            <p class="lede" style="font-size:0.9rem">Every disk-changing function lives in <code>crates/sift-core/src/actions.rs</code> and runs <code>protected_reason()</code> before touching anything, regardless of UI input.</p>
-            <dl class="guard-list">
-              <div class="guard-row">
-                <dt>Drive roots &amp; volume metadata</dt>
-                <dd><code>C:\</code>, <code>D:\</code>, <code>$Recycle.Bin</code>, <code>System Volume Information</code>, <code>Recovery</code></dd>
-              </div>
-              <div class="guard-row">
-                <dt>Windows directory</dt>
-                <dd>All of <code>C:\Windows</code> except <code>Temp</code>, <code>SoftwareDistribution\Download</code>, and <code>Minidump</code></dd>
-              </div>
-              <div class="guard-row">
-                <dt>Program installations</dt>
-                <dd><code>Program Files</code>, <code>Program Files (x86)</code>, <code>ProgramData\Microsoft</code></dd>
-              </div>
-              <div class="guard-row">
-                <dt>Top-level user folders</dt>
-                <dd><code>Users</code>, profile root, <code>AppData</code>, <code>Documents</code>, <code>Desktop</code>, <code>Downloads</code>, <code>Pictures</code>, <code>Music</code>, <code>Videos</code>, <code>OneDrive</code></dd>
-              </div>
-            </dl>
-          </div>
+          <p class="tip"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-shield"></use></svg> <span>Disk Sift blocks changes to drive roots and protected Windows paths. If you connect an MCP client, it can read local results and propose changes. You approve each plan in the desktop app. <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/USAGE.md">Review the controls</a></span></p>
         </section>
 
-        <section class="stack-lg" id="install" aria-labelledby="install-title">
-          <div class="stack" style="gap:0.35rem">
-            <p class="eyebrow">Desktop + read-only terminal</p>
-            <h2 id="install-title">Build &amp; CLI</h2>
-            <p class="lede">No Node.js or frontend build step. Release builds link the MSVC runtime statically (zero external DLL dependencies) and require only Windows 10/11 x64 with WebView2.</p>
+        <section class="section start" id="install" aria-labelledby="install-title">
+          <div>
+            <p class="eyebrow">Release 0.4.0</p>
+            <h2 id="install-title">Get Disk Sift</h2>
+            <p class="explain">Extract the ZIP, keep both programs together and open <code>disk-sift.exe</code>. The desktop app needs Windows 10 or 11 x64 and WebView2.</p>
+            <div class="actions"><a class="rfs-btn rfs-btn-beacon" id="download" href="https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.4.0/disk-sift-v0.4.0-x86_64-pc-windows-msvc.zip"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-download"></use></svg> Download for Windows</a></div>
+            <p class="release"><a href="https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.4.0/SHA256SUMS.txt">SHA-256 checksums</a> · <a href="https://github.com/Real-Fruit-Snacks/disk-sift/releases">All releases</a></p>
           </div>
-
-          <div class="two-col">
+          <div class="terminal">
+            <h3>From PowerShell</h3>
+            <p>Run the CLI from the extracted folder, or build both programs from source.</p>
+            <div class="options" role="group" aria-label="PowerShell examples">
+  <button type="button" data-command="scan" aria-pressed="true">Scan</button>
+  <button type="button" data-command="compare" aria-pressed="false">Compare</button>
+  <button type="button" data-command="dupes" aria-pressed="false">Duplicates</button>
+  <button type="button" data-command="build" aria-pressed="false">Build</button>
+</div>
             <div class="rfs-code-card">
-              <div class="top-beam" aria-hidden="true"></div>
-              <div class="rfs-code-head">
-                <span class="rfs-badge b-steel"><span class="k">[powershell]</span> Build from source</span>
-                <button class="rfs-btn-copy-morph" type="button" data-copy="git clone https://github.com/Real-Fruit-Snacks/disk-sift.git&#10;cd disk-sift&#10;cargo build --release">
-                  <span class="rfs-copy-ico" aria-hidden="true">
-                    <svg class="ico-clip" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11"/><path d="M5 15H4V4h11v1"/></svg>
-                    <svg class="ico-check" viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>
-                  </span>
-                  <span class="copy-label">Copy</span>
-                </button>
-              </div>
-              <pre class="rfs-code-block"><code><span class="rfs-tok-fn">git</span> <span class="rfs-tok-kw">clone</span> <span class="rfs-tok-str">https://github.com/Real-Fruit-Snacks/disk-sift</span>
-<span class="rfs-tok-fn">cd</span> disk-sift
-<span class="rfs-tok-fn">cargo</span> <span class="rfs-tok-kw">build</span> <span class="rfs-tok-str">--release</span>
-
-<span class="rfs-tok-com"># Desktop app</span>
-<span class="rfs-tok-fn">.\target\release\disk-sift.exe</span></code></pre>
+              <div class="code-head"><span>PowerShell</span><button type="button" class="rfs-btn rfs-btn-ghost" id="copy-code"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-copy"></use></svg> <span>Copy</span></button></div>
+              <pre><code id="sample-code"><span class="rfs-tok-fn">.\disk-sift-cli.exe</span> scan <span class="rfs-tok-str">"C:\Projects"</span> <span class="rfs-tok-kw">--top</span> 10</code></pre>
             </div>
-
-            <div class="rfs-code-card">
-              <div class="top-beam" aria-hidden="true"></div>
-              <div class="rfs-code-head">
-                <span class="rfs-badge b-ok"><span class="k">[cli]</span> Read-only terminal</span>
-                <button class="rfs-btn-copy-morph" type="button" data-copy=".\target\release\disk-sift-cli.exe suggest C:">
-                  <span class="rfs-copy-ico" aria-hidden="true">
-                    <svg class="ico-clip" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11"/><path d="M5 15H4V4h11v1"/></svg>
-                    <svg class="ico-check" viewBox="0 0 24 24"><path d="M5 13l4 4L19 7"/></svg>
-                  </span>
-                  <span class="copy-label">Copy</span>
-                </button>
-              </div>
-              <pre class="rfs-code-block"><code><span class="rfs-tok-fn">disk-sift-cli</span> <span class="rfs-tok-kw">scan</span> C:
-<span class="rfs-tok-add">[ok]</span> C:\ scanned in 19.06 s (2,139,646 files)
-<span class="tok-warn">[!]</span>  132 folders skipped without admin rights
-
-<span class="rfs-tok-fn">disk-sift-cli</span> <span class="rfs-tok-kw">suggest</span> C: <span class="rfs-tok-str">--json</span>
-<span class="rfs-tok-fn">disk-sift-cli</span> <span class="rfs-tok-kw">dupes</span> C:\Users <span class="rfs-tok-str">--min-mb 25</span>
-<span class="rfs-tok-fn">disk-sift-cli</span> <span class="rfs-tok-kw">apps</span></code></pre>
-            </div>
-          </div>
-
-          <dl class="spec-list">
-            <div><dt><code>disk-sift-cli scan &lt;root&gt; [--top N] [--threads N] [--save] [--json]</code></dt><dd>Scans a fixed drive or folder, prints the largest folders and files by allocated bytes on disk, and optionally saves a snapshot to history.</dd></div>
-            <div><dt><code>disk-sift-cli search &lt;query&gt; [root]</code> · <code>breakdown [root]</code></dt><dd>Searches the scan tree by substring, glob (<code>*.vhdx</code>), category, size, or age, or prints a single-pass file-type breakdown with stale large-file totals.</dd></div>
-            <div><dt><code>disk-sift-cli history [root]</code> · <code>diff [root] [--since ID]</code></dt><dd>Lists rolling scan snapshots (up to 8 per drive/folder) and reports which folders grew or shrank most since an earlier snapshot.</dd></div>
-            <div><dt><code>disk-sift-cli suggest &lt;root&gt;</code> · <code>dupes &lt;root&gt; [--min-mb N]</code></dt><dd>Runs the full suggestion rule set (including WSL2, Docker, and model caches) or 2-stage SHA-256 duplicate detection with canonical copy ranking without modifying disk.</dd></div>
-            <div><dt><code>disk-sift-cli orphans</code> · <code>inspect &lt;path&gt;</code> · <code>compact-estimate &lt;path&gt;</code></dt><dd>Hunts orphaned AppData folders, runs Windows Restart Manager lock / hard-link / PE owner / Git safety forensics, and estimates non-destructive NTFS LZX compression savings.</dd></div>
-            <div><dt><code>disk-sift-cli health</code> · <code>anomalies</code> · <code>plans</code> · <code>apps</code> · <code>drives</code> · <code>mcp</code></dt><dd>Prints composite storage health, multi-snapshot growth velocity and runway, staged plans, apps, or fixed drives, or starts the non-destructive MCP server (22 tools, 5 prompts, 5 <code>sift://</code> resources). Respects <code>NO_COLOR</code>; exit codes <code>0</code> ok, <code>1</code> error, <code>2</code> usage.</dd></div>
-          </dl>
-        </section>
-
-        <section class="two-col-top" aria-label="Tested on and known limits">
-          <div class="stack">
-            <h2>Tested on</h2>
-            <ul class="plain-list">
-              <li><strong>Windows 11 x64</strong>, Rust stable: daily workstation with 2.1M+ file NTFS SSD (both standard user and administrator modes).</li>
-              <li><strong>Windows Server (GitHub Actions)</strong>: <code>cargo fmt</code>, <code>cargo clippy -D warnings</code>, unit test suite, and locked release build on every push.</li>
-              <li><strong>Not supported:</strong> Linux and macOS (scanner uses Windows NT directory and NTFS volume APIs directly).</li>
-            </ul>
-          </div>
-          <div class="stack">
-            <h2>Known limits</h2>
-            <ul class="plain-list">
-              <li>Without admin rights, hard links are counted per directory entry (making <code>C:\Windows\WinSxS</code> appear larger); running as administrator switches to direct <code>$MFT</code> reading and deduplicates them.</li>
-              <li>NTFS directory entries can lag slightly for files that are currently open and growing until closed.</li>
-              <li>CLI tools and background runtimes that never open a window may show no launch record without admin; elevated mode adds Prefetch.</li>
-              <li>Removable, optical, and network drives are omitted from the drive picker (use <strong>Folder</strong> to scan a specific path).</li>
-            </ul>
+            <p class="guide" id="command-note">Replace <code>C:\Projects</code> with your folder. This lists the largest files and folders.</p>
+            <p class="visually-hidden" role="status" id="copy-result"></p>
+            <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/USAGE.md#cli">See all CLI commands <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-up-right"></use></svg></a>
           </div>
         </section>
-
-        <footer>
-          <p><strong>disk-sift 0.3.0</strong> · MIT License · an <a href="https://real-fruit-snacks.github.io/">RFS</a> tool</p>
-          <div class="foot-links">
-            <a href="https://github.com/Real-Fruit-Snacks/disk-sift">Source</a>
-            <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/USAGE.md">Usage</a>
-            <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/ARCHITECTURE.md">Architecture</a>
-            <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/DEVELOPMENT.md">Development</a>
-            <a href="https://github.com/Real-Fruit-Snacks/disk-sift/releases">Releases</a>
-            <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/CHANGELOG.md">Changelog</a>
-            <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/SECURITY.md">Security</a>
-          </div>
-        </footer>
-
       </div>
     </main>
+    <footer>
+      <div class="wrap footer-inner">
+        <span>Disk Sift by <a href="https://github.com/Real-Fruit-Snacks">Real-Fruit-Snacks</a></span>
+        <a href="https://github.com/Real-Fruit-Snacks/disk-sift">GitHub</a>
+        <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/docs/USAGE.md">User guide</a>
+        <a href="https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/LICENSE">MIT license</a>
+        <a href="#top">Back to top</a>
+      </div>
+    </footer>
   </div>
-
-  <div id="site-toasts" class="rfs-toast-region" popover="manual" role="region" aria-label="Notifications"></div>
-  <p id="site-live" class="visually-hidden" role="status" aria-live="polite"></p>
-  <script src="site.js"></script>
 </body>
 </html>

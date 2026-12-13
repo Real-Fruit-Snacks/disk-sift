@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -29,7 +29,14 @@ jobs:
             Write-Error "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $ver"
             exit 1
           }
+          $desktop = Get-Content app/tauri.conf.json -Raw | ConvertFrom-Json
+          if ("v$($desktop.version)" -ne $ver) {
+            throw "Disk Sift version does not match Cargo.toml"
+          }
           "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Test Windows build
+        run: cargo test --workspace --locked
 
       - name: Build release binaries
         run: cargo build --release --locked
@@ -39,7 +46,11 @@ jobs:
           $ver = $env:VERSION
           $stage = "release/disk-sift-$ver-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item target/release/disk-sift.exe, target/release/disk-sift-cli.exe, README.md, LICENSE, CHANGELOG.md $stage
+          Copy-Item -LiteralPath target/release/disk-sift.exe, target/release/disk-sift-cli.exe, LICENSE, docs/USAGE.md, docs/assets/fonts/OFL.txt -Destination $stage
+          $reported = & "$stage/disk-sift-cli.exe" --version
+          if ($LASTEXITCODE -ne 0 -or $reported -notlike "* $($ver.TrimStart('v'))") {
+            throw "The packaged CLI reported an unexpected version"
+          }
           $zip = "release/disk-sift-$ver-x86_64-pc-windows-msvc.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
@@ -49,6 +60,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: disk-sift-windows-x64
+          if-no-files-found: error
           path: |
             release/*.zip
             release/SHA256SUMS.txt

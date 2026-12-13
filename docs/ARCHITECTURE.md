@@ -3,10 +3,17 @@
 ```text
 disk-sift/
   crates/sift-core   scanner, MFT reader, cache, search, breakdown, diff, dupes, apps, usage, rules, forensics, optimize, policy, plans, actions, mcp
-  crates/sift-cli    disk-sift-cli, read-only CLI and non-destructive stdio MCP server over sift-core
+  crates/sift-cli    disk-sift-cli, local scan reports, snapshots and stdio MCP server
   app/               Tauri 2 shell: commands, plan watcher, execution guards, app icons, Explorer menu, window chrome
-  ui/                static HTML/CSS/JS, Cyclorama Dawn tokens and self-hosted fonts
+  ui/                desktop HTML, CSS and JavaScript
+  docs/              product site, shared assets and technical guides
 ```
+
+## Desktop assets and events
+
+`app/build.rs` stages the three `ui/` files plus an explicit list of shared files from `docs/` in `app/gen/frontend/`. Tauri embeds that directory at compile time. The desktop window runs offline and loads local fonts. Both executables use `app/icons/icon.ico` for Windows resources.
+
+The window listens for progress, phase, completion and cache events before starting the first scan. It switches to the running state before invoking `start_scan`, since a small folder can finish immediately. The UI discards replies from older scans and redraws maps from their CSS dimensions at the current device scale. Tables expose the same file actions to keyboard users.
 
 ## Scanner
 
@@ -61,7 +68,7 @@ After an uninstaller exits and the app disappears from the installed list, `apps
 
 ## Rules & Actions
 
-`rules.rs` produces `Suggestion { category, title, path, bytes, reason, risk, action }`, drops nested suggestions, and ranks safe → review → info, largest first.
+`rules.rs` produces `Suggestion { category, title, path, bytes, reason, risk, action }`, drops nested suggestions, and orders the groups by lower risk, review and information, largest first.
 
 `actions.rs` is the only code that changes the disk. Every entry point calls `protected_reason(path)` first (lexical normalization, ADS `:` rejection, and fail-closed `\\?\` canonical verification via `GetFinalPathNameByHandleW`). Recycle uses COM `IFileOperation` (`FOFX_ADDUNDORECORD | FOFX_RECYCLEONDELETE`); non-destructive LZX compression (`compress_lzx`) verifies fixed NTFS drives and avoids reparse/cloud traversal before running `%SystemRoot%\System32\compact.exe /exe:lzx`; Explorer reveal uses `ILCreateFromPathW` + `SHOpenFolderAndSelectItems`; uninstallers run through `ShellExecuteExW` (`SEE_MASK_NOCLOSEPROCESS`) so their own manifests can request elevation and disk-sift can wait for completion.
 

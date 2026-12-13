@@ -1,6 +1,6 @@
 [package]
 name = "sift-cli"
-description = "Command-line front end for disk-sift"
+description = "Disk Sift command line for Windows"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -18,3 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 windows-sys.workspace = true
 clap = { version = "4.6", features = ["derive"] }
+
+[target.'cfg(windows)'.build-dependencies]
+tauri-winres = "0.3.7"

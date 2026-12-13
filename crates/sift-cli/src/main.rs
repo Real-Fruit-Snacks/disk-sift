@@ -12,7 +12,8 @@ use sift_core::{scan, Progress, ScanOptions};
 #[command(
     name = "disk-sift-cli",
     version,
-    about = "Find large files and unused apps on Windows drives"
+    about = "Find large files and unused apps on Windows drives",
+    after_help = "Examples\n  disk-sift-cli.exe scan C:\\Projects --top 10\n  disk-sift-cli.exe search \"*.zip\" C:\\Projects --files-only --json\n\nScans stay on this PC. Use scan --save to compare results later."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -40,14 +41,14 @@ enum Command {
     },
     /// List fixed drives with free space.
     Drives,
-    /// List installed desktop, Microsoft Store, and game library apps with size and last use.
+    /// List installed apps, sizes and last use.
     Apps,
-    /// Scan a drive or folder and print removal suggestions. Changes nothing.
+    /// List cleanup suggestions without changing files.
     Suggest {
         /// Drive or folder, for example C:
         root: String,
     },
-    /// Scan a drive or folder and list duplicate files. Changes nothing.
+    /// Find duplicate files without removing them.
     Dupes {
         /// Drive or folder, for example C:\Users
         root: String,
@@ -55,7 +56,7 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         min_mb: u64,
     },
-    /// Instant search across the cached scan (or a fresh scan of a path).
+    /// Search a saved scan or scan a new folder.
     Search {
         /// Substring or glob pattern (supports * and ?).
         query: String,
@@ -86,7 +87,7 @@ enum Command {
         #[arg(long)]
         fresh: bool,
     },
-    /// Show file-type category breakdown and stale large-file totals.
+    /// Group files by type and show large, older files.
     Breakdown {
         /// Optional drive or folder root (defaults to latest cached scan).
         root: Option<String>,
@@ -99,7 +100,7 @@ enum Command {
         /// Optional drive or folder root to filter.
         root: Option<String>,
     },
-    /// Compare two saved scan snapshots to see which folders grew or shrank.
+    /// Compare two scans and list changes by folder.
     Diff {
         /// Optional drive or folder root (defaults to latest cached scan).
         root: Option<String>,
@@ -113,9 +114,9 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
-    /// Run a non-destructive Model Context Protocol (MCP) server over stdio.
+    /// Connect a local MCP client over standard input and output.
     Mcp,
-    /// Hunt for orphaned AppData, ProgramData, and profile folders from uninstalled apps.
+    /// Find folders left behind after uninstalling apps.
     Orphans {
         /// Minimum folder size in MiB.
         #[arg(long, default_value_t = 25)]
@@ -124,22 +125,22 @@ enum Command {
         #[arg(long, default_value_t = 30)]
         top: usize,
     },
-    /// Deep read-only forensic inspection (locks, hard links, owner, Git safety, policy).
+    /// Show file ownership, locks, links and cleanup restrictions.
     Inspect {
         /// Local Windows file or folder path.
         path: String,
     },
-    /// Estimate non-destructive NTFS LZX transparent compression savings on a path.
+    /// Estimate space savings from NTFS compression.
     CompactEstimate {
         /// Local NTFS file or folder path.
         path: String,
     },
-    /// Show composite storage health briefing (drives, safe wins, orphans, VHDX, runway, policy).
+    /// Summarize storage use and cleanup options.
     Health {
         /// Optional drive or folder root (defaults to latest cached scan).
         root: Option<String>,
     },
-    /// Analyze snapshot history for growth velocity, runway days, and runaway leaks/spikes.
+    /// Find unusual growth across saved scans.
     Anomalies {
         /// Optional drive or folder root (defaults to latest cached scan).
         root: Option<String>,
@@ -150,7 +151,7 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
-    /// List staged cleanup plans and human-approved execution receipts (read-only).
+    /// List proposed changes and results from approved plans.
     Plans,
 }
 
@@ -373,7 +374,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 writeln!(
                     stdout,
-                    "{} total {} across {} files; {} in {} stale large files (>=100 MB, >=180d)",
+                    "{} total {} across {} files. {} in {} older files (100 MB or more, 180+ days)",
                     out.ok(),
                     human(rep.total_bytes),
                     rep.total_files,
@@ -792,7 +793,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 .ok();
                 writeln!(
                     stdout,
-                    "{} estimated savings: {} ({:.1}%) — recommended: {}",
+                    "{} estimated savings: {} ({:.1}%) | recommended: {}",
                     out.ok(),
                     human(est.estimated_savings_bytes),
                     est.estimated_savings_pct,
@@ -839,7 +840,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 writeln!(
                     stdout,
-                    "{} safe reclaimable: {} | review: {} | orphans: {} ({}) | vhdx: {} ({}) | pending plans: {}",
+                    "{} lower risk: {} | review: {} | orphans: {} ({}) | vhdx: {} ({}) | pending plans: {}",
                     out.info(),
                     human(rep.safe_reclaimable_bytes),
                     human(rep.review_reclaimable_bytes),
@@ -1007,7 +1008,7 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 writeln!(
                     stdout,
-                    "{} scanned {} in {:.2} s: {} files, {} folders, {} on disk ({} threads)",
+                    "{} scanned {} in {:.2} s\n     files: {}  |  folders: {}  |  on disk: {}  |  threads: {}",
                     out.ok(),
                     r.root,
                     r.elapsed_ms as f64 / 1000.0,
@@ -1020,17 +1021,24 @@ fn run(cli: Cli) -> Result<(), String> {
                 if r.denied > 0 {
                     writeln!(
                         stdout,
-                        "{} {} folders could not be read without admin rights",
+                        "{} folders skipped because access was denied: {}",
                         out.warn(),
                         r.denied
                     )
                     .ok();
                 }
-                writeln!(stdout, "\n{} largest top-level folders", out.info()).ok();
+                if save && !r.cancelled {
+                    writeln!(stdout, "{} saved this scan to local history", out.ok()).ok();
+                }
+                if !folders.is_empty() {
+                    writeln!(stdout, "\n{} largest top-level folders", out.info()).ok();
+                }
                 for (p, b) in &folders {
                     writeln!(stdout, "  {:>10}  {p}", human(*b)).ok();
                 }
-                writeln!(stdout, "\n{} largest files", out.info()).ok();
+                if !files.is_empty() {
+                    writeln!(stdout, "\n{} largest files", out.info()).ok();
+                }
                 for (p, b) in &files {
                     writeln!(stdout, "  {:>10}  {p}", human(*b)).ok();
                 }
@@ -1052,8 +1060,11 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            let out = Out::new();
-            eprintln!("{} {msg}", out.tag("[x]", (255, 92, 108)));
+            if std::io::stderr().is_terminal() {
+                eprintln!("{} {msg}", Out::new().tag("[x]", (255, 92, 108)));
+            } else {
+                eprintln!("[x] {msg}");
+            }
             ExitCode::from(1)
         }
     }

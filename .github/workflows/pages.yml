@@ -21,9 +21,19 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/configure-pages@v5
+      - name: Stage the public page
+        run: |
+          mkdir -p public/assets/fonts
+          cp docs/index.html docs/styles.css docs/site.js docs/manifest.webmanifest public/
+          cp docs/favicon.ico docs/favicon-16.png docs/favicon-32.png docs/favicon-48.png public/
+          cp docs/icon.svg docs/apple-touch-icon.png docs/icon-192.png docs/icon-512.png docs/icon-maskable-512.png public/
+          cp docs/assets/rfs-fonts.css docs/assets/rfs.css docs/assets/rfs-components.css docs/assets/appearance.js public/assets/
+          cp docs/assets/rfs-motion.js docs/assets/rfs-icons.svg docs/assets/lift.svg docs/assets/social-dark.png public/assets/
+          cp docs/assets/afterglow-dark-static.png docs/assets/afterglow-light-static.png public/assets/
+          cp docs/assets/fonts/*.woff2 docs/assets/fonts/OFL.txt public/assets/fonts/
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: './docs'
+          path: './public'
 
   deploy:
     needs: build

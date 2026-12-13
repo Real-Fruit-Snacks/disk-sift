@@ -1,21 +1,28 @@
 {
-  "name": "disk-sift",
-  "short_name": "disk-sift",
+  "name": "Disk Sift",
+  "short_name": "Disk Sift",
   "description": "Find large files and unused apps on Windows drives",
   "start_url": "./",
-  "display": "standalone",
+  "scope": "./",
+  "display": "browser",
   "background_color": "#050507",
   "theme_color": "#050507",
   "icons": [
     {
-      "src": "assets/icon-192.png",
+      "src": "icon-192.png",
       "sizes": "192x192",
       "type": "image/png"
     },
     {
-      "src": "assets/icon-512.png",
+      "src": "icon-512.png",
       "sizes": "512x512",
       "type": "image/png"
+    },
+    {
+      "src": "icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

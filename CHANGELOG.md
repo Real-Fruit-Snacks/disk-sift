@@ -1,6 +1,15 @@
 # Changelog
 
-All notable changes to disk-sift. Versions follow SemVer; tags are `vX.Y.Z`.
+Disk Sift releases use `vX.Y.Z` tags.
+
+## 0.4.0
+
+- Start from a drive list with used and free space, or choose a folder. Open **New scan** to change locations.
+- Move through the seven views with the arrow keys. The storage map now accounts for display scaling and redraws after a resize.
+- Review the exact locations and actions in a cleanup plan before applying changes. Cancel is selected by default.
+- Keep the selected comparison when switching views. Fast scans and late responses no longer replace newer results.
+- Use the new Disk Sift icon on both Windows programs. CLI help now includes examples and scan output distinguishes history saves.
+- Explore a fictional drive on the project page and filter cleanup examples by risk.
 
 ## 0.3.0
 

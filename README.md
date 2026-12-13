@@ -4,38 +4,44 @@ Find large files and unused apps on Windows drives
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cover-dark.svg">
-  <img alt="disk-sift: a Windows drive goes in, ranked removal suggestions come out" src="docs/assets/cover-light.svg" width="100%">
+  <img src="docs/assets/cover-light.svg" alt="Disk Sift. A bright orange block lifts out of a steel storage map above an alpine lake." width="100%">
 </picture>
 
+[Download for Windows](https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.4.0/disk-sift-v0.4.0-x86_64-pc-windows-msvc.zip) · [Try the sample drive](https://real-fruit-snacks.github.io/disk-sift/#preview) · [All releases](https://github.com/Real-Fruit-Snacks/disk-sift/releases)
+
+## Start a scan
+
+Use Windows 10 or 11 x64 with WebView2. The ZIP includes the portable desktop app and CLI.
+
+1. Extract the ZIP and keep both programs together.
+2. Open `disk-sift.exe` and choose a folder or scan a drive.
+3. Select a tile to explore a folder, or press <kbd>Ctrl</kbd> + <kbd>K</kbd> to search the scan.
+
+## Review the results
+
+- Sort files by space on disk and check for identical copies.
+- Compare saved scans to find the folders that grew.
+- Review installed apps by size and last recorded use.
+- Check the path and action before confirming cleanup. Emptying a cache permanently deletes its contents.
+
+Scans and history stay on your PC. No account or telemetry. An optional MCP client can read scan results and propose a plan for you to review.
+
+## Use PowerShell
+
+Run from the extracted folder. Replace `C:\Projects` with the folder you want to inspect.
+
 ```powershell
-git clone https://github.com/Real-Fruit-Snacks/disk-sift.git
-cd disk-sift
-cargo build --release
-
-# Desktop app
-.\target\release\disk-sift.exe
-
-# Same scan and rules from a terminal, read-only
-.\target\release\disk-sift-cli.exe suggest C:
+.\disk-sift-cli.exe scan "C:\Projects" --top 10
+.\disk-sift-cli.exe search "*.zip" "C:\Projects" --files-only --json
 ```
-
-- **Local-first:** Runs on your machine with zero accounts, telemetry or network calls.
-- **Fast scanning, history and anomalies:** Walks a fixed drive in parallel (~19 s warm for 2.1M files without admin), switches to direct NTFS `$MFT` reading when elevated, caches rolling snapshots, and tracks growth velocity, leaks and free-space runway.
-- **Forensics, search, duplicates and compression:** Instant `Ctrl+K` drive-wide search, file-type breakdown, smart canonical-ranked SHA-256 duplicates, Windows Restart Manager lock checks, Git dirty-repo guards, orphaned AppData detection, non-destructive NTFS LZX compression estimation, and desktop/Store/game library inventory.
-- **Two-key MCP server and safety policy:** `disk-sift-cli mcp` exposes 22 non-destructive tools, 5 guided prompts and 5 live `sift://` resources. Assistants can stage cleanup plans for human review inside `disk-sift`, constrained by hard-coded OS guards and your Never-Touch Policy—zero destructive MCP tools exist.
-- **Nothing changes without asking:** Every removal or compression names its exact target in a confirmation dialog. After uninstalling an app, disk-sift prompts before touching any leftover `AppData` folders.
-- **Similar to:** WinDirStat, WizTree or TreeSize for seeing what fills a drive, plus duplicate-file, unused-app, forensic and MCP-assisted cleanup workflows.
-- **Platforms:** Windows 10 and 11, x64, with the WebView2 runtime (included in Windows 11).
 
 ## Documentation
 
-- [Project Page](https://real-fruit-snacks.github.io/disk-sift/)
-- [Usage, CLI and suggestion rules](docs/USAGE.md)
-- [Architecture and scanner design](docs/ARCHITECTURE.md)
-- [Development and testing](docs/DEVELOPMENT.md)
-- [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
-- [Issues](https://github.com/Real-Fruit-Snacks/disk-sift/issues): questions and bug reports
+- [Desktop controls, CLI and cleanup rules](docs/USAGE.md)
+- [Build and test](docs/DEVELOPMENT.md) · [Architecture](docs/ARCHITECTURE.md)
+- [Release notes](CHANGELOG.md) · [Report a security issue](SECURITY.md)
+- [Issues](https://github.com/Real-Fruit-Snacks/disk-sift/issues) for bugs and feature requests
 
 ## License
 
-Free to use, modify, and share under the [MIT License](LICENSE).
+[MIT](LICENSE)

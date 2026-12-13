@@ -1,80 +1,68 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#050507">
-  <script src="theme-boot.js"></script>
-  <title>disk-sift — Real-Fruit-Snacks</title>
-  <link rel="stylesheet" href="assets/fonts.css">
+  <script src="assets/appearance.js"></script>
+  <title>Disk Sift</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="assets/rfs-fonts.css">
   <link rel="stylesheet" href="assets/rfs.css">
   <link rel="stylesheet" href="assets/rfs-components.css">
   <link rel="stylesheet" href="app.css">
 </head>
 <body class="rfs-shell">
   <header class="rfs-shell-header hdr">
-    <div class="hdr-beam" aria-hidden="true"></div>
-    <div class="hdr-row">
-      <div class="brand">
-        <img src="assets/mark.svg" alt="" width="24" height="24">
-        <span>disk-sift</span>
-      </div>
-      <span class="hdr-sep" aria-hidden="true"></span>
-      <div class="hdr-controls">
-        <div class="scan-group">
-          <label class="visually-hidden" for="drive-select">Drive</label>
-          <select id="drive-select" class="rfs-select" aria-label="Drive to scan"></select>
-          <button id="scan-btn" class="rfs-btn rfs-btn-horizon" type="button" title="Scan selected drive">
-            <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-search"/></svg>
-            <span>Scan</span>
-          </button>
-        </div>
-        <button id="pick-folder-btn" class="rfs-btn rfs-btn-ghost hdr-ghost" type="button" title="Scan a specific folder">
-          <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-folder"/></svg>
-          <span>Folder</span>
-        </button>
-        <button id="cancel-btn" class="rfs-btn rfs-btn-fault-outline hdr-stop" type="button" hidden>Stop</button>
-      </div>
-      <div class="hdr-end">
-        <button id="search-open-btn" class="search-trigger" type="button" title="Search entire scan (Ctrl+K)">
-          <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-search"/></svg>
-          <span class="search-trigger-label">Search scan…</span>
-          <kbd class="rfs-kbd">Ctrl K</kbd>
-        </button>
-        <button id="settings-btn" class="rfs-btn rfs-btn-ghost hdr-icon-btn" type="button" title="Tools, Explorer menu &amp; MCP" aria-label="Tools, Explorer menu and MCP">
-          <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-settings"/></svg>
-        </button>
-        <button id="theme-btn" class="theme-toggle" type="button" aria-pressed="false" aria-label="Switch between LX 263 Dark and LX 512 Light">
-          <span class="sw" aria-hidden="true"></span>
-          <span class="t-dark">LX 263</span>
-          <span class="t-light">LX 512</span>
-        </button>
-      </div>
-    </div>
-    <div class="hdr-nav-row">
-      <nav class="rfs-tablist" role="tablist" aria-label="Views">
-        <button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0">Overview</button>
-        <button role="tab" id="tab-suggest" aria-controls="panel-suggest" aria-selected="false" tabindex="-1">Suggestions <span class="count" id="suggest-count"></span></button>
-        <button role="tab" id="tab-folders" aria-controls="panel-folders" aria-selected="false" tabindex="-1">Folders</button>
-        <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="false" tabindex="-1">Large files</button>
-        <button role="tab" id="tab-dupes" aria-controls="panel-dupes" aria-selected="false" tabindex="-1">Duplicates <span class="count" id="dupes-count"></span></button>
-        <button role="tab" id="tab-changes" aria-controls="panel-changes" aria-selected="false" tabindex="-1">Changes</button>
-        <button role="tab" id="tab-apps" aria-controls="panel-apps" aria-selected="false" tabindex="-1">Apps <span class="count" id="apps-count"></span></button>
-      </nav>
-      <div class="hdr-status">
-        <span id="mode-badge" class="rfs-badge b-steel"><span class="k">[i]</span> standard user</span>
-        <button id="elevate-btn" class="rfs-btn rfs-btn-ghost rfs-btn-sm hdr-elevate" type="button" title="Restart as administrator for direct NTFS $MFT scans">
-          <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-shield"/></svg>
-          <span>Admin mode</span>
-        </button>
-      </div>
+    <h1 class="brand"><img src="icon.svg" alt="" width="36" height="36">Disk Sift</h1>
+    <button id="search-open-btn" type="button" aria-keyshortcuts="Control+k" disabled>
+      <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-search"></use></svg> <span>Search this scan</span> <kbd>Ctrl K</kbd>
+    </button>
+    <div class="header-actions">
+      <button id="new-scan" type="button" class="rfs-btn rfs-btn-beacon" hidden>
+        <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-plus"></use></svg> New scan
+      </button>
+      <button id="settings-btn" type="button" class="rfs-btn rfs-btn-ghost" title="Tools and settings" aria-label="Tools and settings">
+        <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-sliders"></use></svg> <span>Tools</span>
+      </button>
+      <button id="theme-btn" type="button" class="rfs-btn rfs-btn-ghost" aria-pressed="false" aria-label="Light mode" title="Switch to light mode">
+        <svg class="rfs-icon dark-only" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-sun"></use></svg><svg class="rfs-icon light-only" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-moon"></use></svg>
+      </button>
     </div>
   </header>
-
-  <div class="rfs-scroll-region" id="page-scroll" tabindex="-1">
-    <main class="wrap">
-
+  <div class="desk">
+    <aside class="rail" aria-label="Workspace">
+      <nav class="rfs-tablist" role="tablist" aria-label="Views" aria-orientation="vertical">
+        <button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" tabindex="0" title="Overview">
+          <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-capture"></use></svg> <span>Overview</span>
+        </button>
+        <button role="tab" id="tab-suggest" aria-controls="panel-suggest" aria-selected="false" tabindex="-1" title="Suggestions">
+          <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-check-circle"></use></svg> <span>Suggestions</span> <span class="count" id="suggest-count"></span>
+        </button>
+        <button role="tab" id="tab-folders" aria-controls="panel-folders" aria-selected="false" tabindex="-1" title="Folders">
+          <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-folder"></use></svg> <span>Folders</span>
+        </button>
+        <button role="tab" id="tab-files" aria-controls="panel-files" aria-selected="false" tabindex="-1" title="Large files">
+          <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-file"></use></svg> <span>Large files</span>
+        </button>
+        <button role="tab" id="tab-dupes" aria-controls="panel-dupes" aria-selected="false" tabindex="-1" title="Duplicates">
+          <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-copy"></use></svg> <span>Duplicates</span> <span class="count" id="dupes-count"></span>
+        </button>
+        <button role="tab" id="tab-changes" aria-controls="panel-changes" aria-selected="false" tabindex="-1" title="Changes">
+          <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-diff"></use></svg> <span>Changes</span>
+        </button>
+        <button role="tab" id="tab-apps" aria-controls="panel-apps" aria-selected="false" tabindex="-1" title="Apps">
+          <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-package"></use></svg> <span>Apps</span> <span class="count" id="apps-count"></span>
+        </button>
+      </nav>
+      <div class="access">
+        <span id="mode-badge"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-shield"></use></svg> Standard access</span>
+        <button id="elevate-btn" type="button" title="Restart as administrator">Run as admin <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-up-right"></use></svg></button>
+      </div>
+    </aside>
+    <div class="rfs-scroll-region" id="page-scroll" tabindex="-1">
+      <main class="wrap" aria-label="Disk Sift">
       <!-- Pending staged cleanup plan banner -->
       <div id="plan-banner" class="plan-banner" role="region" aria-label="Pending cleanup plan" hidden>
         <div class="plan-banner-copy">
@@ -83,73 +71,102 @@
           <span id="plan-banner-meta" class="mono mute"></span>
         </div>
         <div class="row">
-          <button id="plan-banner-review" class="rfs-btn rfs-btn-horizon rfs-btn-sm" type="button">Review plan</button>
+          <button id="plan-banner-review" class="rfs-btn rfs-btn-beacon rfs-btn-sm" type="button">Review plan</button>
           <button id="plan-banner-dismiss" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button">Dismiss</button>
         </div>
       </div>
 
-      <!-- Overview -->
       <section id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
-        <div class="drive-grid" id="drive-grid"></div>
+        <div id="overview-empty">
+          <div class="welcome">
+            <div class="landscape" aria-hidden="true">
+              <img class="dark-only" src="assets/afterglow-dark-static.png" alt="">
+              <img class="light-only" src="assets/afterglow-light-static.png" alt="">
+            </div>
+            <div class="welcome-copy">
+              <h2>Scan your storage</h2>
+              <p>Pick a drive below or choose a folder. You can review the results before removing anything.</p>
+              <button type="button" id="welcome-folder" class="rfs-btn rfs-btn-beacon"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-folder"></use></svg> Choose a folder</button>
+            </div>
+          </div>
+          <div class="section-head">
+            <h3>Available drives</h3>
+            <button type="button" id="reload-drives" class="rfs-btn rfs-btn-ghost"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-refresh"></use></svg> Refresh</button>
+          </div>
+          <div class="drive-grid" id="drive-grid" aria-live="polite"><p class="mute">Looking for drives…</p></div>
+          <p class="privacy"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-lock"></use></svg> Scans and saved results stay on this PC.</p>
+        </div>
 
-        <div id="scan-progress" class="rfs-card progress-card" hidden>
-          <div class="row between">
-            <span class="rfs-badge b-beacon"><span class="k">[scan]</span> <span id="prog-root"></span></span>
-            <span class="mono mute" id="prog-elapsed">0.0 s</span>
+        <div id="scan-progress" class="progress-card" hidden>
+          <div class="scan-hero">
+            <div class="landscape" aria-hidden="true">
+              <img class="dark-only" src="assets/afterglow-dark-static.png" alt="">
+              <img class="light-only" src="assets/afterglow-light-static.png" alt="">
+            </div>
+            <div><p class="label" id="scan-state" role="status">Scanning</p>
+              <h2 id="prog-root"></h2>
+              <div class="row">
+                <button id="cancel-btn" class="rfs-btn rfs-btn-outline" type="button"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-pause"></use></svg> Stop scan</button>
+                <span class="mono" id="prog-elapsed">0.0 s</span>
+              </div>
+            </div>
           </div>
           <div class="rfs-progress-dmx-shell"><progress class="rfs-progress-dmx" aria-label="Scan in progress"></progress></div>
           <dl class="stat-row">
-            <div><dt>Files</dt><dd class="mono" id="prog-files">0</dd></div>
-            <div><dt>Folders</dt><dd class="mono" id="prog-dirs">0</dd></div>
-            <div><dt>Counted</dt><dd class="mono" id="prog-bytes">0 B</dd></div>
-            <div><dt>Rate</dt><dd class="mono" id="prog-rate">0 /s</dd></div>
+            <div><dt>Files</dt><dd id="prog-files">0</dd></div>
+            <div><dt>Folders</dt><dd id="prog-dirs">0</dd></div>
+            <div><dt>Counted</dt><dd id="prog-bytes">0 B</dd></div>
+            <div><dt>Speed</dt><dd id="prog-rate">0 files/s</dd></div>
           </dl>
-          <p class="mono mute current" id="prog-current"></p>
-        </div>
-
-        <div id="overview-empty" class="rfs-state-box is-empty">
-          <span class="rfs-badge b-steel"><span class="k">[empty]</span> no scan yet</span>
-          <p>Pick a drive or folder and press <strong>Scan</strong>. Nothing is changed on disk until you confirm a removal.</p>
+          <p class="current" id="prog-current"></p>
         </div>
 
         <div id="overview-result" hidden>
+          <div class="toolbar result-title">
+            <div>
+              <div class="label" id="sum-scan-tag">Scan results</div>
+              <h2 id="result-path"></h2>
+            </div>
+            <button type="button" id="rescan" class="rfs-btn rfs-btn-outline" aria-keyshortcuts="F5"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-refresh"></use></svg> Rescan <kbd>F5</kbd></button>
+          </div>
           <div id="cache-note" class="rfs-callout is-note" hidden></div>
+          <div id="partial-note" class="rfs-callout is-warn" hidden></div>
           <div class="summary-grid">
-            <div class="rfs-card stat">
-              <span class="rfs-badge b-ok"><span class="k">[ok]</span> safe to clear</span>
-              <strong class="big mono" id="sum-safe">0 B</strong>
-              <span class="mute">Caches, temporary files and stale build output</span>
-            </div>
-            <div class="rfs-card stat">
-              <span class="rfs-badge b-warn"><span class="k">[!]</span> worth a look</span>
-              <strong class="big mono" id="sum-review">0 B</strong>
-              <span class="mute">Active build folders, old large files and unused apps</span>
-            </div>
-            <div class="rfs-card stat">
-              <span class="rfs-badge b-steel"><span class="k">[i]</span> <span id="sum-scan-tag">scan</span></span>
-              <strong class="big mono" id="sum-scan">0</strong>
+            <div class="stat">
+              <span><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-file"></use></svg> Files scanned</span>
+              <strong class="big" id="sum-scan">0</strong>
               <span class="mute" id="sum-scan-note"></span>
             </div>
+            <div class="stat">
+              <span><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-check-circle"></use></svg> Lower risk</span>
+              <strong class="big" id="sum-safe">0 B</strong>
+              <span class="mute">Caches and temporary files</span>
+            </div>
+            <div class="stat">
+              <span><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-eye"></use></svg> Review first</span>
+              <strong class="big" id="sum-review">0 B</strong>
+              <span class="mute">Larger files, builds and apps</span>
+            </div>
           </div>
-          <div id="denied-note" class="rfs-callout" hidden></div>
+          <div id="denied-note" class="rfs-callout is-note" hidden></div>
           <div id="breakdown-section" class="breakdown-box" hidden>
             <div class="section-head">
-              <h2>By file type</h2>
+              <h3>Space by file type</h3>
               <button id="stale-pill-btn" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" hidden></button>
             </div>
-            <div id="breakdown-bar" class="breakdown-bar" role="group" aria-label="Disk space breakdown by file type"></div>
-            <div id="breakdown-legend" class="breakdown-legend"></div>
+            <div id="breakdown-bar" class="breakdown-bar" aria-hidden="true"></div>
+            <div id="breakdown-legend" class="breakdown-legend" role="group" aria-label="Search by file type"></div>
           </div>
           <div class="section-head">
-            <h2>Top suggestions</h2>
-            <button class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" data-goto="suggest">All suggestions</button>
+            <h3>Storage map</h3>
+            <button class="rfs-btn rfs-btn-ghost" type="button" data-goto="folders">Browse folders <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-right"></use></svg></button>
+          </div>
+          <canvas id="overview-map" class="treemap" height="272" aria-label="Space used by the largest items. Browse folders for the same information as a table."></canvas>
+          <div class="section-head">
+            <h3>Top suggestions</h3>
+            <button class="rfs-btn rfs-btn-ghost" type="button" data-goto="suggest">All suggestions <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-right"></use></svg></button>
           </div>
           <div id="top-suggest" class="sugg-list"></div>
-          <div class="section-head">
-            <h2>What fills the drive</h2>
-            <button class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" data-goto="folders">Browse folders</button>
-          </div>
-          <canvas id="overview-map" class="treemap" height="320" aria-label="Treemap of the largest top-level folders"></canvas>
         </div>
       </section>
 
@@ -158,14 +175,14 @@
         <div class="toolbar">
           <div>
             <h2>Suggestions</h2>
-            <p class="mute">Safe caches are emptied; build folders and files move to the Recycle Bin. Dismiss items you want to keep.</p>
+            <p class="mute">Check each path. Clearing a cache deletes its contents. Other files and folders move to the Recycle Bin.</p>
           </div>
           <div class="row">
-            <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-export="suggestions" data-fmt="csv">Export CSV</button>
-            <button id="select-safe-btn" class="rfs-btn rfs-btn-outline" type="button" disabled>Select all safe</button>
-            <button id="clean-btn" class="rfs-btn rfs-btn-fault" type="button" disabled>
+            <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-export="suggestions" data-fmt="csv"><svg class="rfs-icon rfs-icon-sm" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-download"></use></svg> Export CSV</button>
+            <button id="select-safe-btn" class="rfs-btn rfs-btn-outline" type="button" disabled>Select lower risk</button>
+            <button id="clean-btn" class="rfs-btn rfs-btn-beacon" type="button" disabled>
               <svg class="rfs-icon" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-trash"/></svg>
-              <span id="clean-label">Clean selected</span>
+              <span id="clean-label">Review selection</span>
             </button>
           </div>
         </div>
@@ -184,11 +201,12 @@
 
       <!-- Folders -->
       <section id="panel-folders" role="tabpanel" aria-labelledby="tab-folders" hidden>
+        <h2>Folders</h2>
         <div class="toolbar">
           <nav class="crumbs mono" id="crumbs" aria-label="Folder path"></nav>
           <div class="row">
             <input id="folder-filter" class="rfs-input" type="search" placeholder="Filter this folder (Ctrl+F)" aria-label="Filter items in this folder">
-            <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-export="folder" data-fmt="csv">Export CSV</button>
+            <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-export="folder" data-fmt="csv"><svg class="rfs-icon rfs-icon-sm" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-download"></use></svg> Export CSV</button>
           </div>
         </div>
         <canvas id="folder-map" class="treemap" height="300" aria-label="Treemap of this folder"></canvas>
@@ -213,10 +231,10 @@
       <!-- Large files -->
       <section id="panel-files" role="tabpanel" aria-labelledby="tab-files" hidden>
         <div class="toolbar">
-          <h2>Largest files</h2>
+          <h2>Large files</h2>
           <div class="row">
             <input id="file-filter" class="rfs-input" type="search" placeholder="Filter by name, folder or extension (Ctrl+F)" aria-label="Filter files">
-            <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-export="files" data-fmt="csv">Export CSV</button>
+            <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-export="files" data-fmt="csv"><svg class="rfs-icon rfs-icon-sm" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-download"></use></svg> Export CSV</button>
           </div>
         </div>
         <div class="rfs-table-wrap">
@@ -240,7 +258,7 @@
         <div class="toolbar">
           <div>
             <h2>Duplicate files</h2>
-            <p class="mute">Matches by exact size, then partial and full SHA-256. System, git and build folders are skipped.</p>
+            <p class="mute">Compare files with matching sizes and contents. Disk Sift skips system, Git and build folders.</p>
           </div>
           <div class="row">
             <label class="visually-hidden" for="dupe-min">Minimum size</label>
@@ -250,7 +268,7 @@
               <option value="100">At least 100 MB</option>
               <option value="500">At least 500 MB</option>
             </select>
-            <button id="dupe-run-btn" class="rfs-btn rfs-btn-horizon" type="button">Find duplicates</button>
+            <button id="dupe-run-btn" class="rfs-btn rfs-btn-beacon" type="button">Find duplicates</button>
             <button id="dupe-stop-btn" class="rfs-btn rfs-btn-outline" type="button" hidden>Stop</button>
           </div>
         </div>
@@ -265,11 +283,11 @@
       <section id="panel-changes" role="tabpanel" aria-labelledby="tab-changes" hidden>
         <div class="toolbar">
           <div>
-            <h2>Growth &amp; changes</h2>
-            <p class="mute">Compare the active scan against any earlier saved snapshot for this drive or folder.</p>
+            <h2>Changes</h2>
+            <p class="mute">Compare this scan with a saved scan of the same location.</p>
           </div>
           <div class="row">
-            <label class="visually-hidden" for="diff-snap">Baseline snapshot</label>
+            <label class="visually-hidden" for="diff-snap">Earlier scan</label>
             <select id="diff-snap" class="rfs-select" aria-label="Earlier snapshot to compare against"></select>
             <label class="visually-hidden" for="diff-min">Minimum change</label>
             <select id="diff-min" class="rfs-select" aria-label="Minimum change threshold">
@@ -278,7 +296,7 @@
               <option value="100">At least 100 MB</option>
               <option value="500">At least 500 MB</option>
             </select>
-            <button id="diff-run-btn" class="rfs-btn rfs-btn-horizon" type="button">Compare</button>
+            <button id="diff-run-btn" class="rfs-btn rfs-btn-beacon" type="button">Compare</button>
           </div>
         </div>
         <div id="diff-body"></div>
@@ -304,7 +322,7 @@
               <option value="unused">Least recently used</option>
               <option value="name">Name</option>
             </select>
-            <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-export="apps" data-fmt="csv">Export CSV</button>
+            <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-export="apps" data-fmt="csv"><svg class="rfs-icon rfs-icon-sm" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-download"></use></svg> Export CSV</button>
             <button id="reload-apps-btn" class="rfs-btn rfs-btn-outline" type="button" title="Reload installed apps">
               <svg class="rfs-icon rfs-icon-sm" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-refresh"/></svg>
               <span>Reload</span>
@@ -313,13 +331,28 @@
         </div>
         <div class="rfs-table-wrap">
           <table class="grid" id="app-table">
-            <thead><tr><th>App</th><th>Publisher</th><th class="num">Size</th><th>Installed</th><th>Last used</th><th class="act-col"><span class="visually-hidden">Actions</span></th></tr></thead>
+            <thead><tr><th>App and publisher</th><th class="num">Size</th><th>Installed</th><th>Last used</th><th class="act-col"><span class="visually-hidden">Actions</span></th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
       </section>
-    </main>
+      </main>
+    </div>
   </div>
+
+  <dialog id="choose-scan" class="rfs-dialog" closedby="any" aria-labelledby="choose-title">
+    <form class="rfs-dialog-body" method="dialog">
+      <h2 class="rfs-dialog-title" id="choose-title">New scan</h2>
+      <label for="drive-select">Choose a drive</label>
+      <select id="drive-select" class="rfs-select" autofocus></select>
+      <button class="rfs-btn rfs-btn-outline" id="pick-folder-btn" type="button"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-folder"></use></svg> Choose a folder instead</button>
+      <div class="rfs-dialog-actions">
+        <button type="button" class="rfs-btn rfs-btn-outline" id="cancel-choose">Cancel</button>
+        <button type="submit" class="rfs-btn rfs-btn-beacon" id="scan-btn"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-capture"></use></svg> Scan drive</button>
+      </div>
+    </form>
+  </dialog>
+
 
   <div id="map-tip" class="map-tip mono" hidden></div>
   <div id="map-menu" class="map-menu" role="menu" hidden></div>
@@ -347,15 +380,15 @@
         </select>
         <select id="search-min" class="rfs-select" aria-label="Minimum size">
           <option value="0">Any size</option>
-          <option value="10">>= 10 MB</option>
-          <option value="100">>= 100 MB</option>
-          <option value="1024">>= 1 GB</option>
+          <option value="10">≥ 10 MB</option>
+          <option value="100">≥ 100 MB</option>
+          <option value="1024">≥ 1 GB</option>
         </select>
         <select id="search-age" class="rfs-select" aria-label="Minimum age">
           <option value="0">Any age</option>
-          <option value="30">>= 30 days</option>
-          <option value="180">>= 180 days</option>
-          <option value="365">>= 1 year</option>
+          <option value="30">≥ 30 days</option>
+          <option value="180">≥ 180 days</option>
+          <option value="365">≥ 1 year</option>
         </select>
         <select id="search-kind" class="rfs-select" aria-label="Files or folders">
           <option value="all">Files &amp; folders</option>
@@ -368,7 +401,7 @@
         <button class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" data-search-preset="vhdx">*.vhdx</button>
         <button class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" data-search-preset="iso">*.iso</button>
         <button class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" data-search-preset="log">*.log</button>
-        <button class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" data-search-preset="stale">Stale >= 100 MB (180d+)</button>
+        <button class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" data-search-preset="stale">Stale ≥ 100 MB (180d+)</button>
         <span id="search-meta" class="mono mute" style="margin-inline-start:auto"></span>
       </div>
       <div class="search-results rfs-table-wrap">
@@ -385,27 +418,26 @@
     <div class="rfs-dialog-bar" aria-hidden="true"></div>
     <div class="rfs-dialog-body tools-body">
       <div class="row between">
-        <span class="rfs-badge b-steel"><span class="k">[i]</span> tools, mcp &amp; policy</span>
+        <h2 class="rfs-dialog-title" id="set-h">Tools and settings</h2>
         <button id="settings-close-x" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button" aria-label="Close tools dialog" autofocus>Close</button>
       </div>
-      <h2 class="rfs-dialog-title" id="set-h">System, MCP &amp; safety policy</h2>
 
       <div class="tool-block">
         <div class="row between tool-row-nowrap">
           <div>
-            <strong>Windows Explorer context menu</strong>
-            <p class="mute" style="margin:0.2rem 0 0">Adds "Scan with disk-sift" when right-clicking drives or folders (per-user, no admin required).</p>
+            <strong>File Explorer</strong>
+            <p class="mute" style="margin:0.2rem 0 0">Add “Scan with Disk Sift” to the menu when you right-click a drive or folder.</p>
           </div>
-          <button id="shell-menu-toggle" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Checking...</button>
+          <button id="shell-menu-toggle" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Checking…</button>
         </div>
       </div>
 
       <div class="tool-block">
         <div class="row between">
-          <strong>MCP server (stdio · non-destructive)</strong>
+          <strong>MCP connection</strong>
           <span class="rfs-badge b-ok" id="mcp-caps-badge"><span class="k">[ok]</span> 22 tools · 5 prompts · 5 resources</span>
         </div>
-        <p class="mute" style="margin:0.15rem 0 0.45rem">Connect any MCP client to inspect drives, run forensics, and stage cleanup plans that require your approval here. Zero destructive tools are exposed.</p>
+        <p class="mute" style="margin:0.15rem 0 0.45rem">A connected assistant can read scan results and suggest a cleanup plan. You choose which changes to approve in Disk Sift.</p>
         <div class="row between mcp-cmd-row">
           <code class="mono mcp-path" id="mcp-cmd-text">disk-sift-cli.exe mcp</code>
           <div class="row">
@@ -415,8 +447,8 @@
           </div>
         </div>
         <details class="mcp-json-details">
-          <summary>View MCP JSON snippet</summary>
-          <pre class="mcp-json-pre mono"><code id="mcp-json-code"></code></pre>
+          <summary>Connection settings · JSON</summary>
+          <pre class="mcp-json-pre mono rfs-code-card"><code id="mcp-json-code"></code></pre>
         </details>
       </div>
 
@@ -430,10 +462,10 @@
 
       <div class="tool-block">
         <div class="row between">
-          <strong>Never-Touch safety policy</strong>
+          <strong>Cleanup exclusions</strong>
           <span class="rfs-badge b-steel"><span class="k">[guard]</span> enforced in Rust</span>
         </div>
-        <p class="mute" style="margin:0.1rem 0 0.4rem">Layered on top of OS protected-path guards. Blocks MCP plans and execution from touching pinned folders, protected extensions, or dirty Git repositories.</p>
+        <p class="mute" style="margin:0.1rem 0 0.4rem">Exclude paths and file types from assistant cleanup plans. Disk Sift also keeps its built-in Windows restrictions.</p>
         <div id="policy-load-error" class="rfs-callout is-fail" hidden></div>
 
         <div class="policy-field">
@@ -460,7 +492,7 @@
             <span>Block deleting directories with uncommitted or unpushed Git work</span>
           </label>
           <div class="row">
-            <label for="policy-age-input" class="mute">Min age (days):</label>
+            <label for="policy-age-input" class="mute">Minimum age in days</label>
             <input id="policy-age-input" class="rfs-input mono policy-age" type="number" min="0" max="3650" placeholder="Off">
           </div>
         </div>
@@ -492,7 +524,7 @@
 
       <div id="plan-sel-bar" class="row between plan-sel-bar">
         <div class="row">
-          <button id="plan-sel-safe" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Select safe</button>
+          <button id="plan-sel-safe" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Select lower risk</button>
           <button id="plan-sel-all" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button">Select all</button>
           <button id="plan-sel-none" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button">Select none</button>
         </div>
@@ -510,7 +542,7 @@
         <button id="plan-dismiss-btn" class="rfs-btn rfs-btn-ghost" type="button">Dismiss plan</button>
         <span style="flex:1"></span>
         <button id="plan-cancel-btn" class="rfs-btn rfs-btn-outline" type="button" autofocus>Cancel</button>
-        <button id="plan-exec-btn" class="rfs-btn rfs-btn-fault" type="button" disabled>Execute approved</button>
+        <button id="plan-exec-btn" class="rfs-btn rfs-btn-beacon" type="button" disabled>Review selected</button>
       </div>
     </div>
   </dialog>
@@ -529,7 +561,7 @@
     </form>
   </dialog>
 
-  <dialog id="leftovers-dlg" class="rfs-dialog" closedby="any" aria-labelledby="left-h" aria-describedby="left-p">
+  <dialog id="leftovers-dlg" class="rfs-dialog is-destructive" closedby="any" aria-labelledby="left-h" aria-describedby="left-p">
     <div class="rfs-dialog-bar" aria-hidden="true"></div>
     <form class="rfs-dialog-body" method="dialog">
       <div class="row between">
@@ -552,9 +584,9 @@
     <form class="rfs-dialog-body" method="dialog">
       <span class="rfs-badge b-steel"><span class="k">[i]</span> optional</span>
       <h2 class="rfs-dialog-title" id="elev-h">Restart as administrator?</h2>
-      <p class="rfs-dialog-copy">disk-sift works without admin rights. As administrator it can also:</p>
+      <p class="rfs-dialog-copy">You can scan without administrator rights. In administrator mode Disk Sift can also</p>
       <ul class="plain-list">
-        <li>read the NTFS Master File Table directly for multi-second full-drive scans and accurate hard-link totals</li>
+        <li>read NTFS drive records and account for files with several links</li>
         <li>list protected folders and read Prefetch for additional "last used" dates</li>
         <li>clear Windows temp files and downloaded updates</li>
       </ul>
@@ -568,6 +600,7 @@
 
   <div id="toasts" class="rfs-toast-region" popover="manual" role="region" aria-label="Notifications"></div>
 
+  <script src="assets/rfs-motion.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

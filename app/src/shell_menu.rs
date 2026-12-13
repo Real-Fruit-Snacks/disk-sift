@@ -1,4 +1,4 @@
-//! Optional per-user Windows Explorer context menu ("Scan with disk-sift").
+//! Optional per-user Windows Explorer context menu ("Scan with Disk Sift").
 //!
 //! Writes only under `HKCU\Software\Classes` so enabling or disabling the menu
 //! never requires administrator privileges.
@@ -41,7 +41,7 @@ pub fn set_installed(enable: bool) -> Result<bool, String> {
         let (key, _) = hkcu
             .create_subkey(sub)
             .map_err(|e| format!("could not write Explorer menu entry: {e}"))?;
-        key.set_value("", &"Scan with disk-sift")
+        key.set_value("", &"Scan with Disk Sift")
             .map_err(|e| e.to_string())?;
         key.set_value("Icon", &icon_val)
             .map_err(|e| e.to_string())?;

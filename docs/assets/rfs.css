@@ -145,7 +145,7 @@
   --rfs-syn-add: var(--rfs-signal);
   --rfs-syn-del: var(--rfs-fault);
 
-  /* Data visualization categorical series (ordered 1..6, WCAG AA >= 5.8:1 in both modes) */
+  /* Chart series 1–6 have at least 5.8:1 contrast against --rfs-surface in both themes. */
   --rfs-viz-1: var(--rfs-steel-ink);
   --rfs-viz-2: var(--rfs-beacon-ink);
   --rfs-viz-3: var(--rfs-signal);

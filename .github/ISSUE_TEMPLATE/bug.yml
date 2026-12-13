@@ -1,34 +1,42 @@
 name: Bug report
-description: Report a reproducible defect or platform issue
+description: Report a problem with Disk Sift on Windows
 labels: ["bug"]
 body:
-  - type: textarea
-    id: summary
+  - type: markdown
     attributes:
-      label: What happened
-      description: Plain description of the input, command or action, and actual output.
+      value: |
+        Issues are public. Use a sample folder. Remove names, file paths, scan reports and other private details.
+        For a security issue, follow the [private reporting instructions](https://github.com/Real-Fruit-Snacks/disk-sift/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: Disk Sift and Windows versions
+      description: Run disk-sift-cli.exe --version in the extracted folder.
+      placeholder: "Disk Sift 0.4.0 on Windows 11 x64"
     validations:
       required: true
-  - type: textarea
-    id: expected
+  - type: dropdown
+    id: area
     attributes:
-      label: Expected behavior
-      description: What you expected to happen instead.
+      label: Where did this happen?
+      options:
+        - Desktop app
+        - Command line
+        - MCP connection
+        - Download or project page
     validations:
       required: true
   - type: textarea
     id: repro
     attributes:
-      label: Reproduction steps
-      placeholder: |
-        1. Run `tool --version`
-        2. Run `tool ...`
+      label: Steps to reproduce
+      description: Include the scan mode, sample folder layout and the controls or command you used.
     validations:
       required: true
-  - type: input
-    id: env
+  - type: textarea
+    id: result
     attributes:
-      label: OS and version
-      placeholder: "Windows 11 24H2 / Rust 1.84 / tool v1.0.0"
+      label: What happened and what did you expect?
+      description: If you saw an error, include its wording with any private details removed.
     validations:
       required: true
