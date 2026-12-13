@@ -550,8 +550,49 @@ table.grid td.num, .stat .big { overflow-wrap:anywhere; }
   .access { padding-block-start:.5rem; }
 }
 @media (forced-colors:active) {
+  /* Use the system button pair so the contrast theme's text backing stays legible. */
+  :is(.rfs-btn-beacon, .rfs-btn-fault, .rfs-btn-steel):not(:disabled) {
+    background:ButtonFace;
+    color:ButtonText;
+    border:2px solid Highlight;
+  }
+  :is(.rfs-btn-beacon, .rfs-btn-fault, .rfs-btn-steel):not(:disabled):hover {
+    background:ButtonFace;
+    color:ButtonText;
+    border-color:ButtonText;
+    text-decoration:underline;
+    text-underline-offset:.22em;
+  }
   .rail .rfs-tablist [role=tab][aria-selected=true], .sugg:has(:checked) { border-color:Highlight; }
   .landscape { display:none; }
   .meter, .share { border:1px solid CanvasText; }
-  .meter span, .share span { background:Highlight; }
+  .meter span, .share span { background:Highlight; forced-color-adjust:none; }
+  .breakdown-bar, .cat-dot { forced-color-adjust:none; }
+  .breakdown-bar > span, .cat-dot {
+    background:var(--pattern,CanvasText) !important;
+    outline:1px solid CanvasText;
+    outline-offset:-1px;
+  }
+  .breakdown-bar > span:nth-child(4n+2), .cat-pill:nth-child(4n+2) .cat-dot {
+    --pattern:repeating-linear-gradient(135deg in oklab,CanvasText 0 2px,Canvas 2px 5px);
+  }
+  .breakdown-bar > span:nth-child(4n+3), .cat-pill:nth-child(4n+3) .cat-dot {
+    --pattern:Canvas;
+  }
+  .breakdown-bar > span:nth-child(4n), .cat-pill:nth-child(4n) .cat-dot {
+    --pattern:repeating-linear-gradient(45deg in oklab,CanvasText 0 2px,Canvas 2px 5px);
+  }
+  .breakdown-bar > span:nth-child(n+5), .cat-pill:nth-child(n+5) .cat-dot {
+    --pattern:Highlight;
+    outline-color:Highlight;
+  }
+  .breakdown-bar > span:nth-child(6), .cat-pill:nth-child(6) .cat-dot {
+    --pattern:repeating-linear-gradient(90deg in oklab,Highlight 0 2px,Canvas 2px 5px);
+  }
+  .breakdown-bar > span:nth-child(7), .cat-pill:nth-child(7) .cat-dot {
+    --pattern:repeating-linear-gradient(0deg in oklab,Highlight 0 2px,Canvas 2px 5px);
+  }
+  .breakdown-bar > span:nth-child(8), .cat-pill:nth-child(8) .cat-dot {
+    --pattern:repeating-linear-gradient(135deg in oklab,Highlight 0 3px,Canvas 3px 6px);
+  }
 }

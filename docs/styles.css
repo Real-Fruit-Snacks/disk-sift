@@ -249,6 +249,19 @@ td .rfs-badge { white-space:nowrap }
   .tiles button svg { right:.33rem; width:.75rem }
 }
 @media (forced-colors:active) {
+  /* Use the system button pair so the contrast theme's text backing stays legible. */
+  :is(.rfs-btn-beacon, .rfs-btn-fault, .rfs-btn-steel):not(:disabled) {
+    background:ButtonFace;
+    color:ButtonText;
+    border:2px solid Highlight;
+  }
+  :is(.rfs-btn-beacon, .rfs-btn-fault, .rfs-btn-steel):not(:disabled):hover {
+    background:ButtonFace;
+    color:ButtonText;
+    border-color:ButtonText;
+    text-decoration:underline;
+    text-underline-offset:.22em;
+  }
   .options button[aria-pressed=true], .tiles button[aria-pressed=true] { border:2px solid Highlight }
   .tiles button { border:1px solid ButtonText }
 }
