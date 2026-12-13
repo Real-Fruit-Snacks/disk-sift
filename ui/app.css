@@ -563,6 +563,12 @@ table.grid td.num, .stat .big { overflow-wrap:anywhere; }
     text-decoration:underline;
     text-underline-offset:.22em;
   }
+  .rfs-btn:disabled, dialog.rfs-dialog .rfs-btn:disabled {
+    background:ButtonFace;
+    color:GrayText;
+    border-color:GrayText;
+    opacity:1;
+  }
   .rail .rfs-tablist [role=tab][aria-selected=true], .sugg:has(:checked) { border-color:Highlight; }
   .landscape { display:none; }
   .meter, .share { border:1px solid CanvasText; }
