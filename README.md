@@ -4,7 +4,7 @@ Find large files and unused apps on Windows drives
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cover-dark.svg">
-  <img src="docs/assets/cover-light.svg" alt="Disk Sift. A bright orange block lifts out of a steel storage map above an alpine lake." width="100%">
+  <img src="docs/assets/cover-light.svg" alt="Disk Sift. An orange folder rises from a storage map beside the silver platter of a hard drive." width="100%">
 </picture>
 
 [Download for Windows](https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.4.0/disk-sift-v0.4.0-x86_64-pc-windows-msvc.zip) · [Try the sample drive](https://real-fruit-snacks.github.io/disk-sift/#preview) · [All releases](https://github.com/Real-Fruit-Snacks/disk-sift/releases)
