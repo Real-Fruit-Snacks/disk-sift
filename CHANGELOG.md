@@ -2,6 +2,12 @@
 
 Disk Sift releases use `vX.Y.Z` tags.
 
+## 0.4.3
+
+- Keep deep folder paths inside the window and column headings visible as you scroll through long lists.
+- Align file and app actions across rows. Use the filters in Installed apps without the controls shifting when you change the sort order.
+- Scroll long searches, settings and cleanup reviews in one place. Keep the search filters and review buttons visible, even in a small window.
+
 ## 0.4.2
 
 - Remove the stray scrollbar beside the drive name during a scan. Long folder paths now use up to two lines so **Stop scan** stays in view. Hover over the heading to read the full path.

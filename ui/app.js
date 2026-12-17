@@ -41,6 +41,16 @@ function bytes(n) {
   return i === 0 ? `${n} B` : `${v.toFixed(v >= 100 ? 0 : 1)} ${u[i]}`;
 }
 const num = (n) => Number(n || 0).toLocaleString("en-US");
+// Keep the full count available even when the rail needs a compact label.
+function tabCount(name, total) {
+  const count = $("#" + name + "-count");
+  const exact = total == null ? "" : String(total);
+  count.textContent = total < 10000 ? exact : Number(total).toLocaleString("en-US", { notation: "compact", maximumFractionDigits: 0 });
+  count.title = exact;
+  const tab = $("#tab-" + name);
+  if (exact) tab.setAttribute("aria-label", tab.title + " " + exact);
+  else tab.removeAttribute("aria-label");
+}
 function ago(unix) {
   if (!unix) return "unknown";
   const secs = Math.max(0, Math.floor(Date.now() / 1000 - unix));
@@ -105,6 +115,14 @@ function toast(kind, message) {
   setTimeout(() => removeToast(t), kind === "fail" ? 10000 : 5500);
 }
 
+// Reset a reopened dialog without moving the workspace or an underlying review.
+function openDialog(dlg) {
+  hideMapOverlays();
+  dlg.showModal();
+  const body = dlg.querySelector(".rfs-scroll-region");
+  if (body) body.scrollTop = 0;
+}
+
 // ---------- confirmation dialog ----------
 function confirmAction({ title, copy, items = [], confirmLabel, kind = "destructive action" }) {
   const dlg = $("#confirm");
@@ -128,7 +146,7 @@ function confirmAction({ title, copy, items = [], confirmLabel, kind = "destruct
   dlg.returnValue = "";
   return new Promise((resolve) => {
     dlg.addEventListener("close", () => resolve(dlg.returnValue === "confirm"), { once: true });
-    dlg.showModal();
+    openDialog(dlg);
   });
 }
 
@@ -137,8 +155,7 @@ const tabs = ["overview", "suggest", "folders", "files", "dupes", "changes", "ap
 let activeTab = "overview";
 function showTab(name) {
   activeTab = name;
-  hideMapMenu();
-  $("#map-tip").hidden = true;
+  hideMapOverlays();
   updateWorkspace();
   for (const t of tabs) {
     const on = t === name;
@@ -310,7 +327,7 @@ $("#drive-grid").addEventListener("click", e => {
 });
 $("#new-scan").addEventListener("click", async () => {
   await loadDrives();
-  if (!state.scanning && !$("#choose-scan").open) $("#choose-scan").showModal();
+  if (!state.scanning && !$("#choose-scan").open) openDialog($("#choose-scan"));
 });
 $("#cancel-choose").addEventListener("click", () => $("#choose-scan").close());
 $("#choose-scan form").addEventListener("submit", e => {
@@ -546,9 +563,9 @@ async function applySummary(s) {
   $("#folder-table tbody").replaceChildren();
   $("#file-table tbody").replaceChildren();
   $("#breakdown-section").hidden = true;
-  $("#dupes-count").textContent = "";
-  $("#apps-count").textContent = "";
-  $("#suggest-count").textContent = "";
+  tabCount("dupes", null);
+  tabCount("apps", null);
+  tabCount("suggest", null);
   $("#top-suggest").replaceChildren();
   $("#suggest-body").replaceChildren();
   $("#dismissed-box").hidden = true;
@@ -617,7 +634,7 @@ function suggRow(s, withControls) {
 const skippedSuggestions = `<div class="rfs-state-box is-empty">${badge("steel", "i", "skipped")}<p>Complete a scan to see cleanup suggestions.</p></div>`;
 function renderSuggestions() {
   const list = state.suggestions;
-  $("#suggest-count").textContent = list.length ? String(list.length) : "";
+  tabCount("suggest", list.length || null);
 
   const body = $("#suggest-body");
   if (!state.summary) {
@@ -927,8 +944,8 @@ async function loadFolder(id, keepFilter = false) {
   const f = state.folder;
   $("#crumbs").innerHTML = f.crumbs
     .map(([cid, name], i) => (i === f.crumbs.length - 1
-      ? `<span class="here">${esc(name)}</span>`
-      : `<button type="button" data-folder="${cid}">${esc(name)}</button><span class="sep">\\</span>`))
+      ? `<span class="here" aria-current="page" title="${esc(name)}">${esc(name)}</span>`
+      : `<button type="button" title="${esc(name)}" data-folder="${cid}">${esc(name)}</button><span class="sep">\\</span>`))
     .join("");
   renderFolderRows();
   drawFolderMap();
@@ -962,10 +979,10 @@ function renderFolderRows() {
     ? rows.map((it) => {
         const pct = (it.allocated / max) * 100;
         const kind = it.is_dir ? "folder" : "file";
-        const flags = [it.denied ? badge("warn", "!", "no access") : "", it.link ? badge("steel", "link", "not followed") : "", it.cloud ? badge("steel", "cloud", it.is_dir ? "cloud folder" : "online only") : ""].join(" ");
+        const flags = [it.denied ? badge("warn", "!", "no access") : "", it.link ? badge("steel", "i", "link skipped") : "", it.cloud ? badge("steel", "i", it.is_dir ? "cloud folder" : "online only") : ""].join(" ");
         const name = it.is_dir && it.children > 0
           ? `<button class="dirlink" type="button" data-folder="${it.id}" title="${esc(it.name)}">${icon("folder", "rfs-icon-sm rfs-icon-steel")}<span>${esc(it.name)}</span></button>`
-          : `<span class="name">${icon(kind, "rfs-icon-sm rfs-icon-mute")}<span>${esc(it.name)}</span></span>`;
+          : `<span class="name" title="${esc(it.name)}">${icon(kind, "rfs-icon-sm rfs-icon-mute")}<span>${esc(it.name)}</span></span>`;
         const path = `${f.path.replace(/\\$/, "")}\\${it.name}`;
         return `<tr>
           <td><div class="name">${name} ${flags}<span class="share-info mute">${pct.toFixed(1)}%</span></div></td>
@@ -1109,8 +1126,13 @@ document.addEventListener("click", (e) => {
 document.addEventListener("contextmenu", (e) => {
   if (!e.target.closest(".treemap, #map-menu")) hideMapMenu();
 });
-$("#page-scroll").addEventListener("scroll", hideMapMenu, { passive: true });
-window.addEventListener("blur", hideMapMenu);
+function hideMapOverlays() {
+  hideMapMenu();
+  $("#map-tip").hidden = true;
+}
+$("#page-scroll").addEventListener("scroll", hideMapOverlays, { passive: true });
+window.addEventListener("blur", hideMapOverlays);
+window.addEventListener("resize", hideMapOverlays);
 
 function wireMap(canvas, getRects, getBasePath) {
   const tip = $("#map-tip");
@@ -1120,6 +1142,7 @@ function wireMap(canvas, getRects, getBasePath) {
     return (getRects() || []).find((r) => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h);
   };
   canvas.addEventListener("mousemove", (e) => {
+    if (!$("#map-menu").hidden) return;
     const r = hit(e);
     canvas.style.cursor = r && r.is_dir && r.children > 0 ? "pointer" : "default";
     if (!r) { tip.hidden = true; return; }
@@ -1282,7 +1305,7 @@ $("#dupe-run-btn").addEventListener("click", async () => {
     state.dupes = report;
     if (state.dupes.cancelled) {
       toast("warn", `Duplicate check stopped after ${num(state.dupes.candidates)} candidates.`);
-    } else {
+    } else if (activeTab !== "dupes") {
       toast("ok", `Checked ${num(state.dupes.candidates)} possible duplicates in ${(state.dupes.elapsed_ms / 1000).toFixed(1)} s.`);
     }
   } catch (e) {
@@ -1302,7 +1325,7 @@ $("#dupe-stop-btn").addEventListener("click", () => invoke("cancel_duplicates"))
 function renderDupes() {
   const body = $("#dupe-body");
   const d = state.dupes;
-  $("#dupes-count").textContent = d && d.groups.length ? String(d.groups.length) : "";
+  tabCount("dupes", d?.groups.length || null);
   if (!state.summary) {
     body.innerHTML = `<div class="rfs-state-box is-empty">${badge("steel", "empty", "no scan yet")}<p>Scan a drive or folder first, then press <strong>Find duplicates</strong>.</p></div>`;
     return;
@@ -1317,7 +1340,7 @@ function renderDupes() {
       : `<div class="rfs-state-box is-empty">${badge("ok", "ok", "no duplicates")}<p>Checked ${num(d.candidates)} size-matched candidates in ${(d.elapsed_ms / 1000).toFixed(1)} s.</p></div>`;
     return;
   }
-  body.innerHTML = `<div class="row between" style="margin-bottom:0.5rem">
+  body.innerHTML = `<div class="row between dupe-result" role="status">
     ${badge("warn", "!", `${d.groups.length} duplicate ${d.groups.length === 1 ? "group" : "groups"} · ${bytes(d.wasted_bytes)} reclaimable`)}
     <span class="mute mono">${num(d.candidates)} candidates checked in ${(d.elapsed_ms / 1000).toFixed(1)} s</span>
   </div>
@@ -1327,13 +1350,16 @@ function renderDupes() {
         <strong>${bytes(g.size)} each</strong>
         <span class="rfs-badge b-warn"><span class="k">[wasted]</span> ${bytes(g.wasted)}</span>
       </div>
-      <span class="mute mono">${g.files.length} copies</span>
+      <span class="copies mute mono">${num(g.files.length)} copies</span>
     </div>
-    <div class="hash mono"><b>SHA-256</b> ${esc(g.hash)}</div>
+    <div class="hash mono"><b>SHA-256</b> <span>${esc(g.hash)}</span></div>
     <div class="dupe-files">${g.files.map((f) => {
       const name = f.path.split("\\").pop();
       return `<div class="dupe-file">
-        <span class="path mono" title="${esc(f.path)}">${f.keep_recommended ? `<span class="rfs-badge b-ok dupe-keep-tag" title="${esc(f.keep_reason || "Recommended copy to keep")}"><span class="k">[keep]</span></span>` : ""}${esc(f.path)}</span>
+        <div>
+          <div class="file-label"><strong>${esc(name)}</strong>${f.keep_recommended ? `<span class="rfs-badge b-ok dupe-keep-tag" title="${esc(f.keep_reason || "Recommended copy to keep")}"><span class="k">[keep]</span></span>` : ""}</div>
+          <span class="path mono" title="${esc(f.path)}">${esc(f.path)}</span>
+        </div>
         <span class="mute">${ago(f.modified)}</span>
         <div class="acts">
           <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-jump="${esc(f.path)}" title="View in Folders" aria-label="View ${esc(name)} in Folders">${icon("search", "rfs-icon-sm")}</button>
@@ -1356,7 +1382,7 @@ async function fetchApps(cmd) {
     const apps = await invoke(cmd);
     if (req !== appsReq) return;
     state.apps = apps;
-    $("#apps-count").textContent = String(apps.length);
+    tabCount("apps", apps.length);
     $("#apps-note").textContent = state.summary
       ? "Sizes marked [est] come from the installer. Disk Sift measured the rest."
       : "Sizes are installer estimates until a scan measures them.";
@@ -1375,9 +1401,9 @@ async function fetchApps(cmd) {
     if (req !== appsReq) return;
     state.apps = [];
     state.appsLoaded = false;
-    $("#apps-count").textContent = "";
+    tabCount("apps", null);
     $("#apps-note").textContent = "";
-    $("#app-table tbody").innerHTML = '<tr><td colspan="5">Couldn’t load installed apps. Try Refresh.</td></tr>';
+    $("#app-table tbody").innerHTML = '<tr><td colspan="5">Couldn’t load installed apps. Try Reload.</td></tr>';
     toast("fail", String(e));
   } finally {
     if (req === appsReq) $("#reload-apps-btn").disabled = false;
@@ -1472,7 +1498,7 @@ function openLeftoversPrompt({ name, items, postUninstall }) {
       : `${leftoverItems.length} associated folder${leftoverItems.length > 1 ? "s" : ""} (${bytes(total)}). Tick any folders to move to the Recycle Bin (usually only after uninstalling ${name}).`;
     renderLeftoverRows();
   }
-  if (!dlg.open) dlg.showModal();
+  if (!dlg.open) openDialog(dlg);
   $("#left-close-btn").focus();
 }
 
@@ -1543,7 +1569,7 @@ async function showLeftovers(appId, name) {
   $("#left-list").innerHTML = `<div class="rfs-skeleton" style="block-size:2rem"></div>`;
   $("#left-select-all").hidden = true;
   $("#left-recycle-btn").hidden = true;
-  if (!dlg.open) dlg.showModal();
+  if (!dlg.open) openDialog(dlg);
   try {
     const items = await invoke("app_leftovers", { appId });
     if (session !== leftoverSession || !dlg.open) return;
@@ -1603,11 +1629,12 @@ function renderApps() {
   if (sort === "name") rows.sort((a, b) => a.name.localeCompare(b.name));
   $("#app-table tbody").innerHTML = rows.length
     ? rows.map((a) => {
+        const sourceLabel = a.source === "Microsoft Store" ? "store" : a.source?.toLowerCase();
         const srcTag = a.source && a.source !== "Desktop"
-          ? `<span class="rfs-badge ${a.is_game ? "b-beacon" : "b-steel"}"><span class="k">[${esc(a.source.toLowerCase())}]</span></span>`
+          ? `<span class="rfs-badge ${a.is_game ? "b-beacon" : "b-steel"}" title="${esc(a.source)}"><span class="k">[${esc(sourceLabel)}]</span></span>`
           : "";
         return `<tr>
-        <td><div class="app-name"><span data-app-icon="${esc(a.id)}">${appGlyph(a)}</span><div>${esc(a.name)} ${srcTag}<small>${esc(a.publisher || "")}</small></div></div></td>
+        <td><div class="app-name"><span data-app-icon="${esc(a.id)}">${appGlyph(a)}</span><div><span class="app-title" title="${esc(a.name)}">${esc(a.name)}</span>${srcTag}<small title="${esc(a.publisher || "")}">${esc(a.publisher || "")}</small></div></div></td>
         <td class="num">${a.size ? bytes(a.size) : "—"} ${a.size && !a.size_measured ? '<span class="mute">[est]</span>' : ""}</td>
         <td class="mute mono">${esc(a.installed || "—")}</td>
         <td>${lastUsedCell(a)}</td>
@@ -1706,8 +1733,10 @@ async function loadSnapshots() {
       ...earlier.map((s) => {
         const o = document.createElement("option");
         o.value = s.id;
-        const dt = new Date(s.saved_at * 1000).toLocaleString();
-        o.textContent = `${dt} (${shortAgo(s.saved_at)} · ${bytes(s.allocated)})`;
+        const date = new Date(s.saved_at * 1000);
+        const dt = date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" });
+        o.textContent = `${dt} · ${bytes(s.allocated)}`;
+        o.title = `${date.toLocaleString()} (${shortAgo(s.saved_at)} · ${bytes(s.allocated)})`;
         return o;
       }),
     );
@@ -1793,7 +1822,7 @@ function openSearchDialog(preset = {}) {
   $("#search-min").value = preset.minMb || "0";
   $("#search-age").value = preset.minAge || "0";
   $("#search-kind").value = preset.kind || "all";
-  if (!dlg.open) dlg.showModal();
+  if (!dlg.open) openDialog(dlg);
   $("#search-q").focus();
   $("#search-q").select();
   runSearch();
@@ -1813,6 +1842,7 @@ async function runSearch() {
     limit: 250,
   };
   try {
+    $(".search-results").scrollTop = 0;
     $("#search-meta").textContent = "Searching…";
     const rep = await invoke("search_scan", { query });
     if (req !== searchReq) return;
@@ -2150,7 +2180,7 @@ async function openCleanupPlanModal(planId) {
   }
   $("#plan-cancel-btn").textContent = "Close";
   dlg.returnValue = "";
-  dlg.showModal();
+  openDialog(dlg);
   try {
     const plan = await invoke("get_cleanup_plan", { planId });
     if (!dlg.open || planRequest !== request) return;
@@ -2158,7 +2188,7 @@ async function openCleanupPlanModal(planId) {
     $("#plan-check").hidden = true;
     $("#plan-cancel-btn").textContent = plan.status === "pending" ? "Cancel" : "Close";
     renderPlanModal();
-    $("#plan-cancel-btn").focus();
+    $("#plan-cancel-btn").focus({ preventScroll: true });
   } catch (e) {
     if (!dlg.open || planRequest !== request) return;
     dlg.close();
@@ -2169,10 +2199,9 @@ async function openCleanupPlanModal(planId) {
 $("#settings-btn").addEventListener("click", async () => {
   const dlg = $("#settings-dlg");
   dlg.returnValue = "";
-  if (!dlg.open) dlg.showModal();
+  if (!dlg.open) openDialog(dlg);
   await Promise.all([syncShellMenuBtn(), syncMcpConfig(), loadPolicyForm(), refreshPendingBanner()]);
 });
-$("#settings-close-btn").addEventListener("click", () => $("#settings-dlg").close());
 $("#settings-close-x").addEventListener("click", () => $("#settings-dlg").close());
 $("#shell-menu-toggle").addEventListener("click", async () => {
   const btn = $("#shell-menu-toggle");
@@ -2434,7 +2463,7 @@ async function askElevate() {
     if (dlg.returnValue !== "confirm") return;
     try { await invoke("restart_elevated"); } catch (e) { toast("warn", String(e)); }
   }, { once: true });
-  dlg.showModal();
+  openDialog(dlg);
 }
 $("#elevate-btn").addEventListener("click", askElevate);
 
