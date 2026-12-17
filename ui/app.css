@@ -167,8 +167,11 @@ kbd { font:500 .75rem/1.1 var(--rfs-font-mono); border:1px solid var(--rfs-line)
     background:repeating-linear-gradient(120deg in oklab, var(--rfs-steel-ink) 0 5px, transparent 5px 11px);
   }
 }
-#prog-root { overflow-wrap:anywhere; margin-bottom:1.5rem; }
-#prog-root:not(:empty) { max-height:5.5em; overflow:auto; }
+/* Keep the drive label out of the scroll chain. Two lines leave room for Stop. */
+#prog-root {
+  margin-bottom:1.5rem; line-height:1.25; overflow-wrap:anywhere;
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:clip;
+}
 #prog-elapsed { font-size:.9rem; }
 .stat-row { display:grid; gap:1rem; grid-template-columns:repeat(4,minmax(0,1fr)); }
 .stat-row>div { display:grid; gap:.25rem; }

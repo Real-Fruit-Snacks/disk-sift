@@ -391,7 +391,9 @@ async function startScan(customRoot, resumeId) {
   currentScan = run;
   ++state.scanGen;
   state.scanning = true;
-  $("#prog-root").textContent = root;
+  const heading = $("#prog-root");
+  heading.textContent = root;
+  heading.title = root;
   $("#cancel-btn").disabled = false;
   $("#save-progress").hidden = $("#save-note").hidden = true;
   showProgress({phase:"scanning", files:0, dirs:0, bytes:0, elapsed_ms:0, current:"Preparing scan…"});

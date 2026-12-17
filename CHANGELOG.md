@@ -2,6 +2,10 @@
 
 Disk Sift releases use `vX.Y.Z` tags.
 
+## 0.4.2
+
+- Remove the stray scrollbar beside the drive name during a scan. Long folder paths now use up to two lines so **Stop scan** stays in view. Hover over the heading to read the full path.
+
 ## 0.4.1
 
 - Open results while Disk Sift saves the scan and its history in the background. A percentage shows how much has been written.
