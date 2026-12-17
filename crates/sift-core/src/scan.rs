@@ -60,7 +60,7 @@ impl Progress {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ScanResult {
     pub root: String,
     pub tree: Tree,
@@ -201,7 +201,7 @@ fn scan_dir(
     }
     let mut entries: Vec<RawEntry> = Vec::new();
     let handle = match handle {
-        Ok(h) if ntdir::list(&h, &mut entries).is_ok() => h,
+        Ok(h) if ntdir::list_until(&h, &mut entries, || progress.is_cancelled()).is_ok() => h,
         _ => {
             out.flags |= FLAG_DENIED;
             progress.denied.fetch_add(1, Ordering::Relaxed);
@@ -273,13 +273,25 @@ fn scan_dir(
     }
 
     let child = |(w, n, m, f): (Vec<u16>, Box<str>, u64, u8)| {
+        // Rayon may already have queued a wide directory. Avoid opening
+        // thousands of child handles after Stop.
+        if progress.is_cancelled() {
+            return None;
+        }
         let p = join(path, &n);
-        scan_dir(ntdir::open_child(&handle, &w), &p, n, m, f, progress)
+        Some(scan_dir(
+            ntdir::open_child(&handle, &w),
+            &p,
+            n,
+            m,
+            f,
+            progress,
+        ))
     };
     let scanned: Vec<DirScan> = if sub.len() > 1 {
-        sub.into_par_iter().map(child).collect()
+        sub.into_par_iter().filter_map(child).collect()
     } else {
-        sub.into_iter().map(child).collect()
+        sub.into_iter().filter_map(child).collect()
     };
     out.dirs.extend(scanned);
     out

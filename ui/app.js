@@ -334,91 +334,178 @@ async function chooseFolder() {
 $("#welcome-folder").addEventListener("click", chooseFolder);
 $("#pick-folder-btn").addEventListener("click", chooseFolder);
 
-function showProgress(p) {
+const phases = {
+  scanning: ["Scanning", "Reading files and folders…"],
+  apps: ["Reading installed apps", "Matching installed apps to the scanned folders."],
+  suggestions: ["Checking suggestions", "Checking possible cleanup items against your exclusions."],
+  preparing: ["Preparing results", "Opening the storage map."],
+};
+let currentScan = null;
+
+function showProgress(p, stopping) {
+  const [label, description] = phases[p.phase];
+  const title = stopping ? "Stopping scan" : label;
+  if ($("#scan-state").textContent !== title) $("#scan-state").textContent = title;
   $("#prog-files").textContent = num(p.files);
   $("#prog-dirs").textContent = num(p.dirs);
   $("#prog-bytes").textContent = bytes(p.bytes);
   $("#prog-elapsed").textContent = `${(p.elapsed_ms / 1000).toFixed(1)} s`;
   const rate = p.elapsed_ms > 0 ? Math.round((p.files * 1000) / p.elapsed_ms) : 0;
   $("#prog-rate").textContent = `${num(rate)} files/s`;
-  $("#prog-current").textContent = p.current;
-  $("#prog-current").title = p.current;
+  const detail = stopping ? "Keeping the results collected so far." : p.current || description;
+  $("#prog-current").textContent = detail;
+  $("#prog-current").title = detail;
 }
 
-async function startScan(customRoot) {
+function showSave(p, stopping) {
+  const saving = p.phase === "saving" || p.phase === "committing";
+  const stop = $("#stop-save");
+  const focused = document.activeElement === stop;
+  $("#save-progress").hidden = !saving;
+  stop.disabled = stopping || p.phase === "committing";
+  if (saving) {
+    const label = p.phase === "committing" ? "Finishing save" : stopping ? "Stopping save" : "Saving scan";
+    if ($("#save-state").textContent !== label) $("#save-state").textContent = label;
+    $("#save-percent").textContent = p.percent + "%";
+    $("#save-bar").value = p.percent;
+  }
+  const note = $("#save-note");
+  const messages = {
+    stopped: p.summary.cancelled ? "" : "Saving stopped. You can use these results until you close Disk Sift or scan again.",
+    latest_only: "Saved for reopening. Disk Sift couldn’t add a copy to the comparison history.",
+    save_failed: "Disk Sift couldn’t save this scan. You can still use the results. Check free space and folder permissions before rescanning.",
+  };
+  const message = messages[p.phase] || "";
+  if (note.textContent !== message) note.textContent = message;
+  note.hidden = !message;
+  if (!saving && focused) $("#rescan").focus({preventScroll:true});
+  return saving;
+}
+
+async function startScan(customRoot, resumeId) {
   if (state.scanning) return;
   if (state.dupesRunning) { toast("info", "Finish or stop the duplicate check before a new scan."); return; }
   const root = customRoot || $("#drive-select").value;
   if (!root) { chooseFolder(); return; }
-  // A tiny folder can finish before start_scan resolves. Enter the busy state first.
-  const gen = ++state.scanGen;
+  const run = {id:resumeId, stopping:false};
+  currentScan = run;
+  ++state.scanGen;
   state.scanning = true;
-  state.scanRoot = root;
-  $("#scan-state").textContent = "Scanning";
   $("#prog-root").textContent = root;
   $("#cancel-btn").disabled = false;
-  showProgress({files:0, dirs:0, bytes:0, elapsed_ms:0, current:"Preparing scan…"});
+  $("#save-progress").hidden = $("#save-note").hidden = true;
+  showProgress({phase:"scanning", files:0, dirs:0, bytes:0, elapsed_ms:0, current:"Preparing scan…"});
   showTab("overview");
   $("#cancel-btn").focus({preventScroll:true});
   try {
-    await invoke("start_scan", { root });
+    run.id ??= await invoke("start_scan", { root });
+    if (currentScan !== run) return;
+    if (run.stopping) await requestStop(run);
+    pollScan(run);
   } catch (e) {
-    if (state.scanGen !== gen || !state.scanning) return;
+    if (currentScan !== run) return;
+    currentScan = null;
     state.scanning = false;
     updateWorkspace();
     toast("fail", String(e));
   }
 }
 
-$("#cancel-btn").addEventListener("click", async () => {
-  $("#cancel-btn").disabled = true;
-  $("#scan-state").textContent = "Stopping scan";
-  try { await invoke("cancel_scan"); }
+async function requestStop(run) {
+  if (!run || run !== currentScan) return;
+  run.stopping = true;
+  const btn = state.scanning ? $("#cancel-btn") : $("#stop-save");
+  btn.disabled = true;
+  if (state.scanning) {
+    $("#scan-state").textContent = "Stopping scan";
+    $("#prog-current").textContent = "Keeping the results collected so far.";
+  } else {
+    $("#save-state").textContent = "Stopping save";
+  }
+  if (run.id == null) return; // start_scan is still registering this request.
+  try { await invoke("cancel_scan", { id:run.id }); }
   catch (e) {
-    $("#cancel-btn").disabled = false;
-    $("#scan-state").textContent = "Scanning";
+    if (currentScan !== run) return;
+    run.stopping = false;
+    btn.disabled = false;
     toast("fail", String(e));
   }
-});
+}
+$("#cancel-btn").addEventListener("click", () => requestStop(currentScan));
+$("#stop-save").addEventListener("click", () => requestStop(currentScan));
 
-const scanListeners = [
-  listen("scan-progress", ({ payload: p }) => {
-    if (state.scanning && p.root === state.scanRoot) showProgress(p);
-  }),
-  listen("scan-phase", ({ payload }) => {
-    if (!state.scanning) return;
-    $("#prog-current").textContent = payload;
-    $("#prog-current").title = payload;
-  }),
-  listen("scan-done", async ({ payload: s }) => {
+// One request at a time. The backend retains the final state, so even a
+// tiny scan or a busy WebView cannot miss the completion notification.
+async function pollScan(run) {
+  let p;
+  try {
+    p = await invoke("scan_update", {id:run.id});
+  } catch (e) {
+    if (currentScan !== run) return;
+    if ((run.retries = (run.retries || 0) + 1) < 3) {
+      setTimeout(() => pollScan(run), 250);
+      return;
+    }
+    currentScan = null;
     state.scanning = false;
-    const result = applySummary(s);
-    const gen = state.scanGen;
-    await result;
-    if (gen !== state.scanGen) return;
-    toast(s.cancelled ? "warn" : "ok", s.cancelled
-      ? `Scan stopped at ${num(s.files)} files. Results are partial.`
-      : `Scanned ${num(s.files)} files in ${(s.elapsed_ms / 1000).toFixed(1)} s.`);
-  }),
-  listen("cache-loaded", async ({ payload: s }) => {
-    if (!state.scanning && !state.summary) await applySummary(s);
-  }),
-];
+    $("#save-progress").hidden = true;
+    const st = await invoke("status").catch(() => null);
+    if (currentScan) return;
+    if (st?.active_scan) {
+      const [id, root] = st.active_scan;
+      startScan(root, id);
+    } else {
+      if (st?.summary) applySummary(st.summary);
+      else updateWorkspace();
+      toast("fail", String(e));
+    }
+    return;
+  }
+  if (currentScan !== run) return;
+  run.retries = 0;
+  if (!p.summary) {
+    showProgress(p, run.stopping || p.stopping);
+  } else {
+    const s = p.summary;
+    if (state.scanning) {
+      state.scanning = false;
+      applySummary(s);
+      if (activeTab !== "overview" && s.cancelled) toast("warn", `Stopped at ${num(s.files)} files. Results are partial.`);
+      else if (activeTab !== "overview" && p.phase !== "stopped") toast("ok", `Scanned ${num(s.files)} files in ${(s.elapsed_ms / 1000).toFixed(1)} s.`);
+    }
+    if (!showSave(p, run.stopping || p.stopping)) {
+      currentScan = null;
+      if (s.saved_at && !state.summary.saved_at) {
+        state.summary.saved_at = s.saved_at;
+        renderSummary(state.summary);
+        if (activeTab === "changes") loadSnapshots();
+      }
+      return;
+    }
+  }
+  setTimeout(() => pollScan(run), 100);
+}
+
+const cacheListener = listen("cache-loaded", ({payload:s}) => {
+  if (!state.scanning && !state.summary) applySummary(s);
+});
 
 function renderSummary(s) {
   $("#sum-safe").textContent = bytes(s.reclaim_safe);
   $("#sum-review").textContent = bytes(s.reclaim_review);
   $("#sum-scan-tag").textContent = s.cancelled ? "Partial scan" : s.cached ? "Saved scan"
-    : s.method === "mft" ? "NTFS scan" : "Scan results";
+    : (s.method === "mft" ? "NTFS scan" : "Scan results") + (s.saved_at ? " · Saved" : "");
   $("#result-path").textContent = s.root;
   $("#sum-scan").textContent = num(s.files);
-  $("#sum-scan-note").textContent = `${num(s.dirs)} folders · ${bytes(s.allocated)} on disk`;
+  $("#sum-scan-note").textContent = `${num(s.dirs)} folders · ${bytes(s.allocated)} on disk · ${(s.elapsed_ms / 1000).toFixed(1)} s`;
   const cacheNote = $("#cache-note");
   cacheNote.hidden = !s.cached;
   cacheNote.textContent = s.cached ? `Saved ${s.saved_at ? shortAgo(s.saved_at) : "previously"}. Rescan to see current sizes.` : "";
   const partial = $("#partial-note");
-  partial.hidden = !s.cancelled;
-  partial.textContent = s.cancelled ? "You stopped this scan. The totals cover only the items Disk Sift reached." : "";
+  partial.hidden = !s.cancelled && !s.suggestions_skipped;
+  partial.textContent = s.cancelled
+    ? "Scan stopped. These totals are partial. Disk Sift skipped suggestions and kept your previous saved scan."
+    : s.suggestions_skipped ? "File totals are complete. You stopped the scan before Disk Sift finished checking suggestions." : "";
   const note = $("#denied-note");
   note.hidden = !s.denied;
   if (s.denied) {
@@ -525,6 +612,7 @@ function suggRow(s, withControls) {
   </div>`;
 }
 
+const skippedSuggestions = `<div class="rfs-state-box is-empty">${badge("steel", "i", "skipped")}<p>Complete a scan to see cleanup suggestions.</p></div>`;
 function renderSuggestions() {
   const list = state.suggestions;
   $("#suggest-count").textContent = list.length ? String(list.length) : "";
@@ -532,6 +620,8 @@ function renderSuggestions() {
   const body = $("#suggest-body");
   if (!state.summary) {
     body.innerHTML = `<div class="rfs-state-box is-empty">${badge("steel", "empty", "no scan yet")}<p>Scan a drive to get suggestions.</p></div>`;
+  } else if (state.summary.suggestions_skipped && !list.length) {
+    body.innerHTML = skippedSuggestions;
   } else if (list.length === 0) {
     body.innerHTML = `<div class="rfs-state-box is-empty">${badge("ok", "ok", "nothing to suggest")}<p>No active suggestions on this drive.</p></div>`;
   } else {
@@ -571,6 +661,7 @@ function renderSuggestions() {
   const top = list.filter((s) => s.risk !== "info").slice(0, 5);
   $("#top-suggest").innerHTML = top.length
     ? top.map((s) => suggRow(s, false)).join("")
+    : state.summary?.suggestions_skipped ? skippedSuggestions
     : `<div class="rfs-state-box is-empty">${badge("ok", "ok", "clean")}<p>Nothing crossed the size thresholds.</p></div>`;
   syncSuggestionSelection();
 }
@@ -1866,9 +1957,8 @@ async function refreshPendingBanner() {
     pendingBannerPlan = pending;
     const banner = $("#plan-banner");
     if (pending) {
-      const total = (pending.items || []).reduce((a, it) => a + (it.estimated_bytes || 0), 0);
       $("#plan-banner-title").textContent = pending.title;
-      $("#plan-banner-meta").textContent = `${pending.items.length} item${pending.items.length === 1 ? "" : "s"} · ${bytes(total)}`;
+      $("#plan-banner-meta").textContent = planCount(pending);
       banner.hidden = false;
     } else {
       banner.hidden = true;
@@ -1879,6 +1969,10 @@ async function refreshPendingBanner() {
   }
 }
 
+function planCount(plan) {
+  return `${num(plan.item_count)} item${plan.item_count === 1 ? "" : "s"}`;
+}
+
 function renderToolsPlansList(plans) {
   const el = $("#tools-plans-list");
   if (!el) return;
@@ -1887,7 +1981,6 @@ function renderToolsPlansList(plans) {
     return;
   }
   el.innerHTML = plans.slice(0, 12).map((p) => {
-    const total = (p.items || []).reduce((a, it) => a + (it.estimated_bytes || 0), 0);
     const stBadge = p.status === "pending"
       ? badge("warn", "!", "pending")
       : p.status === "completed"
@@ -1900,7 +1993,7 @@ function renderToolsPlansList(plans) {
       <div class="row" style="min-inline-size:0">
         ${stBadge}
         <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p.title)}">${esc(p.title)}</strong>
-        <span class="mono mute">${p.items.length} items · ${bytes(total)}</span>
+        <span class="mono mute">${planCount(p)}</span>
       </div>
       <button class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button" data-open-plan="${esc(p.id)}">${btnLabel}</button>
     </div>`;
@@ -2034,22 +2127,39 @@ function renderPlanModal() {
   syncPlanSelectionUi();
 }
 
+let planRequest = 0;
 async function openCleanupPlanModal(planId) {
   const dlg = $("#plan-dlg");
-  if ($("#confirm").open || (dlg.open && (planExecuting || (activePlan && activePlan.id === planId)))) {
-    return;
+  if ($("#confirm").open || dlg.open || planExecuting) return;
+  const request = ++planRequest;
+  activePlan = null;
+  planSelected.clear();
+  if ($("#settings-dlg").open) $("#settings-dlg").close();
+  dlg.classList.remove("is-destructive");
+  $("#plan-status-badge").className = "rfs-badge b-steel";
+  $("#plan-status-badge").innerHTML = '<span class="k">[i]</span> checking';
+  $("#plan-time-meta").textContent = "";
+  $("#plan-h").textContent = "Checking cleanup plan";
+  $("#plan-p").textContent = "Disk Sift is checking current sizes and your exclusions. You can close this review without changing any files.";
+  $("#plan-check").hidden = false;
+  $("#plan-items-list").replaceChildren();
+  for (const id of ["plan-receipt-box", "plan-rejected-details", "plan-sel-bar", "plan-dismiss-btn", "plan-exec-btn"]) {
+    $("#" + id).hidden = true;
   }
+  $("#plan-cancel-btn").textContent = "Close";
+  dlg.returnValue = "";
+  dlg.showModal();
   try {
     const plan = await invoke("get_cleanup_plan", { planId });
+    if (!dlg.open || planRequest !== request) return;
     activePlan = plan;
-    planSelected.clear();
-    planExecuting = false;
+    $("#plan-check").hidden = true;
+    $("#plan-cancel-btn").textContent = plan.status === "pending" ? "Cancel" : "Close";
     renderPlanModal();
-    if ($("#settings-dlg").open) $("#settings-dlg").close();
-    dlg.returnValue = "";
-    if (!dlg.open) dlg.showModal();
     $("#plan-cancel-btn").focus();
   } catch (e) {
+    if (!dlg.open || planRequest !== request) return;
+    dlg.close();
     toast("fail", String(e));
   }
 }
@@ -2330,7 +2440,7 @@ $("#elevate-btn").addEventListener("click", askElevate);
 (async function init() {
   syncTheme();
   updateWorkspace();
-  await Promise.all(scanListeners);
+  await cacheListener;
   const st = await invoke("status");
   state.elevated = st.elevated;
   if (st.elevated) {
@@ -2343,7 +2453,10 @@ $("#elevate-btn").addEventListener("click", askElevate);
   renderDupes();
   const initialScan = await invoke("take_initial_scan").catch(() => null);
   const initialPlan = await invoke("take_initial_plan").catch(() => null);
-  if (initialScan) {
+  if (st.active_scan && !currentScan) {
+    const [id, root] = st.active_scan;
+    await startScan(root, id);
+  } else if (initialScan) {
     await startScan(initialScan);
   } else if (st.summary && !state.summary && !state.scanning) {
     await applySummary(st.summary);

@@ -228,11 +228,23 @@ pub fn open_child(parent: &DirHandle, name: &[u16]) -> Result<DirHandle, ListErr
 
 /// Lists every entry in an open directory except `.` and `..`.
 pub fn list(handle: &DirHandle, out: &mut Vec<RawEntry>) -> Result<(), ListError> {
+    list_until(handle, out, || false)
+}
+
+/// Retain the batches already read if Stop arrives in a large directory.
+pub(crate) fn list_until(
+    handle: &DirHandle,
+    out: &mut Vec<RawEntry>,
+    stopped: impl Fn() -> bool,
+) -> Result<(), ListError> {
     BUF.with(|cell| {
         let mut buf = cell.borrow_mut();
         let base = buf.as_mut_ptr() as *mut u8;
         let mut first = true;
         loop {
+            if stopped() {
+                return Ok(());
+            }
             let mut iosb = IoStatusBlock {
                 status: 0,
                 information: 0,
@@ -356,6 +368,17 @@ pub fn filetime_to_unix(ft: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_listing_skips_the_next_directory_read() {
+        let path = std::env::current_dir().unwrap();
+        let handle = open_path(&path.to_string_lossy()).unwrap();
+        let mut entries = Vec::new();
+        list_until(&handle, &mut entries, || true).unwrap();
+        assert!(entries.is_empty());
+        list(&handle, &mut entries).unwrap();
+        assert!(!entries.is_empty());
+    }
 
     #[test]
     fn dir_buffer_rejects_truncated_and_odd_offsets_safely() {

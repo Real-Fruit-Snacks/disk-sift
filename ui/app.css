@@ -148,7 +148,19 @@ kbd { font:500 .75rem/1.1 var(--rfs-font-mono); border:1px solid var(--rfs-line)
 .meter.is-full span { background:var(--rfs-beacon-ink); }
 .privacy { display:flex; align-items:center; gap:.55rem; color:var(--rfs-mute); font-size:.87rem; margin-top:.45rem; }
 .privacy svg { color:var(--rfs-steel-ink); width:1.1rem; }
-.progress-card { display:grid; gap:1.25rem; }
+.progress-card { display:grid; gap:1.25rem; grid-template-columns:minmax(0,1fr); }
+#save-progress {
+  display:grid; grid-template-columns:auto minmax(3rem,1fr) auto; align-items:center; gap:1rem;
+  padding:.75rem 1rem; background:var(--rfs-surface); border:1px solid var(--rfs-line);
+  border-radius:var(--rfs-radius-md); font-size:.94rem; font-weight:620;
+}
+#save-percent { min-inline-size:4ch; color:var(--rfs-steel-ink); text-align:end; }
+#save-bar { width:100%; min-width:0; }
+@media (max-width:60rem) {
+  #save-progress { grid-template-columns:minmax(0,1fr) auto; gap:.6rem; }
+  #save-bar { grid-column:1; }
+  #stop-save { grid-column:2; grid-row:1 / 3; }
+}
 .rfs-progress-dmx-shell { width:100%; }
 @media (prefers-reduced-motion:reduce) {
   progress.rfs-progress-dmx:indeterminate {

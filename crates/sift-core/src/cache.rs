@@ -98,15 +98,56 @@ fn invalid_data(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
 
-/// Writes `result` to `path` atomically via a unique temp file.
-pub fn write_scan(path: &Path, result: &ScanResult, saved_at: i64) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+/// Nothing becomes visible to readers until commit. A cancelled or failed
+/// write only removes the temporary file that this process created.
+struct StagedFile {
+    tmp: PathBuf,
+    destination: PathBuf,
+}
+
+impl StagedFile {
+    fn create(
+        path: &Path,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("sift.{}.{seq}.tmp", std::process::id()));
+        let mut file = File::create_new(&tmp)?;
+        let staged = Self {
+            tmp,
+            destination: path.to_owned(),
+        };
+        let result = write(&mut file);
+        drop(file);
+        result?;
+        Ok(staged)
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("sift.{}.{seq}.tmp", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let file = File::create(&tmp)?;
+
+    fn commit(mut self) -> std::io::Result<()> {
+        fs::rename(&self.tmp, &self.destination)?;
+        self.tmp.clear();
+        Ok(())
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.tmp.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+fn stage_scan(
+    path: &Path,
+    result: &ScanResult,
+    saved_at: i64,
+    mut progress: impl FnMut(usize) -> std::io::Result<()>,
+) -> std::io::Result<StagedFile> {
+    StagedFile::create(path, |file| {
         let mut w = BufWriter::with_capacity(256 * 1024, file);
         w.write_all(MAGIC)?;
         write_u32(&mut w, VERSION)?;
@@ -132,7 +173,10 @@ pub fn write_scan(path: &Path, result: &ScanResult, saved_at: i64) -> std::io::R
             .map_err(|_| invalid_data("tree exceeds u32 node limit"))?;
         write_u32(&mut w, count)?;
 
-        for n in &result.tree.nodes {
+        for (index, n) in result.tree.nodes.iter().enumerate() {
+            if index % 2048 == 0 {
+                progress(index)?;
+            }
             write_u32(&mut w, n.parent)?;
             write_u32(&mut w, n.first_child)?;
             write_u32(&mut w, n.child_count)?;
@@ -148,16 +192,12 @@ pub fn write_scan(path: &Path, result: &ScanResult, saved_at: i64) -> std::io::R
             w.write_all(&nb[..nlen])?;
         }
         w.flush()
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    })
+}
+
+/// Writes the entire snapshot or leaves the old file intact.
+pub fn write_scan(path: &Path, result: &ScanResult, saved_at: i64) -> std::io::Result<()> {
+    stage_scan(path, result, saved_at, |_| Ok(()))?.commit()
 }
 
 /// Reads a saved scan snapshot back into `(ScanResult, saved_at_unix)`,
@@ -354,14 +394,30 @@ fn prune_history(dir: &Path, keep: usize) {
     }
 }
 
-/// Saves `result` under `%LOCALAPPDATA%\tools.rfs.disk-sift\scans\`, marks it
-/// as the latest scan, and appends a timestamped entry to rolling history.
+/// Reports the outcome of the desktop's optional background save.
+#[derive(Debug)]
+pub struct SaveReceipt {
+    pub saved_at: i64,
+    pub history_saved: bool,
+}
+
+/// Callback arguments count completed and total records across the latest
+/// snapshot and history copy. Returning false discards both staged files.
+/// The final (total, total) callback is the last chance to cancel.
+pub fn save_latest_with_progress(
+    result: &ScanResult,
+    progress: impl FnMut(u64, u64) -> bool,
+) -> std::io::Result<SaveReceipt> {
+    let base = data_dir().ok_or_else(|| std::io::Error::other("LOCALAPPDATA is not set"))?;
+    save_in(&base.join("scans"), result, true, progress)
+}
+
+/// Saves the latest scan and appends a timestamped entry to rolling history.
 pub fn save_latest(result: &ScanResult) -> std::io::Result<i64> {
     save_scan_with_history(result, true)
 }
 
-/// Updates the latest scan file in place without creating a new history entry
-/// (used after in-memory post-delete tree updates).
+/// Replaces the latest scan after a cleanup without adding a history entry.
 pub fn update_latest_in_place(result: &ScanResult) -> std::io::Result<i64> {
     save_scan_with_history(result, false)
 }
@@ -370,22 +426,64 @@ fn save_scan_with_history(result: &ScanResult, record_history: bool) -> std::io:
     let Some(base) = data_dir() else {
         return Ok(0);
     };
-    let scans = base.join("scans");
+    save_in(&base.join("scans"), result, record_history, |_, _| true).map(|r| r.saved_at)
+}
+
+fn save_in(
+    scans: &Path,
+    result: &ScanResult,
+    record_history: bool,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> std::io::Result<SaveReceipt> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let key = scan_key(&result.root);
-    write_scan(&scans.join(format!("{key}.sift")), result, now)?;
-    fs::write(scans.join("latest.txt"), &result.root)?;
-    if record_history && !result.cancelled && now > 0 {
-        let hdir = scans.join("history").join(&key);
-        let hpath = hdir.join(format!("{now}.sift"));
-        if write_scan(&hpath, result, now).is_ok() {
-            prune_history(&hdir, MAX_HISTORY_PER_ROOT);
+    let history = record_history && !result.cancelled && now > 0;
+    let count = result.tree.nodes.len() as u64;
+    let total = if history { count * 2 } else { count };
+    let mut checkpoint = |done| {
+        if progress(done, total) {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "save stopped",
+            ))
         }
+    };
+    let latest = stage_scan(&scans.join(format!("{key}.sift")), result, now, |i| {
+        checkpoint(i as u64)
+    })?;
+    let pointer = StagedFile::create(&scans.join("latest.txt"), |file| {
+        file.write_all(result.root.as_bytes())
+    })?;
+    let hdir = scans.join("history").join(&key);
+    // History is best effort. Defer publishing *both* files so cancelling
+    // during the second pass also preserves the previous latest snapshot.
+    let snapshot = if history {
+        match stage_scan(&hdir.join(format!("{now}.sift")), result, now, |i| {
+            checkpoint(count + i as u64)
+        }) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(e),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    checkpoint(total)?;
+    latest.commit()?;
+    pointer.commit()?;
+    let history_saved = snapshot.is_some_and(|file| file.commit().is_ok());
+    if history_saved {
+        prune_history(&hdir, MAX_HISTORY_PER_ROOT);
     }
-    Ok(now)
+    Ok(SaveReceipt {
+        saved_at: now,
+        history_saved,
+    })
 }
 
 /// Loads the most recently saved scan, if one exists and is readable.
@@ -494,8 +592,7 @@ mod tests {
     use super::*;
     use crate::tree::{FLAG_DIR, NO_PARENT};
 
-    #[test]
-    fn scan_cache_round_trips() {
+    fn sample_scan() -> ScanResult {
         let tree = Tree {
             nodes: vec![
                 Node {
@@ -524,7 +621,7 @@ mod tests {
                 },
             ],
         };
-        let res = ScanResult {
+        ScanResult {
             root: r"C:\".into(),
             tree,
             elapsed_ms: 420,
@@ -534,7 +631,12 @@ mod tests {
             cancelled: false,
             threads: 8,
             method: ScanMethod::Mft,
-        };
+        }
+    }
+
+    #[test]
+    fn scan_cache_round_trips() {
+        let res = sample_scan();
         let path =
             std::env::temp_dir().join(format!("sift-cache-test-{}.sift", std::process::id()));
         write_scan(&path, &res, 1_700_000_000).unwrap();
@@ -547,6 +649,79 @@ mod tests {
         assert_eq!(&*loaded.tree.get(1).name, "hello.bin");
         assert_eq!(loaded.tree.get(1).accessed, 777);
         assert_eq!(loaded.tree.get(0).alloc, 4096);
+    }
+
+    fn snapshot_dir(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sift-{test}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn stopping_either_write_preserves_the_last_good_scan_and_history() {
+        let dir = snapshot_dir("cancel");
+        let latest = dir.join("drive-c.sift");
+        let pointer = dir.join("latest.txt");
+        let history = dir.join("history/drive-c");
+        let previous = sample_scan();
+        write_scan(&latest, &previous, 123).unwrap();
+        write_scan(&history.join("123.sift"), &previous, 123).unwrap();
+        fs::write(&pointer, r"D:\").unwrap();
+        let original = fs::read(&latest).unwrap();
+
+        let mut scan = sample_scan();
+        scan.tree.nodes.resize(8192, scan.tree.nodes[1].clone());
+        scan.tree.nodes[0].child_count = 8191;
+        let count = scan.tree.nodes.len() as u64;
+        for stop_at in [0, 2048, count, count + 2048, 2 * count] {
+            let mut last = 0;
+            let attempt = save_in(&dir, &scan, true, |done, total| {
+                assert_eq!(total, count * 2);
+                assert!(done >= last);
+                last = done;
+                done < stop_at
+            });
+            assert_eq!(attempt.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+            assert_eq!(last, stop_at);
+            assert_eq!(fs::read(&latest).unwrap(), original);
+            assert_eq!(fs::read_to_string(&pointer).unwrap(), r"D:\");
+            assert_eq!(fs::read(history.join("123.sift")).unwrap(), original);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+            assert_eq!(fs::read_dir(&history).unwrap().count(), 1);
+        }
+
+        let saved = save_in(&dir, &scan, true, |_, _| true).unwrap();
+        assert!(saved.history_saved);
+        assert_eq!(fs::read_to_string(pointer).unwrap(), scan.root);
+        let new_path = history.join(format!("{}.sift", saved.saved_at));
+        assert_eq!(fs::read(&latest).unwrap(), fs::read(&new_path).unwrap());
+        let (loaded, stamp) = read_scan(&new_path).unwrap();
+        assert_eq!(stamp, saved.saved_at);
+        assert_eq!(loaded.tree.nodes.len(), scan.tree.nodes.len());
+        assert_eq!(fs::read(history.join("123.sift")).unwrap(), original);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cache_failure_is_reported_and_history_failure_keeps_latest() {
+        let dir = snapshot_dir("unwritable");
+        let scan = sample_scan();
+        fs::write(dir.join("history"), "not a directory").unwrap();
+        let saved = save_in(&dir, &scan, true, |_, _| true).unwrap();
+        assert!(!saved.history_saved);
+        let latest = dir.join("drive-c.sift");
+        assert_eq!(read_scan(&latest).unwrap().1, saved.saved_at);
+        assert!(save_in(&latest, &scan, true, |_, _| true).is_err());
+        assert_eq!(read_scan(&latest).unwrap().1, saved.saved_at);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

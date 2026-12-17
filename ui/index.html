@@ -106,7 +106,7 @@
             <div><p class="label" id="scan-state" role="status">Scanning</p>
               <h2 id="prog-root"></h2>
               <div class="row">
-                <button id="cancel-btn" class="rfs-btn rfs-btn-outline" type="button"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-pause"></use></svg> Stop scan</button>
+                <button id="cancel-btn" class="rfs-btn rfs-btn-outline" type="button"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-x-circle"></use></svg> Stop scan</button>
                 <span class="mono" id="prog-elapsed">0.0 s</span>
               </div>
             </div>
@@ -124,11 +124,20 @@
         <div id="overview-result" hidden>
           <div class="toolbar result-title">
             <div>
-              <div class="label" id="sum-scan-tag">Scan results</div>
+              <div class="label" id="sum-scan-tag" role="status">Scan results</div>
               <h2 id="result-path"></h2>
             </div>
             <button type="button" id="rescan" class="rfs-btn rfs-btn-outline" aria-keyshortcuts="F5"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-refresh"></use></svg> Rescan <kbd>F5</kbd></button>
           </div>
+          <div id="save-progress" hidden>
+            <div class="row">
+              <span id="save-state" role="status">Saving scan</span>
+              <span class="mono" id="save-percent" aria-hidden="true">0%</span>
+            </div>
+            <progress class="rfs-progress" id="save-bar" value="0" max="100" aria-label="Saving scan and history"></progress>
+            <button type="button" class="rfs-btn rfs-btn-outline" id="stop-save">Stop saving</button>
+          </div>
+          <div id="save-note" role="status" class="rfs-callout is-warn" hidden></div>
           <div id="cache-note" class="rfs-callout is-note" hidden></div>
           <div id="partial-note" class="rfs-callout is-warn" hidden></div>
           <div class="summary-grid">
@@ -520,6 +529,7 @@
       <h2 class="rfs-dialog-title" id="plan-h">Review cleanup plan</h2>
       <p class="rfs-dialog-copy mute" id="plan-p"></p>
 
+      <progress id="plan-check" class="rfs-progress" aria-label="Checking plan items" hidden></progress>
       <div id="plan-receipt-box" class="rfs-callout is-tip" hidden></div>
 
       <div id="plan-sel-bar" class="row between plan-sel-bar">

@@ -2,6 +2,13 @@
 
 Disk Sift releases use `vX.Y.Z` tags.
 
+## 0.4.1
+
+- Open results while Disk Sift saves the scan and its history in the background. A percentage shows how much has been written.
+- Choose **Stop saving** to keep browsing the current results and leave the previous saved scan and history in place.
+- Use **Stop scan** to see partial totals. Disk Sift skips queued folders and checks for a stop request between directory reads.
+- Pending cleanup plans no longer delay scan results. Disk Sift checks the targets when you open a plan and again before it applies changes.
+
 ## 0.4.0
 
 - Start from a drive list with used and free space, or choose a folder. Open **New scan** to change locations.

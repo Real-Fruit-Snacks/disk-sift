@@ -2,14 +2,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod icons;
+mod scan_job;
 mod shell_menu;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
+use scan_job::{Phase, ScanJob};
 use serde::Serialize;
 use sift_core::actions::{self, Outcome};
 use sift_core::apps::{self, App, Leftover};
@@ -25,14 +27,18 @@ use sift_core::policy::{self, Policy};
 use sift_core::rules::{self, Action, Env, Suggestion};
 use sift_core::search::{self, SearchQuery, SearchReport};
 use sift_core::tree::{Tree, FLAG_CLOUD, FLAG_DELETED, FLAG_DENIED, FLAG_LINK};
-use sift_core::{drives, elevate, Progress, ScanMethod, ScanOptions, ScanResult};
+use sift_core::{drives, elevate, ScanMethod, ScanOptions, ScanResult};
 use tauri::{Emitter, Manager, State};
 
 /// A finished scan plus everything derived from it.
 struct ScanData {
-    result: ScanResult,
+    // Background readers own an immutable snapshot, never the scan lock.
+    result: Arc<ScanResult>,
     suggestions: Vec<Suggestion>,
-    saved_at: Option<i64>,
+    suggestions_skipped: bool,
+    /// Complete the save without waiting for other readers or writing
+    /// through a newer scan. This stays with the scan across cleanup edits.
+    saved_at: Arc<OnceLock<i64>>,
     cached: bool,
 }
 
@@ -46,7 +52,9 @@ struct AppState {
     allowed_leftovers: RwLock<HashSet<String>>,
     /// Extracted PNG data URLs cached by `(path, index)` so re-opens are instant.
     icon_cache: RwLock<HashMap<(String, i32), Option<String>>>,
-    progress: Mutex<Option<Arc<Progress>>>,
+    scan_job: Mutex<Option<Arc<ScanJob>>>,
+    /// Serializes background writers only. Never held by a window command.
+    cache_writes: Mutex<()>,
     dupe_cancel: Mutex<Option<Arc<AtomicBool>>>,
     /// Optional target folder passed via `--scan <PATH>` (for Explorer context menu).
     initial_scan: Mutex<Option<String>>,
@@ -54,7 +62,6 @@ struct AppState {
     initial_plan: Mutex<Option<String>>,
     /// Plan IDs currently executing (prevents concurrent double-execution).
     executing_plans: Mutex<HashSet<String>>,
-    scanning: AtomicBool,
 }
 
 fn norm_key(path: &str) -> String {
@@ -105,30 +112,47 @@ fn build_policy_filtered_suggestions(
     suggs
 }
 
-struct ScanGuard {
-    app: tauri::AppHandle,
-    done: Arc<AtomicBool>,
-}
-
-impl Drop for ScanGuard {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Relaxed);
-        self.app
-            .state::<AppState>()
-            .scanning
-            .store(false, Ordering::SeqCst);
+impl AppState {
+    fn snapshot(&self) -> Option<Arc<ScanResult>> {
+        self.scan
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|d| Arc::clone(&d.result))
     }
-}
 
-#[derive(Serialize, Clone)]
-struct ProgressEvent {
-    root: String,
-    files: u64,
-    dirs: u64,
-    bytes: u64,
-    denied: u64,
-    current: String,
-    elapsed_ms: u64,
+    fn saved_snapshot(&self) -> Option<Arc<ScanResult>> {
+        let scan = self.scan.read().unwrap();
+        let data = scan.as_ref()?;
+        // An edit must never implicitly save a stopped or failed scan.
+        data.saved_at.get()?;
+        Some(Arc::clone(&data.result))
+    }
+
+    fn begin_scan(&self, root: String) -> Result<Arc<ScanJob>, String> {
+        let mut slot = self.scan_job.lock().unwrap();
+        if let Some(previous) = slot.as_ref() {
+            if previous.scanning() {
+                return Err("a scan is already running".into());
+            }
+            // Abandon an unfinished save when the user requests a fresh scan.
+            previous.stop();
+        }
+        let id = slot.as_ref().map_or(1, |job| job.id + 1);
+        let job = Arc::new(ScanJob::new(id, root));
+        *slot = Some(Arc::clone(&job));
+        Ok(job)
+    }
+
+    fn job(&self, id: u64) -> Result<Arc<ScanJob>, String> {
+        self.scan_job
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|job| job.id == id)
+            .cloned()
+            .ok_or_else(|| "This scan has been replaced.".to_owned())
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -143,6 +167,7 @@ struct ScanSummary {
     total: u64,
     free: u64,
     suggestions: usize,
+    suggestions_skipped: bool,
     ignored_count: usize,
     reclaim_safe: u64,
     reclaim_review: u64,
@@ -156,7 +181,7 @@ struct ScanSummary {
 struct Status {
     version: &'static str,
     elevated: bool,
-    scanning: bool,
+    active_scan: Option<(u64, String)>,
     summary: Option<ScanSummary>,
 }
 
@@ -259,13 +284,14 @@ fn summary(data: &ScanData, ignored: &HashSet<String>) -> ScanSummary {
         total: drive.as_ref().map(|d| d.total).unwrap_or(0),
         free: drive.as_ref().map(|d| d.free).unwrap_or(0),
         suggestions: active,
+        suggestions_skipped: data.suggestions_skipped,
         ignored_count,
         reclaim_safe: safe,
         reclaim_review: review,
         elevated: elevate::is_elevated(),
         method: r.method,
         cached: data.cached,
-        saved_at: data.saved_at,
+        saved_at: data.saved_at.get().copied(),
     }
 }
 
@@ -278,12 +304,19 @@ fn load_apps(tree: Option<&Tree>) -> Vec<App> {
 
 #[tauri::command]
 fn status(state: State<'_, AppState>) -> Status {
+    let active_scan = state
+        .scan_job
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|job| job.active())
+        .map(|job| (job.id, job.root.clone()));
     let scan = state.scan.read().unwrap();
     let ignored = state.ignored.read().unwrap();
     Status {
         version: env!("CARGO_PKG_VERSION"),
         elevated: elevate::is_elevated(),
-        scanning: state.scanning.load(Ordering::Relaxed),
+        active_scan,
         summary: scan.as_ref().map(|d| summary(d, &ignored)),
     }
 }
@@ -311,95 +344,89 @@ fn start_scan(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     root: String,
-) -> Result<(), String> {
-    if state.scanning.swap(true, Ordering::SeqCst) {
-        return Err("a scan is already running".into());
-    }
+) -> Result<u64, String> {
+    let job = state.begin_scan(root)?;
+    let id = job.id;
     if let Some(c) = state.dupe_cancel.lock().unwrap().as_ref() {
         c.store(true, Ordering::Relaxed);
     }
-    let progress = Arc::new(Progress::default());
-    *state.progress.lock().unwrap() = Some(progress.clone());
-    let done = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || {
+        let result = sift_core::scan(&job.root, &ScanOptions::default(), &job.progress);
+        finish_scan(&app.state::<AppState>(), &job, result);
+    });
+    Ok(id)
+}
 
-    {
-        let app = app.clone();
-        let progress = progress.clone();
-        let done = done.clone();
-        let root = root.clone();
-        std::thread::spawn(move || {
-            let start = Instant::now();
-            while !done.load(Ordering::Relaxed) {
-                let ev = ProgressEvent {
-                    root: root.clone(),
-                    files: progress.files.load(Ordering::Relaxed),
-                    dirs: progress.dirs.load(Ordering::Relaxed),
-                    bytes: progress.bytes.load(Ordering::Relaxed),
-                    denied: progress.denied.load(Ordering::Relaxed),
-                    current: progress
-                        .current
-                        .lock()
-                        .map(|c| c.clone())
-                        .unwrap_or_default(),
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                };
-                let _ = app.emit("scan-progress", ev);
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        });
+fn finish_scan(state: &AppState, job: &ScanJob, result: ScanResult) {
+    let apps = if job.begin(Phase::Apps) && !result.cancelled {
+        Some(load_apps(Some(&result.tree)))
+    } else {
+        None
+    };
+    let checked_apps = apps.as_ref().filter(|_| job.begin(Phase::Suggestions));
+    let suggestions = if let Some(list) = checked_apps {
+        let (bin, _) = actions::recycle_bin_size();
+        build_policy_filtered_suggestions(
+            Some(&result.tree),
+            list,
+            bin,
+            &policy::load(),
+            &Env::from_process(),
+        )
+    } else {
+        Vec::new()
+    };
+    job.begin(Phase::Preparing);
+    let saved_at = Arc::new(OnceLock::new());
+    let data = ScanData {
+        result: Arc::new(result),
+        suggestions,
+        suggestions_skipped: checked_apps.is_none(),
+        saved_at: Arc::clone(&saved_at),
+        cached: false,
+    };
+    let sum = summary(&data, &state.ignored.read().unwrap());
+    if let Some(apps) = apps {
+        *state.apps.write().unwrap() = apps;
+    }
+    // Do not hold the lock while freeing millions of previous file names.
+    let previous = state.scan.write().unwrap().replace(data);
+    let save = job.publish(sum);
+    drop(previous);
+    if !save {
+        return;
     }
 
-    std::thread::spawn(move || {
-        let guard = ScanGuard {
-            app: app.clone(),
-            done: done.clone(),
+    let _writer = state.cache_writes.lock().unwrap();
+    // Include any edits made before we acquired the writer. Later edits
+    // queue behind us and only update the cache if this save succeeds.
+    let result = {
+        let scan = state.scan.read().unwrap();
+        let Some(data) = scan
+            .as_ref()
+            .filter(|data| Arc::ptr_eq(&data.saved_at, &saved_at))
+        else {
+            return;
         };
-        let result = sift_core::scan(&root, &ScanOptions::default(), &progress);
-        done.store(true, Ordering::Relaxed);
-        let _ = app.emit(
-            "scan-phase",
-            "Reading installed apps and building suggestions",
-        );
-        let apps = load_apps(Some(&result.tree));
-        let (bin, _) = actions::recycle_bin_size();
-        let pol = policy::load();
-        let suggestions = build_policy_filtered_suggestions(
-            Some(&result.tree),
-            &apps,
-            bin,
-            &pol,
-            &Env::from_process(),
-        );
-        let saved_at = if !result.cancelled && result.files > 0 {
-            let _ = app.emit("scan-phase", "Saving scan cache for instant reopen");
-            cache::save_latest(&result).ok()
-        } else {
-            None
-        };
-        let data = ScanData {
-            result,
-            suggestions,
-            saved_at,
-            cached: false,
-        };
-        let state = app.state::<AppState>();
-        let sum = {
-            let ignored = state.ignored.read().unwrap();
-            summary(&data, &ignored)
-        };
-        *state.apps.write().unwrap() = apps;
-        *state.scan.write().unwrap() = Some(data);
-        drop(guard);
-        let _ = app.emit("scan-done", sum);
-    });
-    Ok(())
+        Arc::clone(&data.result)
+    };
+    let receipt =
+        cache::save_latest_with_progress(&result, |done, total| job.checkpoint(done, total));
+    if let Ok(saved) = &receipt {
+        let _ = saved_at.set(saved.saved_at);
+    }
+    job.finish_save(&receipt);
 }
 
 #[tauri::command]
-fn cancel_scan(state: State<'_, AppState>) {
-    if let Some(p) = state.progress.lock().unwrap().as_ref() {
-        p.cancel();
-    }
+fn scan_update(state: State<'_, AppState>, id: u64) -> Result<scan_job::Update, String> {
+    Ok(state.job(id)?.update())
+}
+
+#[tauri::command]
+fn cancel_scan(state: State<'_, AppState>, id: u64) -> Result<(), String> {
+    state.job(id)?.stop();
+    Ok(())
 }
 
 #[tauri::command]
@@ -498,9 +525,8 @@ async fn top_files(
 ) -> Result<Vec<FileRow>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let scan = state.scan.read().unwrap();
-        let data = scan.as_ref().ok_or("no scan yet")?;
-        let tree = &data.result.tree;
+        let result = state.snapshot().ok_or("no scan yet")?;
+        let tree = &result.tree;
         let limit = limit.unwrap_or(500);
         let q = query.unwrap_or_default().trim().to_ascii_lowercase();
         let key = sort_key.as_deref().unwrap_or("allocated");
@@ -800,9 +826,8 @@ async fn find_duplicates(
         let started = Instant::now();
         let candidates = {
             let state = app.state::<AppState>();
-            let scan = state.scan.read().unwrap();
-            let data = scan.as_ref().ok_or("no scan yet")?;
-            dupes::collect_candidates(&data.result.tree, min_bytes, &Env::from_process())
+            let result = state.snapshot().ok_or("no scan yet")?;
+            dupes::collect_candidates(&result.tree, min_bytes, &Env::from_process())
         };
         let mut report = dupes::hash_candidates(candidates, &cancel);
         report.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -847,8 +872,11 @@ fn mark_descendants_deleted(tree: &mut Tree, root_idx: u32) {
 }
 
 fn apply_to_tree(data: &mut ScanData, path: &str, outcome: &Outcome, whole: bool) {
-    let tree = &mut data.result.tree;
-    let Some(idx) = tree.find(path) else { return };
+    let Some(idx) = data.result.tree.find(path) else {
+        return;
+    };
+    let result = Arc::make_mut(&mut data.result);
+    let tree = &mut result.tree;
     let (old_alloc, old_size, removed_files) = {
         let n = tree.get(idx);
         let rf = if whole {
@@ -870,7 +898,7 @@ fn apply_to_tree(data: &mut ScanData, path: &str, outcome: &Outcome, whole: bool
         (outcome.freed.min(old_alloc), outcome.freed.min(old_size))
     };
     detach(tree, idx, sub_alloc, sub_size, removed_files);
-    data.result.files = data.result.files.saturating_sub(removed_files as u64);
+    result.files = result.files.saturating_sub(removed_files as u64);
     if whole || outcome.skipped == 0 {
         mark_descendants_deleted(tree, idx);
     }
@@ -896,8 +924,11 @@ fn apply_compress_to_tree(data: &mut ScanData, path: &str, saved: u64) {
     if saved == 0 {
         return;
     }
-    let tree = &mut data.result.tree;
-    let Some(idx) = tree.find(path) else { return };
+    let Some(idx) = data.result.tree.find(path) else {
+        return;
+    };
+    let result = Arc::make_mut(&mut data.result);
+    let tree = &mut result.tree;
     let old_alloc = tree.get(idx).alloc;
     let delta = saved.min(old_alloc);
     if delta == 0 {
@@ -1014,13 +1045,19 @@ fn persist_cache_async(handle: &tauri::AppHandle) {
     let h = handle.clone();
     std::thread::spawn(move || {
         let state = h.state::<AppState>();
-        if state.scanning.load(Ordering::Relaxed) {
+        let _writer = state.cache_writes.lock().unwrap();
+        if state
+            .scan_job
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|job| job.scanning())
+        {
             return;
         }
-        let scan = state.scan.read().unwrap();
-        if let Some(data) = scan.as_ref() {
-            if !data.result.cancelled && !data.result.tree.nodes.is_empty() {
-                let _ = cache::update_latest_in_place(&data.result);
+        if let Some(result) = state.saved_snapshot() {
+            if !result.cancelled && !result.tree.nodes.is_empty() {
+                let _ = cache::update_latest_in_place(&result);
             }
         }
     });
@@ -1324,36 +1361,37 @@ async fn pick_policy_folder() -> Result<Option<String>, String> {
     .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-async fn list_cleanup_plans(handle: tauri::AppHandle) -> Result<Vec<CleanupPlan>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = handle.state::<AppState>();
-        let mut list = plans::list_plans();
-        let has_uninstall = list.iter().any(|p| {
-            p.items
-                .iter()
-                .any(|it| matches!(it.action, PlanAction::Uninstall { .. }))
-        });
-        let apps = {
-            let cur = state.apps.read().unwrap().clone();
-            if cur.is_empty() && has_uninstall {
-                let scan_guard = state.scan.read().unwrap();
-                load_apps(scan_guard.as_ref().map(|d| &d.result.tree))
-            } else {
-                cur
-            }
-        };
-        let pol = policy::load();
-        let env = Env::from_process();
-        let scan_guard = state.scan.read().unwrap();
-        let tree = scan_guard.as_ref().map(|d| &d.result.tree);
-        for plan in &mut list {
-            plans::reverify_plan_for_display(plan, tree, &apps, &pol, &env);
+/// The startup banner only needs metadata. Reading it must never walk
+/// cleanup targets or hold a tree lock while a drive scan tries to finish.
+#[derive(Serialize)]
+struct PlanSummary {
+    id: String,
+    title: String,
+    status: PlanStatus,
+    item_count: usize,
+}
+
+impl From<CleanupPlan> for PlanSummary {
+    fn from(plan: CleanupPlan) -> Self {
+        Self {
+            id: plan.id,
+            title: plan.title,
+            status: plan.status,
+            item_count: plan.items.len(),
         }
-        Ok(list)
+    }
+}
+
+#[tauri::command]
+async fn list_cleanup_plans() -> Result<Vec<PlanSummary>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        plans::list_plans()
+            .into_iter()
+            .map(PlanSummary::from)
+            .collect()
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1368,25 +1406,26 @@ async fn get_cleanup_plan(
         let mut plan = plans::load_plan(&plan_id)
             .ok_or_else(|| format!("cleanup plan not found: {plan_id}"))?;
         let state = handle.state::<AppState>();
-        let apps = {
-            let cur = state.apps.read().unwrap().clone();
-            if cur.is_empty()
-                && plan
-                    .items
-                    .iter()
-                    .any(|it| matches!(it.action, PlanAction::Uninstall { .. }))
-            {
-                let scan_guard = state.scan.read().unwrap();
-                load_apps(scan_guard.as_ref().map(|d| &d.result.tree))
-            } else {
-                cur
-            }
-        };
-        let pol = policy::load();
-        let env = Env::from_process();
-        let scan_guard = state.scan.read().unwrap();
-        let tree = scan_guard.as_ref().map(|d| &d.result.tree);
-        plans::reverify_plan_for_display(&mut plan, tree, &apps, &pol, &env);
+        // Retain the snapshot, not the read lock. Live validation can take
+        // minutes for large directories, even without a previous scan.
+        let snapshot = state.snapshot();
+        let tree = snapshot.as_ref().map(|r| &r.tree);
+        let mut apps = state.apps.read().unwrap().clone();
+        if apps.is_empty()
+            && plan
+                .items
+                .iter()
+                .any(|it| matches!(it.action, PlanAction::Uninstall { .. }))
+        {
+            apps = load_apps(tree);
+        }
+        plans::reverify_plan_for_display(
+            &mut plan,
+            tree,
+            &apps,
+            &policy::load(),
+            &Env::from_process(),
+        );
         Ok(plan)
     })
     .await
@@ -1787,13 +1826,12 @@ async fn execute_cleanup_plan(
 async fn search_scan(app: tauri::AppHandle, query: SearchQuery) -> Result<SearchReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let scan = state.scan.read().unwrap();
-        let data = scan.as_ref().ok_or("no scan yet")?;
+        let result = state.snapshot().ok_or("no scan yet")?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        Ok(search::search_tree(&data.result.tree, &query, now))
+        Ok(search::search_tree(&result.tree, &query, now))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1803,13 +1841,12 @@ async fn search_scan(app: tauri::AppHandle, query: SearchQuery) -> Result<Search
 async fn category_breakdown(app: tauri::AppHandle) -> Result<BreakdownReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let scan = state.scan.read().unwrap();
-        let data = scan.as_ref().ok_or("no scan yet")?;
+        let result = state.snapshot().ok_or("no scan yet")?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        Ok(breakdown::compute(&data.result.tree, now))
+        Ok(breakdown::compute(&result.tree, now))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1842,17 +1879,20 @@ async fn diff_snapshots(
         let (before_res, before_ts) =
             cache::load_snapshot(&from_id).ok_or("could not load selected snapshot")?;
         let state = app.state::<AppState>();
-        let scan = state.scan.read().unwrap();
-        let data = scan.as_ref().ok_or("no active scan to compare against")?;
+        let (result, saved_at) = {
+            let scan = state.scan.read().unwrap();
+            let data = scan.as_ref().ok_or("no active scan to compare against")?;
+            (Arc::clone(&data.result), data.saved_at.get().copied())
+        };
         if !sift_core::scan::normalize_root(&before_res.root)
-            .eq_ignore_ascii_case(&sift_core::scan::normalize_root(&data.result.root))
+            .eq_ignore_ascii_case(&sift_core::scan::normalize_root(&result.root))
         {
             return Err(format!(
                 "cannot compare snapshots from different roots ({} vs {})",
-                before_res.root, data.result.root
+                before_res.root, result.root
             ));
         }
-        let after_ts = data.saved_at.unwrap_or_else(|| {
+        let after_ts = saved_at.unwrap_or_else(|| {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -1860,10 +1900,10 @@ async fn diff_snapshots(
         });
         let min_bytes = min_mb.unwrap_or(5).saturating_mul(1024 * 1024);
         Ok(diff::diff_trees(
-            &data.result.root,
+            &result.root,
             &before_res.tree,
             before_ts,
-            &data.result.tree,
+            &result.tree,
             after_ts,
             min_bytes,
             100,
@@ -1934,9 +1974,8 @@ async fn export_report(
         let state = app.state::<AppState>();
         let content: String = match kind.as_str() {
             "folder" => {
-                let scan = state.scan.read().unwrap();
-                let data = scan.as_ref().ok_or("no scan yet")?;
-                let tree = &data.result.tree;
+                let result = state.snapshot().ok_or("no scan yet")?;
+                let tree = &result.tree;
                 let id = folder_id.unwrap_or(0);
                 if id as usize >= tree.nodes.len() {
                     return Err("unknown folder".into());
@@ -1978,9 +2017,8 @@ async fn export_report(
                 }
             }
             "files" => {
-                let scan = state.scan.read().unwrap();
-                let data = scan.as_ref().ok_or("no scan yet")?;
-                let tree = &data.result.tree;
+                let result = state.snapshot().ok_or("no scan yet")?;
+                let tree = &result.tree;
                 let q = query.unwrap_or_default().trim().to_ascii_lowercase();
                 let matched_rows: Vec<(u32, String)> = if q.is_empty() {
                     tree.top_files(5000)
@@ -2213,24 +2251,24 @@ fn main() {
                             &Env::from_process(),
                         );
                         let data = ScanData {
-                            result,
+                            result: Arc::new(result),
                             suggestions,
-                            saved_at: Some(saved_at),
+                            suggestions_skipped: false,
+                            saved_at: Arc::new(OnceLock::from(saved_at)),
                             cached: true,
                         };
                         let state = handle.state::<AppState>();
-                        // Don't overwrite if the user already started a fresh scan.
-                        if state.scanning.load(Ordering::Relaxed)
-                            || state.scan.read().unwrap().is_some()
+                        let sum = summary(&data, &state.ignored.read().unwrap());
+                        // Check under the write lock so a delayed restore can
+                        // never replace a new scan, even one that already ended.
                         {
-                            return;
+                            let mut scan = state.scan.write().unwrap();
+                            if scan.is_some() || state.scan_job.lock().unwrap().is_some() {
+                                return;
+                            }
+                            *state.apps.write().unwrap() = apps;
+                            *scan = Some(data);
                         }
-                        let sum = {
-                            let ignored = state.ignored.read().unwrap();
-                            summary(&data, &ignored)
-                        };
-                        *state.apps.write().unwrap() = apps;
-                        *state.scan.write().unwrap() = Some(data);
                         let _ = handle.emit("cache-loaded", sum);
                     }
                 });
@@ -2252,6 +2290,7 @@ fn main() {
             list_drives,
             pick_folder,
             start_scan,
+            scan_update,
             cancel_scan,
             children,
             find_path,
@@ -2343,7 +2382,7 @@ mod tests {
         };
         let state = AppState::default();
         *state.scan.write().unwrap() = Some(ScanData {
-            result: ScanResult {
+            result: Arc::new(ScanResult {
                 root: r"C:\".into(),
                 tree,
                 files: 1,
@@ -2353,12 +2392,115 @@ mod tests {
                 threads: 1,
                 cancelled: false,
                 method: ScanMethod::Walk,
-            },
+            }),
             suggestions: vec![suggestion],
-            saved_at: None,
+            suggestions_skipped: false,
+            saved_at: Arc::default(),
             cached: false,
         });
         state
+    }
+
+    fn sample_summary(state: &AppState) -> ScanSummary {
+        let data = state.scan.read().unwrap();
+        summary(data.as_ref().unwrap(), &HashSet::new())
+    }
+
+    #[test]
+    fn a_background_plan_review_does_not_hold_up_publication() {
+        let state = sample_state();
+        let reviewing = state.snapshot().unwrap();
+        let mut replacement = reviewing.as_ref().clone();
+        replacement.files = 12;
+        let job = state.begin_scan(replacement.root.clone()).unwrap();
+        // The old startup path retained a read guard even for a missing scan.
+        assert!(state.scan.try_write().is_ok());
+        job.stop();
+        finish_scan(&state, &job, replacement);
+        let published = job.update();
+        assert_eq!(published.phase, Phase::Stopped);
+        assert!(!job.active());
+        assert_eq!(published.summary.unwrap().files, 12);
+        assert_eq!(state.snapshot().unwrap().files, 12);
+        assert_eq!(reviewing.files, 1);
+        assert!(state
+            .scan
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .saved_at
+            .get()
+            .is_none());
+    }
+
+    #[test]
+    fn edits_do_not_restart_a_stopped_save_or_mutate_a_readers_snapshot() {
+        let state = sample_state();
+        let original = state.snapshot().unwrap();
+        let completion = Arc::clone(&state.scan.read().unwrap().as_ref().unwrap().saved_at);
+        assert!(state.saved_snapshot().is_none());
+        {
+            let mut scan = state.scan.write().unwrap();
+            let data = scan.as_mut().unwrap();
+            Arc::make_mut(&mut data.result).files = 0;
+        }
+        assert_eq!(original.files, 1);
+        assert!(state.saved_snapshot().is_none());
+        // A long-running reader must not block the final save notification.
+        let reader = state.scan.read().unwrap();
+        completion.set(123).unwrap();
+        assert_eq!(reader.as_ref().unwrap().saved_at.get(), Some(&123));
+        drop(reader);
+        assert_eq!(state.saved_snapshot().unwrap().files, 0);
+    }
+
+    #[test]
+    fn stop_after_collection_or_during_save_cannot_cancel_a_new_scan() {
+        let state = sample_state();
+        let job = state.begin_scan("first".into()).unwrap();
+        assert!(state.begin_scan("overlap".into()).is_err());
+        assert!(job.begin(Phase::Apps));
+        job.stop();
+        assert!(!job.begin(Phase::Suggestions));
+        assert!(!job.publish(sample_summary(&state)));
+        assert_eq!(job.update().phase, Phase::Stopped);
+
+        let saving = state.begin_scan("second".into()).unwrap();
+        assert!(saving.publish(sample_summary(&state)));
+        assert!(saving.checkpoint(35, 100));
+        assert_eq!(saving.update().percent, 35);
+        assert!(saving.update().summary.is_some());
+        assert!(saving.active() && !saving.scanning());
+        let fresh = state.begin_scan("third".into()).unwrap();
+        assert!(!saving.checkpoint(36, 100));
+        assert!(state.job(saving.id).is_err());
+        assert!(!fresh.progress.is_cancelled());
+        assert!(fresh.scanning());
+    }
+
+    #[test]
+    fn stop_before_commit_keeps_the_result_and_stop_after_commit_is_too_late() {
+        let state = sample_state();
+        let job = state.begin_scan("test".into()).unwrap();
+        assert!(job.publish(sample_summary(&state)));
+        job.stop();
+        assert!(!job.checkpoint(10, 10));
+        job.finish_save(&Err(std::io::ErrorKind::Interrupted.into()));
+        assert_eq!(job.update().phase, Phase::Stopped);
+        assert!(!job.update().summary.unwrap().cancelled);
+        let job = state.begin_scan("test".into()).unwrap();
+        assert!(job.publish(sample_summary(&state)));
+        assert!(job.checkpoint(10, 10));
+        job.stop();
+        assert!(!job.progress.is_cancelled());
+        job.finish_save(&Ok(cache::SaveReceipt {
+            saved_at: 123,
+            history_saved: true,
+        }));
+        assert_eq!(job.update().phase, Phase::Saved);
+        assert_eq!(job.update().summary.unwrap().saved_at, Some(123));
+        assert!(!job.active());
     }
 
     #[test]

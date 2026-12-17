@@ -6,10 +6,16 @@ Extract the portable ZIP before you run it. Keep `disk-sift.exe` and `disk-sift-
 
 Start `disk-sift.exe`. If a saved scan appears, its sizes reflect the last time you scanned. Choose **Rescan** or press `F5` to update them. Select **New scan** to change locations.
 
-1. Under **Overview**, choose a drive or **Choose a folder**. Standard access is enough to get started. You can stop a scan and inspect partial totals.
+1. Under **Overview**, choose a drive or **Choose a folder**. Standard access is enough to get started. Choose **Stop scan** to inspect partial totals without replacing the last saved scan.
 2. Check the location and file count. Disk Sift reports folders it couldn’t read. Select a file type to search for it. Larger tiles on the storage map represent more space on disk.
 3. Open **Suggestions** to review the possible changes. Check individual items, a group or **Select lower risk**. **Review selection** lists the targets and effects. Cancel leaves all items in place.
 4. Dismiss suggestions you want to hide. Expand **Dismissed suggestions** to restore them later.
+
+### Saving a scan
+
+You can browse the results while Disk Sift saves them. The percentage covers both the latest scan and the copy for comparison history. Choose **Stop saving** to discard the unfinished save. The results stay open until you start another scan or close Disk Sift. Your previous saved scan and history stay in place.
+
+Once **Finishing save** appears, Disk Sift is replacing the files and you can no longer stop the save. If saving fails, you can still use the results. Check free space and folder permissions before scanning again.
 
 ### Explore your files
 
