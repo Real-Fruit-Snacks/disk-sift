@@ -2,6 +2,16 @@
 
 Disk Sift releases use `vX.Y.Z` tags.
 
+## 0.5.0
+
+- Scan and inspect mapped network drives (such as VDI `U:\` shares), direct UNC shares (`\\server\share`), removable drives (USB/SD), and RAM disks alongside local fixed drives.
+- Add bounded parallel drive discovery with offline/disconnected share detection (`WNetGetConnectionW`) and a **Network path…** dialog on the Welcome screen and **New scan** chooser (stripping Explorer quotes and rejecting drive-relative or Windows admin-share paths).
+- Fix canonical path verification on VDI and DFS network redirectors where `GetFinalPathNameByHandleW` cannot produce a `VOLUME_NAME_DOS` path by verifying `VOLUME_NAME_NT` + `FILE_NAME_OPENED` against the mapped UNC root while failing closed on unexpanded 8.3 short names, symlinks, UNC share roots, and Windows administrative shares (`C$`–`Z$`, `ADMIN$`, `IPC$`, `PRINT$`).
+- Add explicit permanent deletion (`DeletePermanent`) for network, UNC, removable, and RAM targets that do not have a Windows Recycle Bin, with permanent-delete warnings, confirmation prompts, symlink/junction-safe removal, and partial-deletion skip reporting across Suggestions, Folders, Large files, Duplicates, Search, App leftovers, and Staged cleanup plans. Local fixed drives remain strictly Recycle-Bin-only.
+- Cap network directory scan concurrency to avoid saturating SMB redirectors, fall back cleanly when shares reject handle-relative `NtOpenFile` opens or report zero allocated size on non-sparse files, and keep direct `$MFT` reads restricted to local fixed NTFS volumes.
+- Keep the MCP server strictly non-destructive and refuse raw unmapped UNC paths across all 22 MCP tools while supporting mapped network drives.
+- Show drive kind, UNC remote targets, offline status, and Recycle Bin notes in `disk-sift-cli drives`, `inspect`, and `health`.
+
 ## 0.4.3
 
 - Keep deep folder paths inside the window and column headings visible as you scroll through long lists.
