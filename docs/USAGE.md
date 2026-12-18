@@ -21,9 +21,9 @@ Once **Finishing save** appears, Disk Sift is replacing the files and you can no
 
 - **Folders** shows a map and a sortable table. Select a folder to enter it. Use `Backspace` or `Alt` + `Left` to go up. Right-click a map tile for a path, Explorer or file actions.
 - **Large files** sorts by size, name, folder or modification date. Use `Ctrl` + `F` to filter the view. **Export CSV** saves a report that can include full file paths.
-- **Duplicates** compares sizes and file samples, then verifies matching contents with SHA-256. The `[keep]` label suggests one copy to keep. Review the locations before recycling any copy.
+- **Duplicates** compares sizes and file samples, then verifies matching contents with SHA-256. The `[keep]` label suggests one copy to keep. Review the locations before removing any copy.
 - **Changes** compares the current scan with a previous scan of the same location. Choose a saved scan and the smallest change to show.
-- **Apps** works before you scan. Some sizes come from installers and carry the `[est]` label. Last use depends on local launch records. **Reload** refreshes this list. If an uninstall leaves data behind, Disk Sift asks separately whether to recycle selected folders.
+- **Apps** works before you scan. Some sizes come from installers and carry the `[est]` label. Last use depends on local launch records. **Reload** refreshes this list. If an uninstall leaves data behind, Disk Sift asks separately whether to remove selected folders.
 - **Search** opens with `Ctrl` + `K`. Enter a name or pattern such as `*.iso` and filter by category, size or age. `Esc` clears a search field or closes a dialog.
 
 ### Tools and settings

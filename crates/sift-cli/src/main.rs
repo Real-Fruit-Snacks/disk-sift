@@ -127,7 +127,7 @@ enum Command {
     },
     /// Show file ownership, locks, links and cleanup restrictions.
     Inspect {
-        /// Local Windows file or folder path.
+        /// Windows file or folder path (local, mapped network, removable, or UNC).
         path: String,
     },
     /// Estimate space savings from NTFS compression.
@@ -589,6 +589,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     };
                     let space = if d.unavailable {
                         "offline / unavailable".to_string()
+                    } else if d.total == 0 {
+                        "mounted share (capacity unknown)".to_string()
                     } else {
                         format!("{} free of {}", human(d.free), human(d.total))
                     };
@@ -865,16 +867,25 @@ fn run(cli: Cli) -> Result<(), String> {
                     } else {
                         out.ok()
                     };
-                    writeln!(
-                        stdout,
-                        "{tag} {}  {} free of {} ({:.1}% free)  {}",
-                        d.root,
-                        human(d.free_bytes),
-                        human(d.total_bytes),
-                        d.free_pct,
-                        d.label
-                    )
-                    .ok();
+                    if d.total_bytes == 0 {
+                        writeln!(
+                            stdout,
+                            "{tag} {}  mounted share (capacity unknown)  {}",
+                            d.root, d.label
+                        )
+                        .ok();
+                    } else {
+                        writeln!(
+                            stdout,
+                            "{tag} {}  {} free of {} ({:.1}% free)  {}",
+                            d.root,
+                            human(d.free_bytes),
+                            human(d.total_bytes),
+                            d.free_pct,
+                            d.label
+                        )
+                        .ok();
+                    }
                 }
                 writeln!(
                     stdout,

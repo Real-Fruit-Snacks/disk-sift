@@ -502,15 +502,28 @@ $("#welcome-folder").addEventListener("click", chooseFolder);
 $("#pick-folder-btn").addEventListener("click", chooseFolder);
 
 let uncSubmitting = false;
+function setUncError(msg) {
+  const inp = $("#unc-path-input");
+  const err = $("#unc-error");
+  if (msg) {
+    err.textContent = msg;
+    err.hidden = false;
+    inp.setCustomValidity(msg);
+    inp.setAttribute("aria-invalid", "true");
+    inp.focus();
+  } else {
+    err.hidden = true;
+    err.textContent = "";
+    inp.setCustomValidity("");
+    inp.removeAttribute("aria-invalid");
+  }
+}
 function openUncDialog() {
   if (state.scanning) return;
   if ($("#choose-scan").open) $("#choose-scan").close();
   const dlg = $("#unc-dlg");
   const inp = $("#unc-path-input");
-  const err = $("#unc-error");
-  err.hidden = true;
-  err.textContent = "";
-  inp.removeAttribute("aria-invalid");
+  setUncError("");
   dlg.returnValue = "";
   if (!dlg.open) openDialog(dlg);
   inp.focus();
@@ -518,27 +531,23 @@ function openUncDialog() {
 }
 $("#welcome-unc").addEventListener("click", openUncDialog);
 $("#choose-unc-btn").addEventListener("click", openUncDialog);
-$("#unc-cancel-btn").addEventListener("click", () => $("#unc-dlg").close());
+$("#unc-cancel-btn").addEventListener("click", () => {
+  if (!uncSubmitting) $("#unc-dlg").close();
+});
+$("#unc-dlg").addEventListener("cancel", (e) => {
+  if (uncSubmitting) e.preventDefault();
+});
 $("#unc-path-input").addEventListener("input", () => {
-  const err = $("#unc-error");
-  if (!err.hidden) {
-    err.hidden = true;
-    err.textContent = "";
-    $("#unc-path-input").removeAttribute("aria-invalid");
-  }
+  setUncError("");
 });
 $("#unc-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (uncSubmitting || state.scanning) return;
   const dlg = $("#unc-dlg");
   const inp = $("#unc-path-input");
-  const err = $("#unc-error");
   const btn = $("#unc-scan-btn");
   if (state.dupesRunning) {
-    err.textContent = "Finish or stop the duplicate check before starting a new scan.";
-    err.hidden = false;
-    inp.setAttribute("aria-invalid", "true");
-    inp.focus();
+    setUncError("Finish or stop the duplicate check before starting a new scan.");
     return;
   }
   const raw = inp.value.trim().replace(/^"+|"+$/g, "").trim();
@@ -548,28 +557,18 @@ $("#unc-form").addEventListener("submit", async (e) => {
   const validExtUnc = /^\\\\\?\\UNC\\[^\\/?*.][^\\/?*]*\\[^\\/?*]+/i.test(normalized);
   const validExtDrive = /^\\\\\?\\[a-zA-Z]:\\/i.test(normalized);
   if (!raw || (!validDrive && !validUnc && !validExtUnc && !validExtDrive)) {
-    err.textContent = "Enter a drive path (like U:\\) or UNC share (like \\\\fileserver\\share).";
-    err.hidden = false;
-    inp.setAttribute("aria-invalid", "true");
-    inp.focus();
+    setUncError("Enter a drive path (like U:\\) or UNC share (like \\\\fileserver\\share).");
     return;
   }
   uncSubmitting = true;
   btn.disabled = true;
   try {
     const id = await invoke("start_scan", { root: raw });
-    if (!dlg.open) {
-      invoke("cancel_scan", { id }).catch(() => {});
-      return;
-    }
     dlg.close();
     await startScan(raw, id);
   } catch (ex) {
     if (dlg.open) {
-      err.textContent = String(ex) || "Could not start scan for that path.";
-      err.hidden = false;
-      inp.setAttribute("aria-invalid", "true");
-      inp.focus();
+      setUncError(String(ex) || "Could not start scan for that path.");
     }
   } finally {
     uncSubmitting = false;
@@ -758,7 +757,9 @@ function renderSummary(s) {
       ? "Removable drive"
       : s.drive_kind === "ram_disk"
         ? "RAM disk"
-        : "Network share";
+        : s.drive_kind === "fixed"
+          ? "Mounted volume"
+          : "Network share";
     const serverHint = s.drive_kind === "network" ? " (unless your server keeps Previous Versions)" : "";
     remoteNote.hidden = false;
     remoteNote.innerHTML = `<strong>${kindWord}</strong>Windows does not have a Recycle Bin on <span class="mono">${esc(s.root)}</span>. Any deletion you confirm on this target permanently removes those files${serverHint}.`;
@@ -2400,11 +2401,13 @@ function renderPlanModal() {
   const recBox = $("#plan-receipt-box");
   if (p.receipt) {
     const r = p.receipt;
+    const skipped = (r.results || []).reduce((a, it) => a + (it.skipped_files || 0), 0);
     const parts = [
       `Freed ${bytes(r.total_freed_bytes)}`,
       r.total_compressed_saved_bytes > 0 ? `compressed savings ${bytes(r.total_compressed_saved_bytes)}` : null,
       `${r.approved_count} approved`,
       `${r.declined_count} declined`,
+      skipped > 0 ? `${num(skipped)} skipped in use` : null,
       r.failed_count > 0 ? `${r.failed_count} failed` : null,
     ].filter(Boolean);
     recBox.textContent = `Execution receipt: ${parts.join(" · ")}.`;
@@ -2704,9 +2707,10 @@ $("#plan-exec-btn").addEventListener("click", async () => {
     const rec = updated.receipt;
     if (rec) {
       const saved = (rec.total_freed_bytes || 0) + (rec.total_compressed_saved_bytes || 0);
+      const skipped = (rec.results || []).reduce((a, it) => a + (it.skipped_files || 0), 0);
       toast(
-        rec.failed_count > 0 ? "warn" : "ok",
-        `Cleanup plan finished: ${bytes(saved)} reclaimed (${rec.approved_count} approved, ${rec.failed_count} failed).`,
+        rec.failed_count > 0 || skipped > 0 ? "warn" : "ok",
+        `Cleanup plan finished: ${bytes(saved)} reclaimed (${rec.approved_count} approved${skipped > 0 ? `, ${num(skipped)} items in use skipped` : ""}, ${rec.failed_count} failed).`,
       );
     }
     await refreshAfterChange();

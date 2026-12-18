@@ -303,12 +303,11 @@ fn summary_with_meta(
     }
 }
 
-fn summary(data: &ScanData, ignored: &HashSet<String>) -> ScanSummary {
-    let root = &data.result.root;
+fn probe_root_meta(root: &str) -> (u64, u64, Option<drives::DriveKind>, bool) {
     let (total, free) = drives::space_for_path_bounded(root);
     let drive_kind = drives::drive_kind_for_path(root);
     let supports_recycle_bin = actions::supports_recycle_bin(root);
-    summary_with_meta(data, ignored, total, free, drive_kind, supports_recycle_bin)
+    (total, free, drive_kind, supports_recycle_bin)
 }
 
 fn load_apps(tree: Option<&Tree>) -> Vec<App> {
@@ -428,7 +427,18 @@ fn finish_scan(state: &AppState, job: &ScanJob, result: ScanResult) {
         saved_at: Arc::clone(&saved_at),
         cached: false,
     };
-    let sum = summary(&data, &state.ignored.read().unwrap());
+    let (total, free, drive_kind, supports_recycle_bin) = probe_root_meta(&data.result.root);
+    let sum = {
+        let ignored = state.ignored.read().unwrap();
+        summary_with_meta(
+            &data,
+            &ignored,
+            total,
+            free,
+            drive_kind,
+            supports_recycle_bin,
+        )
+    };
     if let Some(apps) = apps {
         *state.apps.write().unwrap() = apps;
     }
@@ -741,7 +751,9 @@ fn record_allowed_leftovers(state: &AppState, leftovers: &[Leftover]) {
     let mut allowed = state.allowed_leftovers.write().unwrap();
     for item in leftovers {
         if item.can_recycle || item.can_delete_permanent {
-            allowed.insert(norm_key(&item.path));
+            let normalized =
+                actions::normalize_target_path(&item.path).unwrap_or_else(|_| item.path.clone());
+            allowed.insert(norm_key(&normalized));
         }
     }
 }
@@ -1290,15 +1302,21 @@ async fn act(
             if let Some(data) = scan.as_mut() {
                 match &action {
                     Action::Recycle { path } => {
-                        apply_to_tree(data, path, &outcome, true);
+                        let norm =
+                            actions::normalize_target_path(path).unwrap_or_else(|_| path.clone());
+                        apply_to_tree(data, &norm, &outcome, true);
                         mutated_tree = true;
                     }
                     Action::DeletePermanent { path } => {
-                        apply_to_tree(data, path, &outcome, outcome.skipped == 0);
+                        let norm =
+                            actions::normalize_target_path(path).unwrap_or_else(|_| path.clone());
+                        apply_to_tree(data, &norm, &outcome, outcome.skipped == 0);
                         mutated_tree = true;
                     }
                     Action::ClearContents { path } => {
-                        apply_to_tree(data, path, &outcome, false);
+                        let norm =
+                            actions::normalize_target_path(path).unwrap_or_else(|_| path.clone());
+                        apply_to_tree(data, &norm, &outcome, false);
                         mutated_tree = true;
                     }
                     _ => {}
@@ -1699,7 +1717,9 @@ fn execute_plan_in_dir(
                 let o = actions::recycle(path);
                 if o.ok {
                     total_freed = total_freed.saturating_add(o.freed);
-                    tree_updates.push((path.clone(), o.clone(), true));
+                    let norm =
+                        actions::normalize_target_path(path).unwrap_or_else(|_| path.clone());
+                    tree_updates.push((norm, o.clone(), true));
                 }
                 o
             }
@@ -1707,7 +1727,9 @@ fn execute_plan_in_dir(
                 let o = actions::delete_permanent(path);
                 if o.ok {
                     total_freed = total_freed.saturating_add(o.freed);
-                    tree_updates.push((path.clone(), o.clone(), o.skipped == 0));
+                    let norm =
+                        actions::normalize_target_path(path).unwrap_or_else(|_| path.clone());
+                    tree_updates.push((norm, o.clone(), o.skipped == 0));
                 }
                 o
             }
@@ -1715,7 +1737,9 @@ fn execute_plan_in_dir(
                 let o = actions::clear_contents(path);
                 if o.ok {
                     total_freed = total_freed.saturating_add(o.freed);
-                    tree_updates.push((path.clone(), o.clone(), false));
+                    let norm =
+                        actions::normalize_target_path(path).unwrap_or_else(|_| path.clone());
+                    tree_updates.push((norm, o.clone(), false));
                 }
                 o
             }
@@ -2350,7 +2374,19 @@ fn main() {
                             cached: true,
                         };
                         let state = handle.state::<AppState>();
-                        let sum = summary(&data, &state.ignored.read().unwrap());
+                        let (total, free, drive_kind, supports_recycle_bin) =
+                            probe_root_meta(&data.result.root);
+                        let sum = {
+                            let ignored = state.ignored.read().unwrap();
+                            summary_with_meta(
+                                &data,
+                                &ignored,
+                                total,
+                                free,
+                                drive_kind,
+                                supports_recycle_bin,
+                            )
+                        };
                         // Check under the write lock so a delayed restore can
                         // never replace a new scan, even one that already ended.
                         {
@@ -2495,7 +2531,16 @@ mod tests {
 
     fn sample_summary(state: &AppState) -> ScanSummary {
         let data = state.scan.read().unwrap();
-        summary(data.as_ref().unwrap(), &HashSet::new())
+        let d = data.as_ref().unwrap();
+        let (total, free, drive_kind, supports_recycle_bin) = probe_root_meta(&d.result.root);
+        summary_with_meta(
+            d,
+            &HashSet::new(),
+            total,
+            free,
+            drive_kind,
+            supports_recycle_bin,
+        )
     }
 
     #[test]

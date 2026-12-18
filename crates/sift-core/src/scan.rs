@@ -194,6 +194,12 @@ pub fn validate_scan_root(raw: &str, allow_unc: bool) -> Result<String, String> 
         return Err("path must not be empty or contain NUL".into());
     }
     let slashed = trimmed.replace('/', "\\");
+    let sb = slashed.as_bytes();
+    if sb.len() > 2 && sb[0].is_ascii_alphabetic() && sb[1] == b':' && sb[2] != b'\\' {
+        return Err(
+            "drive-relative paths are not allowed; include a backslash such as U:\\Projects".into(),
+        );
+    }
     if slashed.starts_with(r"\\.\") {
         return Err("Windows device paths are not allowed".into());
     }
@@ -597,6 +603,9 @@ mod tests {
         assert!(validate_scan_root(r"\\fileserver\IPC$", true).is_err());
         assert!(validate_scan_root(r"\\.\PhysicalDrive0", true).is_err());
         assert!(validate_scan_root(r"\\?\GLOBALROOT\Device", true).is_err());
+        assert!(validate_scan_root("U:Projects", true).is_err());
+        assert!(validate_scan_root("C:Projects", false).is_err());
+        assert_eq!(validate_scan_root(r#""C:\""#, false).unwrap(), r"C:\");
         assert_eq!(resolve_file_alloc(0, 4096, false, true), 4096);
         assert_eq!(resolve_file_alloc(0, 4096, true, true), 0);
         assert_eq!(resolve_file_alloc(0, 4096, false, false), 0);
