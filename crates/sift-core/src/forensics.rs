@@ -26,9 +26,12 @@ use winreg::enums::HKEY_CURRENT_USER;
 use winreg::RegKey;
 
 use crate::actions::{
-    measure_path_allocated, normalize_local_path, protected_reason, resolve_final_dos_path,
+    extended_path, is_network_path, mapped_network_unc, measure_path_allocated,
+    normalize_local_path, normalize_target_path, protected_reason, resolve_final_dos_path,
+    supports_recycle_bin, verify_network_canonical_fallback,
 };
 use crate::apps::App;
+use crate::drives::{drive_kind_for_path, DriveKind};
 use crate::ntdir::{
     filetime_to_unix, ATTR_OFFLINE, ATTR_RECALL_ON_DATA_ACCESS, ATTR_RECALL_ON_OPEN,
 };
@@ -148,7 +151,10 @@ pub struct PathForensics {
     pub modified_unix: Option<i64>,
     pub protected_reason: Option<String>,
     pub policy_reason: Option<String>,
+    pub drive_kind: Option<DriveKind>,
+    pub supports_recycle_bin: bool,
     pub can_recycle: bool,
+    pub can_delete_permanent: bool,
     pub can_clear_contents: bool,
     pub can_compress_lzx: bool,
     pub locking_processes: Vec<LockingProcess>,
@@ -258,10 +264,10 @@ fn is_priority_lock_file(path: &Path) -> bool {
 /// Queries Windows Restart Manager for active processes holding handles to `target`
 /// (or a bounded sample of lock-like and largest files inside `target` when it is a directory).
 pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
-    let Ok(lex) = normalize_local_path(target) else {
+    let Ok(lex) = normalize_target_path(target) else {
         return Vec::new();
     };
-    let ext = format!(r"\\?\{lex}");
+    let ext = extended_path(&lex);
     let Ok(meta) = fs::symlink_metadata(&ext) else {
         return Vec::new();
     };
@@ -422,9 +428,9 @@ fn slice_within_buf(buf: &[u8], ptr: *const std::ffi::c_void, byte_len: usize) -
     buf.get(off..off + clamped)
 }
 
-/// Reads `ProductName`, `CompanyName`, and `FileDescription` from a local PE file.
+/// Reads `ProductName`, `CompanyName`, and `FileDescription` from a PE file.
 fn read_pe_version_info(path: &str) -> (Option<String>, Option<String>, Option<String>) {
-    let ext = format!(r"\\?\{path}");
+    let ext = extended_path(path);
     let Ok(meta) = fs::symlink_metadata(&ext) else {
         return (None, None, None);
     };
@@ -570,19 +576,20 @@ fn eq_or_under_ci(path: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('\\'))
 }
 
-/// Deep read-only forensic inspection of a single local file or directory.
+/// Deep read-only forensic inspection of a local, mapped network, removable, or UNC file/directory.
 pub fn inspect_path_forensics(
     raw_path: &str,
     tree: Option<&Tree>,
     apps: &[App],
     policy: &Policy,
 ) -> Result<PathForensics, String> {
-    let lex = normalize_local_path(raw_path)?;
-    let ext = format!(r"\\?\{lex}");
+    let lex = normalize_target_path(raw_path)?;
+    let ext = extended_path(&lex);
     let meta = fs::symlink_metadata(&ext).ok();
     let exists = meta.is_some();
-    let canonical_path =
-        resolve_final_dos_path(&lex, false).and_then(|raw| normalize_local_path(&raw).ok());
+    let canonical_path = resolve_final_dos_path(&lex, false)
+        .and_then(|raw| normalize_target_path(&raw).ok())
+        .or_else(|| mapped_network_unc(&lex));
 
     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
     let is_link = meta.as_ref().is_some_and(is_link_or_junction);
@@ -636,9 +643,11 @@ pub fn inspect_path_forensics(
     let matched_rule_entry = suggs.iter().find(|s| {
         s.path
             .as_deref()
-            .and_then(|p| normalize_local_path(p).ok())
+            .and_then(|p| normalize_target_path(p).ok())
             .is_some_and(|p| p.eq_ignore_ascii_case(&lex))
     });
+    let drive_kind = drive_kind_for_path(&lex);
+    let has_recycle_bin = supports_recycle_bin(&lex);
     let can_clear_contents = exists
         && is_dir
         && !is_link
@@ -647,12 +656,16 @@ pub fn inspect_path_forensics(
         && pol_prot.is_none()
         && (matched_rule_entry.is_some_and(|s| matches!(s.action, Action::ClearContents { .. }))
             || rules::is_verified_clear_contents_path(&lex, &env).is_some());
-    let can_recycle = exists && os_prot.is_none() && pol_prot.is_none();
+    let can_remove = exists && os_prot.is_none() && pol_prot.is_none();
+    let can_recycle = can_remove && has_recycle_bin;
+    let can_delete_permanent = can_remove && !has_recycle_bin;
 
-    let drive_prefix = format!("{}\\", &lex[..2]);
-    let is_ntfs_fixed = crate::drives::fixed_drives().iter().any(|d| {
-        d.root.eq_ignore_ascii_case(&drive_prefix) && d.filesystem.eq_ignore_ascii_case("NTFS")
-    });
+    let is_ntfs_fixed = !lex.starts_with(r"\\") && {
+        let drive_prefix = format!("{}\\", &lex[..2]);
+        crate::drives::fixed_drives().iter().any(|d| {
+            d.root.eq_ignore_ascii_case(&drive_prefix) && d.filesystem.eq_ignore_ascii_case("NTFS")
+        })
+    };
     let can_compress_lzx = exists
         && is_ntfs_fixed
         && !is_link
@@ -746,7 +759,10 @@ pub fn inspect_path_forensics(
         modified_unix,
         protected_reason: os_prot,
         policy_reason: pol_prot,
+        drive_kind,
+        supports_recycle_bin: has_recycle_bin,
         can_recycle,
+        can_delete_permanent,
         can_clear_contents,
         can_compress_lzx,
         locking_processes,
@@ -1306,21 +1322,55 @@ fn parse_porcelain_v1(text: &str) -> (Option<String>, usize, usize, usize, bool)
     (branch, dirty, untracked, ahead, has_upstream)
 }
 
+fn contains_short_name_tilde(p: &str) -> bool {
+    p.split('\\').any(|seg| seg.contains('~'))
+}
+
+fn resolve_network_repo_target(
+    lex: &str,
+    nt_unc: Option<String>,
+    normalized: bool,
+) -> Result<PathBuf, String> {
+    if let Some(unc) = nt_unc {
+        if normalized || !contains_short_name_tilde(&unc) {
+            return Ok(PathBuf::from(unc));
+        }
+        return Err(format!(
+            "could not canonically expand 8.3 short path for {lex}"
+        ));
+    }
+    if !contains_short_name_tilde(lex) {
+        Ok(PathBuf::from(lex))
+    } else {
+        Err(format!(
+            "could not canonically expand 8.3 short path for {lex}"
+        ))
+    }
+}
+
 /// Checks whether a local folder or file is inside (or contains) a Git repository
 /// with uncommitted/unpushed work, and whether it is a rebuildable build artifact.
 pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
-    let lex = normalize_local_path(raw_path)?;
-    let meta = fs::symlink_metadata(format!(r"\\?\{lex}"))
+    let lex = normalize_target_path(raw_path)?;
+    let meta = fs::symlink_metadata(extended_path(&lex))
         .map_err(|_| format!("path does not exist: {lex}"))?;
     let is_dir = meta.is_dir();
     let is_link = is_link_or_junction(&meta);
     // Resolve NTFS 8.3 short paths and intermediate directory junctions to their
     // canonical final path so repo-root and `.git/index` path matching cannot be
-    // bypassed by short-name or junction aliases.
+    // bypassed by short-name or junction aliases. On VDI / SMB redirectors that
+    // do not support VOLUME_NAME_DOS, fall back to verified non-symlink network
+    // inspection using the kernel-expanded NT path and fail closed on unexpanded
+    // 8.3 aliases.
     let target = if !is_link {
-        let canon = resolve_final_dos_path(&lex, false)
-            .ok_or_else(|| format!("could not resolve canonical path for {lex}"))?;
-        PathBuf::from(normalize_local_path(&canon)?)
+        match resolve_final_dos_path(&lex, false) {
+            Some(canon) => PathBuf::from(normalize_target_path(&canon)?),
+            None if is_network_path(&lex) => {
+                let verified = verify_network_canonical_fallback(&lex)?;
+                resolve_network_repo_target(&lex, verified.nt_unc, verified.normalized)?
+            }
+            None => return Err(format!("could not resolve canonical path for {lex}")),
+        }
     } else {
         PathBuf::from(&lex)
     };
@@ -2492,5 +2542,31 @@ mod tests {
         assert_eq!(orphan_confidence(false, Some(365)), "low");
         assert_eq!(orphan_confidence(true, Some(120)), "high");
         assert_eq!(orphan_confidence(true, Some(45)), "medium");
+    }
+
+    #[test]
+    fn network_repo_target_uses_kernel_normalized_unc_and_fails_closed_on_unexpanded_short_names() {
+        assert_eq!(
+            resolve_network_repo_target(
+                r"U:\repo\MYPROJ~1\target",
+                Some(r"\\vdi-fs01\home\repo\MyProject\target".into()),
+                true
+            )
+            .unwrap(),
+            PathBuf::from(r"\\vdi-fs01\home\repo\MyProject\target")
+        );
+        // Unnormalized FILE_NAME_OPENED path containing an 8.3 short alias must fail closed.
+        assert!(resolve_network_repo_target(
+            r"U:\repo\MYPROJ~1\target",
+            Some(r"\\vdi-fs01\home\repo\MYPROJ~1\target".into()),
+            false
+        )
+        .is_err());
+        assert!(resolve_network_repo_target(r"U:\repo\MYPROJ~1\target", None, false).is_err());
+        // Clean long path on a non-SMB redirector without NT UNC remains allowed.
+        assert_eq!(
+            resolve_network_repo_target(r"U:\repo\myproject\target", None, false).unwrap(),
+            PathBuf::from(r"U:\repo\myproject\target")
+        );
     }
 }

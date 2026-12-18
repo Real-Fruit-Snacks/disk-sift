@@ -14,7 +14,7 @@ Find large files and unused apps on Windows drives
 Use Windows 10 or 11 x64 with WebView2. The ZIP includes the portable desktop app and CLI.
 
 1. Extract the ZIP and keep both programs together.
-2. Open `disk-sift.exe` and choose a folder or scan a drive.
+2. Open `disk-sift.exe` and scan a local, mapped network, or removable drive, choose a folder, or enter a `\\server\share` path.
 3. Select a tile to explore a folder, or press <kbd>Ctrl</kbd> + <kbd>K</kbd> to search the scan.
 
 ## Review the results
@@ -22,7 +22,7 @@ Use Windows 10 or 11 x64 with WebView2. The ZIP includes the portable desktop ap
 - Sort files by space on disk and check for identical copies.
 - Compare saved scans to find the folders that grew.
 - Review installed apps by size and last recorded use.
-- Check the path and action before confirming cleanup. Emptying a cache permanently deletes its contents.
+- Check the path and action before confirming cleanup. Local files move to the Recycle Bin; caches and files on network or removable drives delete permanently.
 
 Scans and history stay on your PC. No account or telemetry. An optional MCP client can read scan results and propose a plan for you to review.
 

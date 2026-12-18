@@ -96,8 +96,10 @@ pub struct Leftover {
     pub path: String,
     pub bytes: u64,
     pub location: &'static str,
-    /// False if the path is protected (e.g. under Program Files); user can still open it in Explorer.
+    /// True when the folder is unprotected and on a local fixed drive with a Recycle Bin.
     pub can_recycle: bool,
+    /// True when the folder is unprotected and on a network/removable drive with no Recycle Bin.
+    pub can_delete_permanent: bool,
 }
 
 /// Splits a registry `DisplayIcon` value into `(path, resource_index)`.
@@ -994,8 +996,11 @@ pub fn find_leftover_candidates(
         if !seen.insert(key) {
             return;
         }
-        let can_recycle = protected_reason(&full).is_none();
-        if !can_recycle && !allow_protected {
+        let unprotected = protected_reason(&full).is_none();
+        let has_bin = crate::actions::supports_recycle_bin(&full);
+        let can_recycle = unprotected && has_bin;
+        let can_delete_permanent = unprotected && !has_bin;
+        if !unprotected && !allow_protected {
             return;
         }
         out.push((
@@ -1004,6 +1009,7 @@ pub fn find_leftover_candidates(
                 bytes: 0,
                 location,
                 can_recycle,
+                can_delete_permanent,
             },
             false,
         ));

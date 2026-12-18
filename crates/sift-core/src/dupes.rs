@@ -92,10 +92,17 @@ fn is_skip_area(path: &str, root_in_appdata: bool, env: &Env) -> bool {
 }
 
 fn open_no_recall(path: &str) -> Option<File> {
+    let ext = crate::actions::extended_path(path);
     OpenOptions::new()
         .read(true)
         .custom_flags(FILE_OPEN_NO_RECALL)
-        .open(path)
+        .open(&ext)
+        .or_else(|_| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_OPEN_NO_RECALL)
+                .open(path)
+        })
         .ok()
 }
 

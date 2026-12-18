@@ -6,7 +6,7 @@ Extract the portable ZIP before you run it. Keep `disk-sift.exe` and `disk-sift-
 
 Start `disk-sift.exe`. If a saved scan appears, its sizes reflect the last time you scanned. Choose **Rescan** or press `F5` to update them. Select **New scan** to change locations.
 
-1. Under **Overview**, choose a drive or **Choose a folder**. Standard access is enough to get started. Choose **Stop scan** to inspect partial totals without replacing the last saved scan.
+1. Under **Overview**, choose a local, mapped network (for example a VDI `U:\` drive), or removable drive, select **Choose a folder**, or select **Network path…** to enter a direct UNC share (`\\server\share`). Standard access is enough to get started. Choose **Stop scan** to inspect partial totals without replacing the last saved scan.
 2. Check the location and file count. Disk Sift reports folders it couldn’t read. Select a file type to search for it. Larger tiles on the storage map represent more space on disk.
 3. Open **Suggestions** to review the possible changes. Check individual items, a group or **Select lower risk**. **Review selection** lists the targets and effects. Cancel leaves all items in place.
 4. Dismiss suggestions you want to hide. Expand **Dismissed suggestions** to restore them later.
@@ -43,13 +43,14 @@ Disk Sift saves completed, nonempty desktop scans under `%LOCALAPPDATA%\tools.rf
 | Action | Used for | Effect |
 |---|---|---|
 | Empty folder | Temp, caches, crash dumps, Windows Update downloads | Deletes the folder's contents permanently and keeps the folder. Files in use are skipped and counted. |
-| Recycle | Build output, large files, items in Folders and Large files | Moves the item to the Recycle Bin. Windows warns first if it is too large for the bin. |
+| Recycle | Local fixed-drive build output, large files, items in Folders and Large files | Moves the item to the Recycle Bin. Windows warns first if it is too large for the bin. |
+| Delete permanently | Network drives, UNC shares, removable drives, and RAM disks (no Windows Recycle Bin) | Permanently deletes the item without using the Recycle Bin after explicit permanent-delete confirmation. Symlinks and junctions are unlinked without following their targets. |
 | Empty Recycle Bin | Recycle Bin | Empties the bin on every drive. |
 | Compress (LZX) | Staged cleanup plans | Non-destructive Windows NTFS transparent compression (`compact.exe /exe:lzx`), skipping links/junctions and cloud placeholders. |
 | Uninstall | Apps | Runs the app's registered uninstaller through the shell, so it can show its own UAC prompt. `MsiExec /I` entries are run as `/X`. |
 | Show in Explorer | Anything with a path | Opens Explorer with the item selected. |
 
-Whatever the UI sends, the Rust side refuses to remove a drive root, anything under `C:\Windows` (except `Temp`, `SoftwareDistribution\Download` and `Minidump`), `Program Files`, `ProgramData\Microsoft`, `$Recycle.Bin`, `System Volume Information`, `Recovery`, and top-level user folders (`Users`, your profile, `AppData`, `Documents`, `Desktop`, `Downloads`, `Pictures`, `Music`, `Videos`, `OneDrive`).
+Whatever the UI sends, the Rust side refuses to remove a drive root, a UNC share root or Windows administrative share (`C$`–`Z$`, `ADMIN$`, `IPC$`, `PRINT$`), anything under `C:\Windows` (except `Temp`, `SoftwareDistribution\Download` and `Minidump`), `Program Files`, `ProgramData\Microsoft`, `$Recycle.Bin`, `System Volume Information`, `Recovery`, and top-level user folders (`Users`, your profile, `AppData`, `Documents`, `Desktop`, `Downloads`, `Pictures`, `Music`, `Videos`, `OneDrive`). Local fixed-drive items always use the Recycle Bin and cannot use permanent file deletion; network and removable targets use explicit permanent deletion with fail-closed canonical and symlink verification.
 
 ### Admin mode
 
@@ -135,4 +136,6 @@ To remove Disk Sift, disconnect those integrations, close both programs and remo
 - A directory scan counts hard links by name. Some Windows directories can appear larger than their physical size.
 - The size of an open file can lag while another program writes it.
 - Tools that run in the background may have no launch record, even if you use them regularly.
-- The drive list shows fixed local drives. Use **Choose a folder** for a specific local directory.
+- The drive list shows local fixed, mapped network (including offline shares), removable (USB/SD), and RAM drives. Use **Choose a folder** or **Network path…** for a specific folder or direct `\\server\share` UNC path.
+- Network and removable drives do not have a Windows Recycle Bin; confirmed deletions on those targets permanently remove files (unless your file server keeps Previous Versions).
+- Over MCP (`disk-sift-cli mcp`), raw unmapped UNC paths (`\\server\share`) are refused to prevent unintended outbound SMB connections; map the share to a drive letter first if you want an assistant to inspect it.

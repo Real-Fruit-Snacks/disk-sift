@@ -98,6 +98,11 @@ pub struct DriveHealth {
     pub root: String,
     pub label: String,
     pub fs: String,
+    pub kind: crate::drives::DriveKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_path: Option<String>,
+    pub supports_recycle_bin: bool,
+    pub unavailable: bool,
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub free_pct: f64,
@@ -689,9 +694,9 @@ pub fn detect_growth_anomalies(
         None
     };
     let drive_free_bytes = drive_prefix.and_then(|dp| {
-        drives::fixed_drives()
+        drives::all_drives()
             .into_iter()
-            .find(|d| d.root.eq_ignore_ascii_case(&dp))
+            .find(|d| !d.unavailable && d.root.eq_ignore_ascii_case(&dp))
             .map(|d| d.free)
     });
 
@@ -719,7 +724,7 @@ pub fn disk_health_report(
     policy: &Policy,
 ) -> DiskHealthReport {
     let now = now_unix();
-    let drives_list: Vec<DriveHealth> = drives::fixed_drives()
+    let drives_list: Vec<DriveHealth> = drives::all_drives()
         .into_iter()
         .map(|d: Drive| {
             let free_pct = if d.total > 0 {
@@ -727,11 +732,16 @@ pub fn disk_health_report(
             } else {
                 0.0
             };
-            let low_space_warning = free_pct < 15.0 || d.free < 30 * 1024 * MB;
+            let low_space_warning =
+                !d.unavailable && d.total > 0 && (free_pct < 15.0 || d.free < 30 * 1024 * MB);
             DriveHealth {
                 root: d.root,
                 label: d.label,
                 fs: d.filesystem,
+                kind: d.kind,
+                remote_path: d.remote_path,
+                supports_recycle_bin: d.supports_recycle_bin,
+                unavailable: d.unavailable,
                 total_bytes: d.total,
                 free_bytes: d.free,
                 free_pct,

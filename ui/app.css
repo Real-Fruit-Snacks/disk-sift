@@ -156,14 +156,23 @@ body:has(dialog[open]) #page-scroll { overflow-y:hidden; }
   border:1px solid var(--rfs-line); background:var(--rfs-surface); border-radius:var(--rfs-radius-md);
 }
 .drive:focus-within { border-color:var(--rfs-steel-ink); }
-.drive-head { display:flex; align-items:center; gap:1rem; }
+.drive.is-offline { opacity:.82; }
+.drive > button { min-inline-size:7.75rem; justify-content:center; }
+.drive-head { display:flex; align-items:center; gap:1rem; min-inline-size:0; }
+.drive-info { display:grid; gap:.18rem; min-inline-size:0; }
+.drive-title-row { display:flex; align-items:center; flex-wrap:wrap; gap:.45rem; min-inline-size:0; }
 .drive-head h4 { overflow-wrap:anywhere; }
-.drive-head div>span { font-size:.85rem; color:var(--rfs-mute); }
+.drive-info>span { font-size:.85rem; color:var(--rfs-mute); }
+.drive-remote { display:block; font-size:.78rem; color:var(--rfs-mute); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-inline-size:100%; }
+.drive-note { font-size:.78rem; font-weight:500; color:var(--rfs-mute); }
 .drive-letter {
   display:grid; place-items:center; flex:none; inline-size:3.1rem; aspect-ratio:1;
   font:650 1.1rem/1 var(--rfs-font-mono); letter-spacing:-.025em;
   color:var(--rfs-steel-ink); background:color-mix(in oklab,var(--rfs-steel-ink) 13%,var(--rfs-surface));
   border-radius:var(--rfs-radius-sm);
+}
+.drive.is-offline .drive-letter {
+  color:var(--rfs-mute); background:color-mix(in oklab,var(--rfs-mute) 13%,var(--rfs-surface));
 }
 .capacity { display:grid; gap:.65rem; font-size:.91rem; font-weight:600; font-variant-numeric:tabular-nums; }
 .capacity>div:first-child { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.2rem .5rem; }
@@ -406,7 +415,7 @@ dialog.rfs-dialog {
   overflow: clip;
   overscroll-behavior: contain;
 }
-dialog::backdrop { overscroll-behavior: contain; }
+dialog::backdrop { overflow: hidden; overscroll-behavior: contain; }
 .rfs-dialog .rfs-dialog-body {
   min-block-size: 0;
   grid-template: minmax(0,1fr) auto / minmax(0,1fr);
@@ -427,6 +436,13 @@ dialog::backdrop { overscroll-behavior: contain; }
 dialog.rfs-dialog.tools-dlg { width: min(52rem,calc(100vw - 2rem)); }
 dialog.rfs-dialog.plan-dlg { width: min(56rem,calc(100vw - 2rem)); }
 dialog#leftovers-dlg, dialog#confirm:has(.confirm-list:not(:empty)) { width: min(42rem,calc(100vw - 2rem)); }
+dialog#unc-dlg { width: min(38rem,calc(100vw - 2rem)); }
+.unc-field { display:grid; gap:.45rem; min-inline-size:0; }
+.unc-field label { font-weight:620; color:var(--rfs-text); }
+.unc-field p { font-size:.88rem; line-height:1.45; }
+.unc-field p code { font-family:var(--rfs-font-mono); font-size:.82rem; color:var(--rfs-text); }
+.unc-field .rfs-input { inline-size:100%; }
+#remote-note strong { margin-inline-end:.45rem; }
 .rfs-dialog .tools-body { grid-template-rows: auto minmax(0,1fr); }
 .tools-body > .row { padding: .85rem var(--inset); border-bottom: 1px solid var(--rfs-line); }
 .tool-row-nowrap .rfs-btn { flex: none; }
@@ -696,6 +712,8 @@ dialog.rfs-dialog .rfs-btn-steel:disabled {
     opacity:1;
   }
   .rail .rfs-tablist [role=tab][aria-selected=true], .sugg:has(:checked) { border-color:Highlight; }
+  .drive.is-offline { opacity:1; border-color:GrayText; }
+  .drive-letter { border:1px solid CanvasText; }
   .landscape { display:none; }
   .meter, .share { border:1px solid CanvasText; }
   .meter span, .share span { background:Highlight; forced-color-adjust:none; }

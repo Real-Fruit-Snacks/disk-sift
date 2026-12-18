@@ -175,6 +175,8 @@ struct ScanSummary {
     method: ScanMethod,
     cached: bool,
     saved_at: Option<i64>,
+    drive_kind: Option<drives::DriveKind>,
+    supports_recycle_bin: bool,
 }
 
 #[derive(Serialize)]
@@ -252,11 +254,15 @@ fn item(tree: &Tree, i: u32) -> Item {
     }
 }
 
-fn summary(data: &ScanData, ignored: &HashSet<String>) -> ScanSummary {
+fn summary_with_meta(
+    data: &ScanData,
+    ignored: &HashSet<String>,
+    total: u64,
+    free: u64,
+    drive_kind: Option<drives::DriveKind>,
+    supports_recycle_bin: bool,
+) -> ScanSummary {
     let r = &data.result;
-    let drive = drives::fixed_drives()
-        .into_iter()
-        .find(|d| r.root.to_ascii_uppercase().starts_with(&d.root[..2]));
     let mut safe = 0;
     let mut review = 0;
     let mut active = 0usize;
@@ -281,8 +287,8 @@ fn summary(data: &ScanData, ignored: &HashSet<String>) -> ScanSummary {
         denied: r.denied,
         cancelled: r.cancelled,
         allocated: r.tree.nodes.first().map(|n| n.alloc).unwrap_or(0),
-        total: drive.as_ref().map(|d| d.total).unwrap_or(0),
-        free: drive.as_ref().map(|d| d.free).unwrap_or(0),
+        total,
+        free,
         suggestions: active,
         suggestions_skipped: data.suggestions_skipped,
         ignored_count,
@@ -292,7 +298,17 @@ fn summary(data: &ScanData, ignored: &HashSet<String>) -> ScanSummary {
         method: r.method,
         cached: data.cached,
         saved_at: data.saved_at.get().copied(),
+        drive_kind,
+        supports_recycle_bin,
     }
+}
+
+fn summary(data: &ScanData, ignored: &HashSet<String>) -> ScanSummary {
+    let root = &data.result.root;
+    let (total, free) = drives::space_for_path_bounded(root);
+    let drive_kind = drives::drive_kind_for_path(root);
+    let supports_recycle_bin = actions::supports_recycle_bin(root);
+    summary_with_meta(data, ignored, total, free, drive_kind, supports_recycle_bin)
 }
 
 fn load_apps(tree: Option<&Tree>) -> Vec<App> {
@@ -303,7 +319,7 @@ fn load_apps(tree: Option<&Tree>) -> Vec<App> {
 }
 
 #[tauri::command]
-fn status(state: State<'_, AppState>) -> Status {
+async fn status(state: State<'_, AppState>) -> Result<Status, String> {
     let active_scan = state
         .scan_job
         .lock()
@@ -311,19 +327,45 @@ fn status(state: State<'_, AppState>) -> Status {
         .as_ref()
         .filter(|job| job.active())
         .map(|job| (job.id, job.root.clone()));
-    let scan = state.scan.read().unwrap();
-    let ignored = state.ignored.read().unwrap();
-    Status {
+    let base_summary = {
+        let scan = state.scan.read().unwrap();
+        let ignored = state.ignored.read().unwrap();
+        scan.as_ref()
+            .map(|d| summary_with_meta(d, &ignored, 0, 0, None, true))
+    };
+    let summary = match base_summary {
+        Some(mut s) => {
+            let root = s.root.clone();
+            let (total, free, drive_kind, supports_recycle_bin) =
+                tauri::async_runtime::spawn_blocking(move || {
+                    let (total, free) = drives::space_for_path_bounded(&root);
+                    let kind = drives::drive_kind_for_path(&root);
+                    let bin = actions::supports_recycle_bin(&root);
+                    (total, free, kind, bin)
+                })
+                .await
+                .unwrap_or((0, 0, None, false));
+            s.total = total;
+            s.free = free;
+            s.drive_kind = drive_kind;
+            s.supports_recycle_bin = supports_recycle_bin;
+            Some(s)
+        }
+        None => None,
+    };
+    Ok(Status {
         version: env!("CARGO_PKG_VERSION"),
         elevated: elevate::is_elevated(),
         active_scan,
-        summary: scan.as_ref().map(|d| summary(d, &ignored)),
-    }
+        summary,
+    })
 }
 
 #[tauri::command]
-fn list_drives() -> Vec<drives::Drive> {
-    drives::fixed_drives()
+async fn list_drives() -> Vec<drives::Drive> {
+    tauri::async_runtime::spawn_blocking(drives::all_drives)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -345,6 +387,7 @@ fn start_scan(
     state: State<'_, AppState>,
     root: String,
 ) -> Result<u64, String> {
+    let root = sift_core::scan::validate_scan_root(&root, true)?;
     let job = state.begin_scan(root)?;
     let id = job.id;
     if let Some(c) = state.dupe_cancel.lock().unwrap().as_ref() {
@@ -697,7 +740,7 @@ async fn reload_apps(app: tauri::AppHandle) -> Result<Vec<App>, String> {
 fn record_allowed_leftovers(state: &AppState, leftovers: &[Leftover]) {
     let mut allowed = state.allowed_leftovers.write().unwrap();
     for item in leftovers {
-        if item.can_recycle {
+        if item.can_recycle || item.can_delete_permanent {
             allowed.insert(norm_key(&item.path));
         }
     }
@@ -963,16 +1006,35 @@ fn validate_action_with_policy(
             }
             Ok(())
         }
-        Action::Recycle { path } => {
-            let key = norm_key(path);
+        Action::Recycle { path } | Action::DeletePermanent { path } => {
+            let is_perm = matches!(action, Action::DeletePermanent { .. });
+            let lex = actions::normalize_target_path(path)?;
+            let has_bin = actions::supports_recycle_bin(&lex);
+            if is_perm && has_bin {
+                return Err(
+                    "permanent delete is only used on network or removable drives without a Recycle Bin"
+                        .into(),
+                );
+            }
+            if !is_perm && !has_bin {
+                return Err(
+                    "target is on a network or removable drive with no Recycle Bin; confirm permanent delete instead"
+                        .into(),
+                );
+            }
+            let key = norm_key(&lex);
             let (in_scan, policy_err) = {
                 let scan = state.scan.read().unwrap();
                 let tree = scan.as_ref().map(|d| &d.result.tree);
-                let perr = pol.policy_reason(path, tree, true);
+                let perr = pol.policy_reason(&lex, tree, true);
                 let found = scan.as_ref().is_some_and(|data| {
-                    data.result.tree.find(path).is_some_and(|idx| idx != 0)
+                    data.result.tree.find(&lex).is_some_and(|idx| idx != 0)
                         || data.suggestions.iter().any(|s| {
-                            matches!(&s.action, Action::Recycle { path: p } if norm_key(p) == key)
+                            matches!(
+                                &s.action,
+                                Action::Recycle { path: p } | Action::DeletePermanent { path: p }
+                                    if norm_key(p) == key
+                            )
                         })
                 });
                 (found, perr)
@@ -981,22 +1043,19 @@ fn validate_action_with_policy(
                 return Err(format!("blocked by user policy: {why}"));
             }
             if pol.protect_dirty_git_repos {
-                if let Ok(lex) = actions::normalize_local_path(path) {
-                    if let Ok(meta) = std::fs::symlink_metadata(format!(r"\\?\{lex}")) {
-                        use std::os::windows::fs::FileTypeExt;
-                        let is_link =
-                            meta.file_type().is_symlink_dir() || meta.file_type().is_symlink_file();
-                        if meta.is_dir() && !is_link {
-                            if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
-                                if (repo.is_git_repo || repo.scan_truncated)
-                                    && !repo.is_rebuildable_artifact
-                                    && !repo.safe_to_delete_target
-                                {
-                                    return Err(
-                                        "blocked by user policy: dirty or unverified Git repo"
-                                            .into(),
-                                    );
-                                }
+                if let Ok(meta) = std::fs::symlink_metadata(actions::extended_path(&lex)) {
+                    use std::os::windows::fs::FileTypeExt;
+                    let is_link =
+                        meta.file_type().is_symlink_dir() || meta.file_type().is_symlink_file();
+                    if meta.is_dir() && !is_link {
+                        if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
+                            if (repo.is_git_repo || repo.scan_truncated)
+                                && !repo.is_rebuildable_artifact
+                                && !repo.safe_to_delete_target
+                            {
+                                return Err(
+                                    "blocked by user policy: dirty or unverified Git repo".into()
+                                );
                             }
                         }
                     }
@@ -1139,6 +1198,12 @@ async fn act(
                 .await
                 .map_err(|e| e.to_string())?
         }
+        Action::DeletePermanent { path } => {
+            let p = path.clone();
+            tauri::async_runtime::spawn_blocking(move || actions::delete_permanent(&p))
+                .await
+                .map_err(|e| e.to_string())?
+        }
         Action::ClearContents { path } => {
             let p = path.clone();
             tauri::async_runtime::spawn_blocking(move || actions::clear_contents(&p))
@@ -1226,6 +1291,10 @@ async fn act(
                 match &action {
                     Action::Recycle { path } => {
                         apply_to_tree(data, path, &outcome, true);
+                        mutated_tree = true;
+                    }
+                    Action::DeletePermanent { path } => {
+                        apply_to_tree(data, path, &outcome, outcome.skipped == 0);
                         mutated_tree = true;
                     }
                     Action::ClearContents { path } => {
@@ -1472,7 +1541,7 @@ fn validate_plan_item_execution(
             Ok(())
         }
         PlanAction::ClearContents { path } => {
-            let lex = actions::normalize_local_path(path)?;
+            let lex = actions::normalize_target_path(path)?;
             if let Some(why) = actions::protected_reason(&lex) {
                 return Err(format!("blocked by OS guard: {why}"));
             }
@@ -1489,8 +1558,20 @@ fn validate_plan_item_execution(
             }
             Ok(())
         }
-        PlanAction::Recycle { path } => {
-            let lex = actions::normalize_local_path(path)?;
+        PlanAction::Recycle { path } | PlanAction::DeletePermanent { path } => {
+            let is_perm = matches!(action, PlanAction::DeletePermanent { .. });
+            let lex = actions::normalize_target_path(path)?;
+            let has_bin = actions::supports_recycle_bin(&lex);
+            if is_perm && has_bin {
+                return Err(
+                    "tampered plan rejected: local fixed drive must use Recycle Bin".into(),
+                );
+            }
+            if !is_perm && !has_bin {
+                return Err(
+                    "target drive has no Recycle Bin; use permanent delete plan action".into(),
+                );
+            }
             if let Some(why) = actions::protected_reason(&lex) {
                 return Err(format!("blocked by OS guard: {why}"));
             }
@@ -1498,8 +1579,11 @@ fn validate_plan_item_execution(
                 return Err(format!("blocked by user policy: {why}"));
             }
             if policy.protect_dirty_git_repos {
-                if let Ok(meta) = std::fs::symlink_metadata(format!(r"\\?\{lex}")) {
-                    if meta.is_dir() {
+                if let Ok(meta) = std::fs::symlink_metadata(actions::extended_path(&lex)) {
+                    use std::os::windows::fs::FileTypeExt;
+                    let is_link =
+                        meta.file_type().is_symlink_dir() || meta.file_type().is_symlink_file();
+                    if meta.is_dir() && !is_link {
                         if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
                             if (repo.is_git_repo || repo.scan_truncated)
                                 && !repo.is_rebuildable_artifact
@@ -1554,7 +1638,7 @@ fn execute_plan_in_dir(
         rules::suggest(tree, apps_snapshot, bin_before, env)
             .into_iter()
             .filter_map(|s| match s.action {
-                Action::ClearContents { path } => actions::normalize_local_path(&path)
+                Action::ClearContents { path } => actions::normalize_target_path(&path)
                     .ok()
                     .map(|p| norm_key(&p)),
                 _ => None,
@@ -1616,6 +1700,14 @@ fn execute_plan_in_dir(
                 if o.ok {
                     total_freed = total_freed.saturating_add(o.freed);
                     tree_updates.push((path.clone(), o.clone(), true));
+                }
+                o
+            }
+            PlanAction::DeletePermanent { path } => {
+                let o = actions::delete_permanent(path);
+                if o.ok {
+                    total_freed = total_freed.saturating_add(o.freed);
+                    tree_updates.push((path.clone(), o.clone(), o.skipped == 0));
                 }
                 o
             }
@@ -2188,7 +2280,7 @@ fn parse_startup_args() -> (Option<String>, Option<String>) {
     while let Some(a) = args.next() {
         if a == "--scan" {
             if let Some(target) = args.next() {
-                initial_scan = sift_core::scan::validate_local_scan_root(&target).ok();
+                initial_scan = sift_core::scan::validate_scan_root(&target, true).ok();
             }
         } else if a == "--plan" {
             if let Some(pid) = args.next() {
@@ -2903,5 +2995,109 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn enforces_recycle_vs_delete_permanent_boundary() {
+        let state = sample_state();
+        let pol = Policy::default();
+        let env = Env::from_process();
+        let allowed_clear = HashSet::new();
+
+        // Fixed local drive C:\ must reject DeletePermanent in both direct actions and plans.
+        assert!(validate_action_with_policy(
+            &state,
+            &Action::DeletePermanent {
+                path: r"C:\cache\a.bin".into(),
+            },
+            None,
+            &pol,
+        )
+        .is_err());
+        assert!(validate_plan_item_execution(
+            &PlanAction::DeletePermanent {
+                path: r"C:\cache\a.bin".into(),
+            },
+            None,
+            &allowed_clear,
+            &[],
+            &pol,
+            &env,
+        )
+        .is_err());
+
+        // UNC network path must reject Recycle and allow DeletePermanent for non-protected files.
+        assert!(validate_action_with_policy(
+            &state,
+            &Action::Recycle {
+                path: r"\\fileserver\share\old.zip".into(),
+            },
+            None,
+            &pol,
+        )
+        .is_err());
+        assert!(validate_plan_item_execution(
+            &PlanAction::Recycle {
+                path: r"\\fileserver\share\old.zip".into(),
+            },
+            None,
+            &allowed_clear,
+            &[],
+            &pol,
+            &env,
+        )
+        .is_err());
+        assert!(validate_plan_item_execution(
+            &PlanAction::DeletePermanent {
+                path: r"\\fileserver\share\old.zip".into(),
+            },
+            None,
+            &allowed_clear,
+            &[],
+            &pol,
+            &env,
+        )
+        .is_ok());
+
+        // Share root and administrative drive shares must always be blocked even for DeletePermanent.
+        assert!(validate_plan_item_execution(
+            &PlanAction::DeletePermanent {
+                path: r"\\fileserver\share".into(),
+            },
+            None,
+            &allowed_clear,
+            &[],
+            &pol,
+            &env,
+        )
+        .is_err());
+        assert!(validate_plan_item_execution(
+            &PlanAction::DeletePermanent {
+                path: r"\\127.0.0.1\C$\Windows\System32".into(),
+            },
+            None,
+            &allowed_clear,
+            &[],
+            &pol,
+            &env,
+        )
+        .is_err());
+
+        // Partial DeletePermanent (`ok: true, skipped > 0`) must NOT mark the surviving
+        // directory or locked children `FLAG_DELETED` or zero out the remaining bytes.
+        let mut scan = state.scan.write().unwrap();
+        let data = scan.as_mut().unwrap();
+        let partial_out = Outcome {
+            ok: true,
+            freed: 100,
+            skipped: 1,
+            message: r"permanently deleted most of C:\cache; 1 item(s) in use were skipped".into(),
+        };
+        apply_to_tree(data, r"C:\cache", &partial_out, partial_out.skipped == 0);
+        assert!(!data.result.tree.get(1).is_deleted());
+        assert!(!data.result.tree.get(2).is_deleted());
+        assert_eq!(data.result.tree.get(1).alloc, 1900);
+        assert_eq!(data.result.tree.get(0).alloc, 1900);
+        assert_eq!(data.result.files, 1);
     }
 }

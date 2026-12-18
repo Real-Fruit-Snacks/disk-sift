@@ -85,8 +85,11 @@
             </div>
             <div class="welcome-copy">
               <h2>Scan your storage</h2>
-              <p>Pick a drive below or choose a folder. You can review the results before removing anything.</p>
-              <button type="button" id="welcome-folder" class="rfs-btn rfs-btn-beacon"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-folder"></use></svg> Choose a folder</button>
+              <p>Pick a local, network, or removable drive below, choose a folder, or enter a network share path.</p>
+              <div class="row">
+                <button type="button" id="welcome-folder" class="rfs-btn rfs-btn-beacon"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-folder"></use></svg> Choose a folder</button>
+                <button type="button" id="welcome-unc" class="rfs-btn rfs-btn-outline"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-up-right"></use></svg> Network path…</button>
+              </div>
             </div>
           </div>
           <div class="section-head">
@@ -140,6 +143,7 @@
           <div id="save-note" role="status" class="rfs-callout is-warn" hidden></div>
           <div id="cache-note" class="rfs-callout is-note" hidden></div>
           <div id="partial-note" class="rfs-callout is-warn" hidden></div>
+          <div id="remote-note" class="rfs-callout is-warn" hidden></div>
           <div class="summary-grid">
             <div class="stat">
               <span><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-file"></use></svg> Files scanned</span>
@@ -184,7 +188,7 @@
         <div class="toolbar">
           <div>
             <h2>Suggestions</h2>
-            <p class="mute">Check each path. Clearing a cache deletes its contents. Other files and folders move to the Recycle Bin.</p>
+            <p class="mute">Check each path. Clearing a cache deletes its contents. Local files move to the Recycle Bin; network and removable files delete permanently.</p>
           </div>
           <div class="row">
             <button class="rfs-btn rfs-btn-outline" type="button" data-export="suggestions" data-fmt="csv"><svg class="rfs-icon rfs-icon-sm" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-download"></use></svg> Export CSV</button>
@@ -358,11 +362,35 @@
         <h2 class="rfs-dialog-title" id="choose-title">New scan</h2>
         <label for="drive-select">Choose a drive</label>
         <select id="drive-select" class="rfs-select" autofocus></select>
-        <button class="rfs-btn rfs-btn-outline" id="pick-folder-btn" type="button"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-folder"></use></svg> Choose a folder instead</button>
+        <div class="row">
+          <button class="rfs-btn rfs-btn-outline" id="pick-folder-btn" type="button"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-folder"></use></svg> Choose a folder instead</button>
+          <button class="rfs-btn rfs-btn-outline" id="choose-unc-btn" type="button"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-up-right"></use></svg> Network path…</button>
+        </div>
       </div>
       <div class="rfs-dialog-actions">
         <button type="button" class="rfs-btn rfs-btn-outline" id="cancel-choose">Cancel</button>
         <button type="submit" class="rfs-btn rfs-btn-beacon" id="scan-btn"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-capture"></use></svg> Scan drive</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Network share / UNC path dialog -->
+  <dialog id="unc-dlg" class="rfs-dialog" closedby="any" aria-labelledby="unc-h">
+    <div class="rfs-dialog-bar" aria-hidden="true"></div>
+    <form id="unc-form" class="rfs-dialog-body" method="dialog" novalidate>
+      <div class="dialog-scroll rfs-scroll-region">
+        <span class="rfs-badge b-warn"><span class="k">[network]</span> share or drive</span>
+        <h2 class="rfs-dialog-title" id="unc-h">Scan a network share or drive</h2>
+        <div class="unc-field">
+          <label for="unc-path-input">Folder or share path</label>
+          <p id="unc-hint" class="mute">Enter a mapped network drive (for example <code>U:\</code>) or UNC share (for example <code>\\fileserver\share</code>). Windows has no Recycle Bin on network drives; confirmed deletions are permanent.</p>
+          <input id="unc-path-input" name="unc_path" class="rfs-input mono" type="text" placeholder="\\fileserver\share or U:\Projects" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" aria-describedby="unc-hint unc-error" required autofocus>
+          <div id="unc-error" class="rfs-callout is-fail" role="alert" hidden></div>
+        </div>
+      </div>
+      <div class="rfs-dialog-actions">
+        <button id="unc-cancel-btn" class="rfs-btn rfs-btn-outline" type="button">Cancel</button>
+        <button id="unc-scan-btn" class="rfs-btn rfs-btn-beacon" type="submit"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-capture"></use></svg> Scan path</button>
       </div>
     </form>
   </dialog>
@@ -486,7 +514,7 @@
           <div class="policy-field">
             <label for="policy-path-input">Protected folders &amp; files</label>
             <div class="row">
-              <input id="policy-path-input" class="rfs-input" type="text" placeholder="C:\Projects\Important" autocomplete="off">
+              <input id="policy-path-input" class="rfs-input" type="text" placeholder="C:\Projects\Important or U:\Finance" autocomplete="off">
               <button id="policy-add-path-btn" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Add</button>
               <button id="policy-browse-btn" class="rfs-btn rfs-btn-ghost rfs-btn-sm" type="button">Browse...</button>
             </div>

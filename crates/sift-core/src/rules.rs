@@ -33,8 +33,11 @@ pub enum Risk {
 pub enum Action {
     /// Delete everything inside the folder, keep the folder. Files in use are skipped.
     ClearContents { path: String },
-    /// Move the file or folder to the Recycle Bin.
+    /// Move the file or folder to the Recycle Bin (local fixed drives).
     Recycle { path: String },
+    /// Permanently delete the file or folder without a Recycle Bin (network
+    /// and removable drives).
+    DeletePermanent { path: String },
     /// Run the app's own uninstaller.
     Uninstall { app_id: String },
     /// Empty the Recycle Bin on every drive.
@@ -269,6 +272,7 @@ struct Builder<'a> {
     tree: &'a Tree,
     env: &'a Env,
     wsl: Vec<(String, String)>,
+    supports_recycle: bool,
     out: Vec<Suggestion>,
 }
 
@@ -517,10 +521,16 @@ impl Builder<'_> {
                 format!("Project last changed {}.", age(self.env.now, changed)),
             )
         };
-        let reason = if note.is_empty() {
+        let mut reason = if note.is_empty() {
             rule.reason.to_string()
         } else {
             format!("{} {note}", rule.reason)
+        };
+        let (risk, action) = if self.supports_recycle {
+            (risk, Action::Recycle { path: path.clone() })
+        } else {
+            reason.push_str(" Network or removable drive — deletes permanently (no Recycle Bin).");
+            (Risk::Review, Action::DeletePermanent { path: path.clone() })
         };
         self.push(Suggestion {
             id: format!("dev:{path}"),
@@ -533,7 +543,7 @@ impl Builder<'_> {
             bytes: n.alloc,
             reason,
             risk,
-            action: Action::Recycle { path: path.clone() },
+            action,
             modified: (changed > 0).then_some(changed),
             path: Some(path),
         });
@@ -632,14 +642,21 @@ impl Builder<'_> {
         if days < min_days || n.alloc < min_size {
             return;
         }
+        let mut reason = format!("{why} Last changed {}.", age(self.env.now, modified));
+        let action = if self.supports_recycle {
+            Action::Recycle { path: path.clone() }
+        } else {
+            reason.push_str(" Network or removable drive — deletes permanently (no Recycle Bin).");
+            Action::DeletePermanent { path: path.clone() }
+        };
         self.push(Suggestion {
             id: format!("file:{path}"),
             category,
             title: n.name.to_string(),
             bytes: n.alloc,
-            reason: format!("{why} Last changed {}.", age(self.env.now, modified)),
+            reason,
             risk: Risk::Review,
-            action: Action::Recycle { path: path.clone() },
+            action,
             modified: Some(modified),
             path: Some(path),
         });
@@ -724,7 +741,7 @@ pub fn parse_date(s: &str) -> Option<i64> {
 /// `ClearContents` cache/temp directory defined in [`KNOWN`] or [`BROWSERS`],
 /// independent of whether a scan tree is currently loaded for that drive.
 pub fn is_verified_clear_contents_path(path: &str, env: &Env) -> Option<Risk> {
-    let lex = crate::actions::normalize_local_path(path).ok()?;
+    let lex = crate::actions::normalize_target_path(path).ok()?;
     let lex_lower = lex.to_lowercase();
     for k in KNOWN {
         let base = (k.base)(env);
@@ -733,7 +750,7 @@ pub fn is_verified_clear_contents_path(path: &str, env: &Env) -> Option<Risk> {
         } else {
             format!("{base}\\{}", k.rel)
         };
-        if let Ok(norm) = crate::actions::normalize_local_path(&raw) {
+        if let Ok(norm) = crate::actions::normalize_target_path(&raw) {
             if norm.to_lowercase() == lex_lower {
                 return Some(Risk::Safe);
             }
@@ -741,7 +758,7 @@ pub fn is_verified_clear_contents_path(path: &str, env: &Env) -> Option<Risk> {
     }
     for &(rel, _) in BROWSERS {
         let raw_base = format!("{}\\{rel}", env.local_app_data);
-        let Ok(base_norm) = crate::actions::normalize_local_path(&raw_base) else {
+        let Ok(base_norm) = crate::actions::normalize_target_path(&raw_base) else {
             continue;
         };
         let prefix = format!("{}\\", base_norm.to_lowercase());
@@ -771,10 +788,15 @@ pub fn suggest(
 ) -> Vec<Suggestion> {
     let mut out = Vec::new();
     if let Some(tree) = tree {
+        let supports_recycle = tree
+            .nodes
+            .first()
+            .is_some_and(|r| crate::actions::supports_recycle_bin(&r.name));
         let mut b = Builder {
             tree,
             env,
             wsl: wsl_distros(),
+            supports_recycle,
             out: Vec::new(),
         };
         b.known_folders();
@@ -807,7 +829,10 @@ pub fn suggest(
         .filter(|s| {
             matches!(
                 s.action,
-                Action::ClearContents { .. } | Action::Recycle { .. } | Action::Uninstall { .. }
+                Action::ClearContents { .. }
+                    | Action::Recycle { .. }
+                    | Action::DeletePermanent { .. }
+                    | Action::Uninstall { .. }
             ) || s.id.starts_with("review:")
         })
         .filter_map(|s| s.path.as_ref().map(|p| p.to_ascii_lowercase() + "\\"))
@@ -1048,5 +1073,84 @@ mod tests {
             ),
             Some(Risk::Safe)
         );
+    }
+
+    #[test]
+    fn non_recycle_bin_tree_downgrades_dev_suggestions_to_review_delete_permanent() {
+        use crate::tree::{Node, FLAG_DIR, NO_PARENT};
+        let now = 1_750_000_000i64;
+        let old_ft = ((now - 60 * DAY) as u64) * 10_000_000 + 116_444_736_000_000_000;
+        let tree = Tree {
+            nodes: vec![
+                Node {
+                    name: r"\\fileserver\home".into(),
+                    parent: NO_PARENT,
+                    first_child: 1,
+                    child_count: 1,
+                    alloc: 200 * MB,
+                    size: 200 * MB,
+                    files: 10,
+                    modified: old_ft,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "app".into(),
+                    parent: 0,
+                    first_child: 2,
+                    child_count: 2,
+                    alloc: 200 * MB,
+                    size: 200 * MB,
+                    files: 10,
+                    modified: old_ft,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+                Node {
+                    name: "package.json".into(),
+                    parent: 1,
+                    first_child: 0,
+                    child_count: 0,
+                    alloc: 1024,
+                    size: 1024,
+                    files: 0,
+                    modified: old_ft,
+                    accessed: 0,
+                    flags: 0,
+                },
+                Node {
+                    name: "node_modules".into(),
+                    parent: 1,
+                    first_child: 0,
+                    child_count: 0,
+                    alloc: 200 * MB,
+                    size: 200 * MB,
+                    files: 10,
+                    modified: old_ft,
+                    accessed: 0,
+                    flags: FLAG_DIR,
+                },
+            ],
+        };
+        let env = Env {
+            user_profile: r"C:\Users\me".into(),
+            local_app_data: r"C:\Users\me\AppData\Local".into(),
+            app_data: r"C:\Users\me\AppData\Roaming".into(),
+            temp: r"C:\Users\me\AppData\Local\Temp".into(),
+            windir: r"C:\Windows".into(),
+            system_drive: "C:".into(),
+            now,
+        };
+        let out = suggest(Some(&tree), &[], 0, &env);
+        let nm = out
+            .iter()
+            .find(|s| s.title.contains("node_modules"))
+            .expect("node_modules suggestion");
+        assert_eq!(nm.risk, Risk::Review);
+        assert!(nm.reason.contains("deletes permanently"));
+        assert!(matches!(
+            &nm.action,
+            Action::DeletePermanent { path } if path == r"\\fileserver\home\app\node_modules"
+        ));
     }
 }

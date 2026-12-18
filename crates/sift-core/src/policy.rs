@@ -14,7 +14,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::actions::{normalize_local_path, protected_reason, resolve_final_dos_path};
+use crate::actions::{
+    extended_path, is_network_path, mapped_network_unc, mapped_network_unc_checked,
+    normalize_target_path, protected_reason, resolve_final_dos_path,
+    verify_network_canonical_fallback, verify_network_target_fallback,
+};
 use crate::apps::App;
 use crate::cache;
 use crate::ntdir::filetime_to_unix;
@@ -134,7 +138,7 @@ impl Policy {
             if trimmed.is_empty() {
                 continue;
             }
-            let norm = normalize_local_path(trimmed)
+            let norm = normalize_target_path(trimmed)
                 .map_err(|why| format!("invalid protected path `{trimmed}`: {why}"))?;
             let key = lower_path(&norm);
             if seen_paths.insert(key) {
@@ -167,7 +171,7 @@ impl Policy {
 
     fn match_protected_path(&self, norm: &str) -> Option<String> {
         for raw_prot in &self.protected_paths {
-            let Ok(prot) = normalize_local_path(raw_prot) else {
+            let Ok(prot) = normalize_target_path(raw_prot) else {
                 continue;
             };
             if eq_ci(norm, &prot) || under_ci(norm, &prot) {
@@ -177,9 +181,10 @@ impl Policy {
             if under_ci(&prot, norm) {
                 return Some(format!("contains user-protected path ({prot})"));
             }
-            // Also compare against the canonical target if the user pinned a junction/symlink path.
+            // Also compare against the canonical target if the user pinned a junction/symlink
+            // or mapped network drive path (matching `U:\Finance` against `\\server\share\Finance`).
             if let Some(canon_raw) = resolve_final_dos_path(&prot, false) {
-                if let Ok(canon) = normalize_local_path(&canon_raw) {
+                if let Ok(canon) = normalize_target_path(&canon_raw) {
                     if !eq_ci(&canon, &prot) {
                         if eq_ci(norm, &canon) || under_ci(norm, &canon) {
                             return Some(format!("protected by user policy ({prot})"));
@@ -187,6 +192,16 @@ impl Policy {
                         if under_ci(&canon, norm) {
                             return Some(format!("contains user-protected path ({prot})"));
                         }
+                    }
+                }
+            }
+            if let Some(unc) = mapped_network_unc(&prot) {
+                if !eq_ci(&unc, &prot) {
+                    if eq_ci(norm, &unc) || under_ci(norm, &unc) {
+                        return Some(format!("protected by user policy ({prot})"));
+                    }
+                    if under_ci(&unc, norm) {
+                        return Some(format!("contains user-protected path ({prot})"));
                     }
                 }
             }
@@ -213,7 +228,7 @@ impl Policy {
         }
         // Always walk live disk (never trust a potentially stale/incomplete scan cache)
         // and fail closed on unreadable subdirectories or entry-limit overflow.
-        let ext_root = PathBuf::from(format!(r"\\?\{lex}"));
+        let ext_root = PathBuf::from(extended_path(lex));
         let mut stack = vec![ext_root];
         let mut seen = 0usize;
         while let Some(dir) = stack.pop() {
@@ -264,7 +279,7 @@ impl Policy {
     }
 
     fn check_dir_min_age(&self, lex: &str, cutoff: i64, min_days: u32) -> Option<String> {
-        let ext_root = PathBuf::from(format!(r"\\?\{lex}"));
+        let ext_root = PathBuf::from(extended_path(lex));
         let mut stack = vec![ext_root];
         let mut seen = 0usize;
         while let Some(dir) = stack.pop() {
@@ -329,19 +344,31 @@ impl Policy {
                 "user policy failed to load (fail-closed; fix or re-save in Tools): {err}"
             ));
         }
-        let lex = match normalize_local_path(path) {
+        let lex = match normalize_target_path(path) {
             Ok(v) => v,
             Err(why) => return Some(why),
         };
         if let Some(why) = self.match_protected_path(&lex) {
             return Some(why);
         }
-        let ext = format!(r"\\?\{lex}");
+        let network = is_network_path(&lex);
+        if network {
+            match mapped_network_unc_checked(&lex) {
+                Ok(Some(unc)) => {
+                    if let Some(why) = self.match_protected_path(&unc) {
+                        return Some(why);
+                    }
+                }
+                Ok(None) => {}
+                Err(why) => return Some(why),
+            }
+        }
+        let ext = extended_path(&lex);
         let meta = fs::symlink_metadata(&ext).ok();
         let exists = meta.is_some();
         match resolve_final_dos_path(&lex, true) {
             Some(raw_final) => {
-                if let Ok(norm) = normalize_local_path(&raw_final) {
+                if let Ok(norm) = normalize_target_path(&raw_final) {
                     if let Some(why) = self.match_protected_path(&norm) {
                         return Some(why);
                     }
@@ -350,18 +377,42 @@ impl Policy {
                 }
             }
             None if exists => {
-                return Some("canonical target could not be verified".into());
+                if !network {
+                    return Some("canonical target could not be verified".into());
+                }
+                match verify_network_canonical_fallback(&lex) {
+                    Ok(verified) => {
+                        for unc in verified.extra_uncs {
+                            if let Some(why) = self.match_protected_path(&unc) {
+                                return Some(why);
+                            }
+                        }
+                    }
+                    Err(why) => return Some(why),
+                }
             }
             None => {}
         }
-        if let Some(target_final) = resolve_final_dos_path(&lex, false) {
-            if let Ok(norm) = normalize_local_path(&target_final) {
-                if let Some(why) = self.match_protected_path(&norm) {
-                    return Some(why);
+        match resolve_final_dos_path(&lex, false) {
+            Some(target_final) => {
+                if let Ok(norm) = normalize_target_path(&target_final) {
+                    if let Some(why) = self.match_protected_path(&norm) {
+                        return Some(why);
+                    }
+                } else {
+                    return Some("resolved link target could not be normalized".into());
                 }
-            } else {
-                return Some("resolved link target could not be normalized".into());
             }
+            None if exists && network => match verify_network_target_fallback(&lex) {
+                Ok(Some(unc)) => {
+                    if let Some(why) = self.match_protected_path(&unc) {
+                        return Some(why);
+                    }
+                }
+                Ok(None) => {}
+                Err(why) => return Some(why),
+            },
+            None => {}
         }
 
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir())
@@ -424,7 +475,7 @@ impl Policy {
             return None;
         }
         let loc = app.install_location.as_deref()?;
-        let Ok(lex) = normalize_local_path(loc) else {
+        let Ok(lex) = normalize_target_path(loc) else {
             return None;
         };
         if let Some(why) = self.match_protected_path(&lex) {
@@ -432,7 +483,7 @@ impl Policy {
         }
         for open_link in [true, false] {
             if let Some(raw_final) = resolve_final_dos_path(&lex, open_link) {
-                if let Ok(norm) = normalize_local_path(&raw_final) {
+                if let Ok(norm) = normalize_target_path(&raw_final) {
                     if let Some(why) = self.match_protected_path(&norm) {
                         return Some(why);
                     }
@@ -445,9 +496,9 @@ impl Policy {
     /// Returns true if a generated suggestion is blocked by this user policy.
     pub fn blocks_suggestion(&self, s: &Suggestion, tree: Option<&Tree>, apps: &[App]) -> bool {
         match &s.action {
-            Action::ClearContents { path } | Action::Recycle { path } => {
-                self.policy_reason(path, tree, true).is_some()
-            }
+            Action::ClearContents { path }
+            | Action::Recycle { path }
+            | Action::DeletePermanent { path } => self.policy_reason(path, tree, true).is_some(),
             Action::Uninstall { app_id } => {
                 if self.is_fail_closed() {
                     return true;
@@ -744,9 +795,27 @@ mod tests {
         }
         .sanitize()
         .unwrap();
-        let age_root = normalize_local_path(base.join("AgeDir").to_str().unwrap()).unwrap();
+        let age_root = normalize_target_path(base.join("AgeDir").to_str().unwrap()).unwrap();
         let cutoff = now_unix().saturating_sub(30 * 86_400);
         assert!(pol_age.check_dir_min_age(&age_root, cutoff, 30).is_some());
+
+        // Policy must accept and enforce UNC protected paths (exact, descendant, ancestor).
+        let pol_unc = Policy {
+            protected_paths: vec![r"\\fileserver\dept\Finance\".into()],
+            ..Policy::default()
+        }
+        .sanitize()
+        .unwrap();
+        assert_eq!(pol_unc.protected_paths, vec![r"\\fileserver\dept\Finance"]);
+        assert!(pol_unc
+            .policy_reason(r"\\fileserver\dept\Finance\q4.xlsx", None, false)
+            .is_some());
+        assert!(pol_unc
+            .policy_reason(r"\\fileserver\dept", None, false)
+            .is_some());
+        assert!(pol_unc
+            .policy_reason(r"\\fileserver\dept\Public\old.iso", None, false)
+            .is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

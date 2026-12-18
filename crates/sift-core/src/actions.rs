@@ -47,7 +47,14 @@ extern "system" {
     ) -> i32;
 }
 
+use crate::drives::{
+    drive_kind_for_path, remote_connection_for_drive, volume_kind_for_path, DriveKind,
+};
 use crate::ntdir::{ATTR_DIRECTORY, ATTR_OFFLINE, ATTR_RECALL_ON_DATA_ACCESS, ATTR_RECALL_ON_OPEN};
+
+const VOLUME_NAME_NT: u32 = 2;
+const FILE_NAME_OPENED: u32 = 8;
+const ATTR_SPARSE_FILE: u32 = 0x200;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
@@ -79,8 +86,24 @@ fn wide_os_extended(s: &std::ffi::OsStr) -> Vec<u16> {
         && raw[1] == b'\\' as u16
         && (raw[2] == b'?' as u16 || raw[2] == b'.' as u16)
         && raw[3] == b'\\' as u16;
-    if has_prefix || (raw.len() >= 2 && raw[0] == b'\\' as u16 && raw[1] == b'\\' as u16) {
+    if has_prefix {
         let mut out = raw;
+        out.push(0);
+        return out;
+    }
+    if raw.len() >= 2 && raw[0] == b'\\' as u16 && raw[1] == b'\\' as u16 {
+        let mut out = Vec::with_capacity(raw.len() + 7);
+        out.extend([
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
+        ]);
+        out.extend_from_slice(&raw[2..]);
         out.push(0);
         return out;
     }
@@ -89,6 +112,23 @@ fn wide_os_extended(s: &std::ffi::OsStr) -> Vec<u16> {
     out.extend(raw);
     out.push(0);
     out
+}
+
+/// Converts a normalized drive-letter (`C:\foo`) or UNC (`\\server\share\foo`)
+/// path into its Win32 extended-length path (`\\?\C:\foo` or `\\?\UNC\server\share\foo`).
+pub fn extended_path(norm: &str) -> String {
+    if norm.starts_with(r"\\?\") || norm.starts_with(r"\\.\") {
+        return norm.to_string();
+    }
+    if let Some(unc) = norm.strip_prefix(r"\\") {
+        let mut out = format!(r"\\?\UNC\{unc}");
+        let trimmed = unc.trim_end_matches('\\');
+        if trimmed.matches('\\').count() == 1 && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        return out;
+    }
+    format!(r"\\?\{norm}")
 }
 
 fn is_link_or_junction(meta: &std::fs::Metadata) -> bool {
@@ -115,10 +155,18 @@ fn under_ci(path: &str, root: &str) -> bool {
     !r.is_empty() && p.len() > r.len() + 1 && p.starts_with(&r) && p.as_bytes()[r.len()] == b'\\'
 }
 
-/// Normalizes a local Windows path lexically: rejects NUL, UNC/device paths,
-/// drive-relative paths (`C:foo`), `..`, and strips trailing Win32 dots/spaces.
+/// Normalizes a local drive-letter Windows path lexically: rejects NUL,
+/// UNC/device paths, drive-relative paths (`C:foo`), `..`, and strips trailing
+/// Win32 dots/spaces.
 pub fn normalize_local_path(path: &str) -> Result<String, String> {
     normalize_lexical(path)
+}
+
+/// Normalizes a drive-letter (`C:\...`, `U:\...`) OR plain network UNC
+/// (`\\server\share\...`, `\\?\UNC\server\share\...`) path lexically while
+/// rejecting device/NT paths, `..`, wildcards, ADS `:`, and trailing dots/spaces.
+pub fn normalize_target_path(path: &str) -> Result<String, String> {
+    normalize_target_lexical(path)
 }
 
 pub(crate) fn resolve_final_dos_path(path: &str, open_reparse_point: bool) -> Option<String> {
@@ -129,28 +177,95 @@ pub(crate) fn measure_path_allocated(path: &Path) -> u64 {
     tree_size(path)
 }
 
-fn normalize_lexical(path: &str) -> Result<String, String> {
+fn validate_path_segment(raw_seg: &str) -> Result<String, String> {
+    if raw_seg == ".." {
+        return Err("contains parent traversal (..)".into());
+    }
+    if raw_seg.contains([':', '*', '?', '"', '<', '>', '|']) {
+        return Err("contains invalid path characters".into());
+    }
+    let cleaned = raw_seg.trim_end_matches(['.', ' ']);
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err("contains invalid path segment".into());
+    }
+    Ok(cleaned.to_string())
+}
+
+pub(crate) fn is_windows_admin_share(share: &str) -> bool {
+    if share.eq_ignore_ascii_case("admin$")
+        || share.eq_ignore_ascii_case("ipc$")
+        || share.eq_ignore_ascii_case("print$")
+    {
+        return true;
+    }
+    let b = share.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b'$'
+}
+
+fn normalize_unc_rest(rest: &str) -> Result<String, String> {
+    if rest.is_empty() || rest.starts_with('\\') {
+        return Err("invalid network UNC path".into());
+    }
+    let mut raw_parts = rest.split('\\');
+    let server = raw_parts.next().unwrap_or("");
+    let share = raw_parts.next().unwrap_or("");
+    if server.is_empty() || share.is_empty() {
+        return Err("network UNC path must include \\\\server\\share".into());
+    }
+    let server = validate_path_segment(server)?;
+    if server == "." || server == "?" {
+        return Err("not a plain network UNC path".into());
+    }
+    let share = validate_path_segment(share)?;
+    if is_windows_admin_share(&share) {
+        return Err("a Windows administrative share".into());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for raw_seg in raw_parts {
+        if raw_seg.is_empty() || raw_seg == "." {
+            continue;
+        }
+        parts.push(validate_path_segment(raw_seg)?);
+    }
+    if parts.is_empty() {
+        Ok(format!(r"\\{server}\{share}"))
+    } else {
+        Ok(format!(r"\\{server}\{share}\{}", parts.join("\\")))
+    }
+}
+
+fn normalize_target_lexical(path: &str) -> Result<String, String> {
     if path.is_empty() || path.contains('\0') {
         return Err("invalid empty or NUL path".into());
     }
     let s = path.replace('/', "\\");
-    let s = if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest
-            .get(..4)
-            .is_some_and(|h| h.eq_ignore_ascii_case(r"UNC\"))
-        {
-            return Err("a network UNC path".into());
-        }
-        rest
-    } else {
-        s.as_str()
-    };
-    if s.starts_with(r"\\") {
-        return Err("not a plain local path".into());
+    if s.starts_with(r"\\.\") {
+        return Err("a Windows device path".into());
     }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if let Some(unc_rest) = rest
+            .get(..4)
+            .filter(|h| h.eq_ignore_ascii_case(r"UNC\"))
+            .map(|_| &rest[4..])
+        {
+            return normalize_unc_rest(unc_rest);
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return normalize_drive_lexical(rest);
+        }
+        return Err("a Windows NT or device path".into());
+    }
+    if let Some(unc_rest) = s.strip_prefix(r"\\") {
+        return normalize_unc_rest(unc_rest);
+    }
+    normalize_drive_lexical(&s)
+}
+
+fn normalize_drive_lexical(s: &str) -> Result<String, String> {
     let bytes = s.as_bytes();
     if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
-        return Err("not a plain local path".into());
+        return Err("not a plain drive or UNC path".into());
     }
     let drive = (bytes[0] as char).to_ascii_uppercase();
     let mut parts: Vec<String> = Vec::new();
@@ -158,17 +273,7 @@ fn normalize_lexical(path: &str) -> Result<String, String> {
         if raw_seg.is_empty() || raw_seg == "." {
             continue;
         }
-        if raw_seg == ".." {
-            return Err("not a plain local path".into());
-        }
-        if raw_seg.contains([':', '*', '?', '"', '<', '>', '|']) {
-            return Err("not a plain local path".into());
-        }
-        let cleaned = raw_seg.trim_end_matches(['.', ' ']);
-        if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
-            return Err("not a plain local path".into());
-        }
-        parts.push(cleaned.to_string());
+        parts.push(validate_path_segment(raw_seg)?);
     }
     if parts.is_empty() {
         Ok(format!("{drive}:\\"))
@@ -177,9 +282,17 @@ fn normalize_lexical(path: &str) -> Result<String, String> {
     }
 }
 
-/// Resolves the final DOS path via Win32 `GetFinalPathNameByHandleW`.
-/// Returns `None` if the path does not exist or cannot be opened.
-fn final_dos_path(path: &str, open_reparse_point: bool) -> Option<String> {
+fn normalize_lexical(path: &str) -> Result<String, String> {
+    let norm = normalize_target_lexical(path)?;
+    if norm.starts_with(r"\\") {
+        return Err("a network UNC path".into());
+    }
+    Ok(norm)
+}
+
+/// Resolves a final handle path via `GetFinalPathNameByHandleW` using `flags`
+/// (`VOLUME_NAME_DOS` or `VOLUME_NAME_NT`).
+fn final_handle_path(path: &str, open_reparse_point: bool, vol_flags: u32) -> Option<String> {
     let w = crate::ntdir::wide_path(path);
     let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
     if open_reparse_point {
@@ -201,9 +314,9 @@ fn final_dos_path(path: &str, open_reparse_point: bool) -> Option<String> {
     }
     let mut buf = vec![0u16; 512];
     let out = loop {
-        let n = unsafe {
-            GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_DOS)
-        } as usize;
+        let n =
+            unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, vol_flags) }
+                as usize;
         if n == 0 {
             break None;
         }
@@ -216,6 +329,125 @@ fn final_dos_path(path: &str, open_reparse_point: bool) -> Option<String> {
     out
 }
 
+/// Resolves the final DOS path via Win32 `GetFinalPathNameByHandleW`.
+/// Returns `None` if the path does not exist or cannot be opened.
+fn final_dos_path(path: &str, open_reparse_point: bool) -> Option<String> {
+    final_handle_path(path, open_reparse_point, VOLUME_NAME_DOS)
+}
+
+/// Resolves the final NT device path via `GetFinalPathNameByHandleW`.
+/// Tries `VOLUME_NAME_NT` (`FILE_NAME_NORMALIZED`) first to expand 8.3 short
+/// names, and falls back to `VOLUME_NAME_NT | FILE_NAME_OPENED` for SMB/VDI
+/// redirectors that reject `FileNormalizedNameInformation`.
+/// Returns `(nt_path, normalized)`.
+fn final_nt_path_with_mode(path: &str, open_reparse_point: bool) -> Option<(String, bool)> {
+    if let Some(nt) = final_handle_path(path, open_reparse_point, VOLUME_NAME_NT) {
+        return Some((nt, true));
+    }
+    final_handle_path(path, open_reparse_point, VOLUME_NAME_NT | FILE_NAME_OPENED)
+        .map(|nt| (nt, false))
+}
+
+fn is_local_nt_device(nt: &str) -> bool {
+    let lower = nt.to_ascii_lowercase();
+    lower.starts_with(r"\device\harddisk")
+        || lower.starts_with(r"\device\cdrom")
+        || lower.starts_with(r"\device\floppy")
+        || lower.starts_with(r"\device\ramdisk")
+        || lower.starts_with(r"\device\vhd")
+        || lower.starts_with(r"\device\mountpointmanager")
+        || lower.starts_with(r"\device\imdisk")
+}
+
+/// Extracts `\\server\share\...` from NT network redirector paths such as
+/// `\Device\Mup\server\share\foo`, `\Device\Mup\;LanmanRedirector\;U:0001\server\share\foo`,
+/// or `\Device\LanmanRedirector\;U:0001\server\share\foo`.
+fn nt_network_path_to_unc(nt: &str) -> Option<String> {
+    let rest = if nt.len() >= 12 && nt[..12].eq_ignore_ascii_case(r"\Device\Mup\") {
+        &nt[12..]
+    } else if nt.len() >= 25 && nt[..25].eq_ignore_ascii_case(r"\Device\LanmanRedirector\") {
+        &nt[25..]
+    } else {
+        return None;
+    };
+    let mut parts = rest.split('\\').peekable();
+    while let Some(&seg) = parts.peek() {
+        if seg.is_empty() || seg.starts_with(';') {
+            parts.next();
+        } else {
+            break;
+        }
+    }
+    let tail: Vec<&str> = parts.filter(|s| !s.is_empty()).collect();
+    if tail.len() < 2 {
+        return None;
+    }
+    Some(format!(r"\\{}", tail.join("\\")))
+}
+
+/// True when `norm` is a UNC path or resides on a mapped network drive (`DRIVE_REMOTE`).
+pub fn is_network_path(norm: &str) -> bool {
+    norm.starts_with(r"\\") || drive_kind_for_path(norm) == Some(DriveKind::Network)
+}
+
+fn is_fixed_local_nt_device(nt: &str) -> bool {
+    let lower = nt.to_ascii_lowercase();
+    lower.starts_with(r"\device\harddisk") || lower.starts_with(r"\device\vhd")
+}
+
+/// True when Windows provides a Recycle Bin for `path` (local `DRIVE_FIXED`
+/// volumes whose canonical target is not redirected to a network or removable volume).
+///
+/// Network paths (`\\server\share` and mapped `DRIVE_REMOTE` drives) short-circuit
+/// immediately without opening remote SMB handles so UI status polling, plan
+/// display, and suggestion rules never stall on offline shares or trigger outbound
+/// SMB connections. Cross-volume symlinks from a network share back onto a local
+/// fixed disk are separately rejected by [`delete_permanent`] and [`protected_reason`].
+pub fn supports_recycle_bin(path: &str) -> bool {
+    let Ok(lex) = normalize_target_path(path) else {
+        return false;
+    };
+    if lex.starts_with(r"\\") || drive_kind_for_path(&lex) == Some(DriveKind::Network) {
+        return false;
+    }
+    // Resolve intermediate ancestor symlinks/junctions while stopping at a leaf
+    // link (removing a leaf link only deletes the link itself on its parent volume).
+    if let Some(raw_final) = final_dos_path(&lex, true) {
+        let Ok(canon) = normalize_target_path(&raw_final) else {
+            return false;
+        };
+        if canon.starts_with(r"\\") {
+            return false;
+        }
+        return volume_kind_for_path(&canon) == Some(DriveKind::Fixed);
+    }
+    // When VOLUME_NAME_DOS fails on an existing local path (e.g. local junction
+    // pointing to a VDI redirector), inspect the kernel NT device.
+    if std::fs::symlink_metadata(extended_path(&lex)).is_ok() {
+        if let Some((nt, _)) = final_nt_path_with_mode(&lex, true) {
+            return is_fixed_local_nt_device(&nt);
+        }
+    }
+    volume_kind_for_path(&lex) == Some(DriveKind::Fixed)
+}
+
+/// Checks whether an existing network path's handle resolves back onto a local
+/// fixed volume (for example a cross-volume symlink `U:\link\sub` -> `C:\Work\sub`).
+fn resolves_to_fixed_local_volume(lex: &str) -> bool {
+    if let Some(raw_final) = final_dos_path(lex, true) {
+        if let Ok(canon) = normalize_target_path(&raw_final) {
+            if !canon.starts_with(r"\\") && volume_kind_for_path(&canon) == Some(DriveKind::Fixed) {
+                return true;
+            }
+        }
+    } else if let Some((nt, _)) = final_nt_path_with_mode(lex, true) {
+        if is_fixed_local_nt_device(&nt) {
+            return true;
+        }
+    }
+    false
+}
+
 fn env_or(key: &str, fallback: &str) -> String {
     match std::env::var(key) {
         Ok(v) if !v.trim().is_empty() => v.trim().trim_end_matches('\\').to_string(),
@@ -225,6 +457,27 @@ fn env_or(key: &str, fallback: &str) -> String {
 
 fn check_protected_normalized(p: &str) -> Option<String> {
     let p = p.trim_end_matches('\\');
+    if let Some(unc_rest) = p.strip_prefix(r"\\") {
+        let mut segs = unc_rest.split('\\');
+        let _server = segs.next();
+        let share = segs.next().unwrap_or("");
+        if share.is_empty() {
+            return Some("a network share root".into());
+        }
+        if is_windows_admin_share(share) {
+            return Some("a Windows administrative share".into());
+        }
+        let Some(first_sub) = segs.next() else {
+            return Some("a network share root".into());
+        };
+        if first_sub.eq_ignore_ascii_case("$recycle.bin")
+            || first_sub.eq_ignore_ascii_case("system volume information")
+        {
+            return Some("a protected volume metadata folder".into());
+        }
+        return check_protected_profile_roots(p);
+    }
+
     if p.len() <= 3 {
         return Some("a drive root".into());
     }
@@ -335,9 +588,22 @@ fn check_protected_normalized(p: &str) -> Option<String> {
         }
     }
 
+    if eq_ci(p, &format!(r"{drive}\ProgramData")) {
+        return Some("a top-level user or system folder".into());
+    }
+    check_protected_profile_roots(p)
+}
+
+fn check_protected_profile_roots_with(p: &str, roots: &[String]) -> Option<String> {
+    if roots.iter().any(|r| !r.is_empty() && eq_ci(p, r)) {
+        return Some("a top-level user or system folder".into());
+    }
+    None
+}
+
+fn check_protected_profile_roots(p: &str) -> Option<String> {
     let profile = env_or("USERPROFILE", "");
-    let keep_roots = [
-        format!(r"{drive}\ProgramData"),
+    let base_roots = [
         profile.clone(),
         env_or("LOCALAPPDATA", ""),
         env_or("APPDATA", ""),
@@ -382,10 +648,174 @@ fn check_protected_normalized(p: &str) -> Option<String> {
             String::new()
         },
     ];
-    if keep_roots.iter().any(|r| !r.is_empty() && eq_ci(p, r)) {
-        return Some("a top-level user or system folder".into());
+    let mut keep_roots: Vec<String> = Vec::with_capacity(base_roots.len() * 2);
+    for r in base_roots {
+        if r.is_empty() {
+            continue;
+        }
+        if let Some(unc) = mapped_network_unc(&r) {
+            keep_roots.push(unc);
+        }
+        keep_roots.push(r);
     }
-    None
+    check_protected_profile_roots_with(p, &keep_roots)
+}
+
+/// Checks every ancestor of `lex` strictly between the drive/share root and
+/// the leaf to ensure none is a symlink or junction when DOS canonicalization
+/// is unavailable on a VDI / SMB redirector.
+fn has_unverified_ancestor_link(lex: &str) -> Result<bool, ()> {
+    let mut ancestors: Vec<String> = Vec::new();
+    let mut cur = lex.trim_end_matches('\\');
+    let root_end = if let Some(unc) = cur.strip_prefix(r"\\") {
+        let mut slash_iter = unc.match_indices('\\');
+        match (slash_iter.next(), slash_iter.next()) {
+            (Some(_), Some((idx, _))) => 2 + idx,
+            _ => return Ok(false),
+        }
+    } else if cur.len() >= 3 && cur.as_bytes()[1] == b':' && cur.as_bytes()[2] == b'\\' {
+        2
+    } else {
+        return Err(());
+    };
+    while let Some(pos) = cur.rfind('\\') {
+        if pos <= root_end {
+            break;
+        }
+        cur = &cur[..pos];
+        ancestors.push(cur.to_string());
+    }
+    for anc in ancestors {
+        let meta = std::fs::symlink_metadata(extended_path(&anc)).map_err(|_| ())?;
+        if is_link_or_junction(&meta) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Resolves a mapped network drive path (`U:\sub\file`) to its remote UNC
+/// equivalent (`\\server\share\sub\file`) via `WNetGetConnectionW`, failing
+/// closed if the mapped remote target itself is invalid or an admin share.
+pub(crate) fn mapped_network_unc_checked(lex: &str) -> Result<Option<String>, String> {
+    let b = lex.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+        return Ok(None);
+    }
+    let letter = (b[0] as char).to_ascii_uppercase();
+    let Some(remote) = remote_connection_for_drive(letter) else {
+        return Ok(None);
+    };
+    let rel = lex[3..].trim_start_matches('\\');
+    let combined = if rel.is_empty() {
+        remote
+    } else {
+        format!("{remote}\\{rel}")
+    };
+    normalize_target_lexical(&combined).map(Some)
+}
+
+/// Best-effort variant for policy-rule expansion (`U:\Finance` -> `\\server\share\Finance`).
+pub(crate) fn mapped_network_unc(lex: &str) -> Option<String> {
+    mapped_network_unc_checked(lex).ok().flatten()
+}
+
+pub(crate) struct NetworkCanonical {
+    pub extra_uncs: Vec<String>,
+    pub nt_unc: Option<String>,
+    pub normalized: bool,
+}
+
+fn contains_short_name_tilde(p: &str) -> bool {
+    p.split('\\').any(|seg| seg.contains('~'))
+}
+
+fn verify_network_canonical_with_nt(
+    lex: &str,
+    nt_res: Option<(String, bool)>,
+    mapped_res: Result<Option<String>, String>,
+    ancestor_link: Result<bool, ()>,
+) -> Result<NetworkCanonical, String> {
+    let Some((nt, normalized)) = nt_res else {
+        return Err("a path whose canonical target could not be verified".into());
+    };
+    if is_local_nt_device(&nt) {
+        return Err("a path whose canonical target could not be verified".into());
+    }
+    let mut extra_uncs = Vec::new();
+    let nt_unc = if let Some(unc) = nt_network_path_to_unc(&nt) {
+        let norm = normalize_target_lexical(&unc)?;
+        if !normalized && (contains_short_name_tilde(&norm) || contains_short_name_tilde(lex)) {
+            return Err("a path with an unexpanded 8.3 short name whose canonical target could not be verified".into());
+        }
+        extra_uncs.push(norm.clone());
+        Some(norm)
+    } else {
+        if contains_short_name_tilde(lex) || (!normalized && contains_short_name_tilde(&nt)) {
+            return Err(
+                "a path with an unexpanded 8.3 short name whose canonical target could not be verified"
+                    .into(),
+            );
+        }
+        None
+    };
+    match ancestor_link {
+        Ok(false) => {}
+        Ok(true) => return Err("a path through an unverified link or junction".into()),
+        Err(()) => return Err("a path whose canonical target could not be verified".into()),
+    }
+    if let Some(unc) = mapped_res? {
+        extra_uncs.push(unc);
+    }
+    Ok(NetworkCanonical {
+        extra_uncs,
+        nt_unc,
+        normalized,
+    })
+}
+
+/// Shared VDI / SMB / DFS redirector fallback when `GetFinalPathNameByHandleW`
+/// with `VOLUME_NAME_DOS` fails on an existing network path.
+///
+/// Fails closed unless the kernel confirms the handle via `VOLUME_NAME_NT`
+/// (with `FILE_NAME_OPENED` fallback) and confirms it is NOT a local disk
+/// device, rejects unexpanded 8.3 short-name aliases when `FILE_NAME_NORMALIZED`
+/// was unavailable, verifies no ancestor is an unverified link/junction, and
+/// returns any normalized UNC paths (from `VOLUME_NAME_NT` or `WNetGetConnectionW`)
+/// that callers must also evaluate against OS guards and user policy.
+pub(crate) fn verify_network_canonical_fallback(lex: &str) -> Result<NetworkCanonical, String> {
+    verify_network_canonical_with_nt(
+        lex,
+        final_nt_path_with_mode(lex, true),
+        mapped_network_unc_checked(lex),
+        has_unverified_ancestor_link(lex),
+    )
+}
+
+fn verify_network_target_with_nt(nt_res: Option<(String, bool)>) -> Result<Option<String>, String> {
+    let Some((nt, normalized)) = nt_res else {
+        return Ok(None);
+    };
+    if is_local_nt_device(&nt) {
+        return Err("a link whose local target could not be verified".into());
+    }
+    if let Some(unc) = nt_network_path_to_unc(&nt) {
+        let norm = normalize_target_lexical(&unc)?;
+        if !normalized && contains_short_name_tilde(&norm) {
+            return Err("a link target with an unexpanded 8.3 short name whose canonical target could not be verified".into());
+        }
+        return Ok(Some(norm));
+    }
+    if !normalized && contains_short_name_tilde(&nt) {
+        return Err("a link target with an unexpanded 8.3 short name whose canonical target could not be verified".into());
+    }
+    Ok(None)
+}
+
+/// Fallback leaf-symlink target verification on VDI/SMB paths where
+/// `VOLUME_NAME_DOS` returns `None` for `open_reparse_point = false`.
+pub(crate) fn verify_network_target_fallback(lex: &str) -> Result<Option<String>, String> {
+    verify_network_target_with_nt(final_nt_path_with_mode(lex, false))
 }
 
 /// Returns why `path` must not be removed, or `None` when it may be.
@@ -393,19 +823,36 @@ fn check_protected_normalized(p: &str) -> Option<String> {
 /// Validates the normalized lexical path, the reparse-point handle path (which
 /// expands 8.3 names and ancestor junctions), and the resolved final target
 /// path (which catches leaf junctions, symlinks, and `subst` drives).
+///
+/// On mapped network drives (`DRIVE_REMOTE`, e.g. VDI home shares) and UNC
+/// paths where SMB/DFS/VDI redirectors do not support `VOLUME_NAME_DOS`,
+/// verifies safety via `VOLUME_NAME_NT`, ancestor non-symlink checks, and
+/// `WNetGetConnectionW` instead of failing falsely.
 pub fn protected_reason(path: &str) -> Option<String> {
-    let lex = match normalize_lexical(path) {
+    let lex = match normalize_target_lexical(path) {
         Ok(v) => v,
         Err(why) => return Some(why),
     };
     if let Some(why) = check_protected_normalized(&lex) {
         return Some(why);
     }
-    let ext = format!(r"\\?\{lex}");
+    let network = is_network_path(&lex);
+    if network {
+        match mapped_network_unc_checked(&lex) {
+            Ok(Some(unc)) => {
+                if let Some(why) = check_protected_normalized(&unc) {
+                    return Some(why);
+                }
+            }
+            Ok(None) => {}
+            Err(why) => return Some(why),
+        }
+    }
+    let ext = extended_path(&lex);
     let exists = std::fs::symlink_metadata(&ext).is_ok();
     match final_dos_path(&lex, true) {
         Some(raw_final) => {
-            let norm = match normalize_lexical(&raw_final) {
+            let norm = match normalize_target_lexical(&raw_final) {
                 Ok(v) => v,
                 Err(why) => return Some(why),
             };
@@ -414,33 +861,67 @@ pub fn protected_reason(path: &str) -> Option<String> {
             }
         }
         None if exists => {
-            return Some("a path whose canonical target could not be verified".into());
+            if !network {
+                return Some("a path whose canonical target could not be verified".into());
+            }
+            match verify_network_canonical_fallback(&lex) {
+                Ok(verified) => {
+                    for unc in verified.extra_uncs {
+                        if let Some(why) = check_protected_normalized(&unc) {
+                            return Some(why);
+                        }
+                    }
+                }
+                Err(why) => return Some(why),
+            }
         }
         None => {}
     }
-    if let Some(target_final) = final_dos_path(&lex, false) {
-        let norm = match normalize_lexical(&target_final) {
-            Ok(v) => v,
-            Err(why) => return Some(why),
-        };
-        if let Some(why) = check_protected_normalized(&norm) {
-            return Some(why);
+    match final_dos_path(&lex, false) {
+        Some(target_final) => {
+            let norm = match normalize_target_lexical(&target_final) {
+                Ok(v) => v,
+                Err(why) => return Some(why),
+            };
+            if let Some(why) = check_protected_normalized(&norm) {
+                return Some(why);
+            }
         }
+        None if exists && network => match verify_network_target_fallback(&lex) {
+            Ok(Some(unc)) => {
+                if let Some(why) = check_protected_normalized(&unc) {
+                    return Some(why);
+                }
+            }
+            Ok(None) => {}
+            Err(why) => return Some(why),
+        },
+        None => {}
     }
     None
 }
 
-fn allocated_file_size(path: &Path, fallback: u64) -> u64 {
+fn allocated_file_size(
+    path: &Path,
+    fallback: u64,
+    attrs: u32,
+    fallback_zero_to_logical: bool,
+) -> u64 {
     let w = wide_os_extended(path.as_os_str());
     let mut high = 0u32;
     let low = unsafe { GetCompressedFileSizeW(w.as_ptr(), &mut high) };
     if low == INVALID_FILE_SIZE && std::io::Error::last_os_error().raw_os_error() != Some(0) {
         return fallback;
     }
-    ((high as u64) << 32) | (low as u64)
+    let alloc = ((high as u64) << 32) | (low as u64);
+    if alloc == 0 && fallback > 0 && fallback_zero_to_logical && (attrs & ATTR_SPARSE_FILE) == 0 {
+        fallback
+    } else {
+        alloc
+    }
 }
 
-fn tree_size(path: &Path) -> u64 {
+fn tree_size_inner(path: &Path, fallback_zero_to_logical: bool) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
@@ -452,15 +933,22 @@ fn tree_size(path: &Path) -> u64 {
         return 0;
     }
     if meta.is_file() {
-        return allocated_file_size(path, meta.len());
+        return allocated_file_size(path, meta.len(), attrs, fallback_zero_to_logical);
     }
     let mut total = 0u64;
     if let Ok(rd) = std::fs::read_dir(path) {
         for e in rd.flatten() {
-            total = total.saturating_add(tree_size(&e.path()));
+            total = total.saturating_add(tree_size_inner(&e.path(), fallback_zero_to_logical));
         }
     }
     total
+}
+
+fn tree_size(path: &Path) -> u64 {
+    let fallback_zero = path
+        .to_str()
+        .is_some_and(|s| drive_kind_for_path(s) != Some(DriveKind::Fixed));
+    tree_size_inner(path, fallback_zero)
 }
 
 struct ComObj(*mut std::ffi::c_void);
@@ -577,8 +1065,9 @@ fn recycle_via_file_operation(lex: &str) -> Result<(), i32> {
     }
 }
 
-/// Moves a file or folder to the Recycle Bin. Windows warns first if the item
-/// is too large for the bin and would be deleted outright.
+/// Moves a file or folder to the Recycle Bin. Only valid on local fixed drives
+/// (`supports_recycle_bin == true`); network and removable drives must use
+/// [`delete_permanent`] after explicit user confirmation.
 pub fn recycle(path: &str) -> Outcome {
     if let Some(why) = protected_reason(path) {
         return Outcome {
@@ -586,7 +1075,7 @@ pub fn recycle(path: &str) -> Outcome {
             ..Default::default()
         };
     }
-    let lex = match normalize_lexical(path) {
+    let lex = match normalize_target_lexical(path) {
         Ok(v) => v,
         Err(why) => {
             return Outcome {
@@ -595,7 +1084,15 @@ pub fn recycle(path: &str) -> Outcome {
             }
         }
     };
-    let ext = format!(r"\\?\{lex}");
+    if !supports_recycle_bin(&lex) {
+        return Outcome {
+            message: format!(
+                "refused: {lex} is on a network or removable drive with no Windows Recycle Bin; use permanent delete instead"
+            ),
+            ..Default::default()
+        };
+    }
+    let ext = extended_path(&lex);
     if std::fs::symlink_metadata(&ext).is_err() {
         return Outcome {
             message: format!("{lex} no longer exists"),
@@ -617,6 +1114,152 @@ pub fn recycle(path: &str) -> Outcome {
     }
 }
 
+fn remove_file_readonly_fallback(p: &Path, meta: &std::fs::Metadata) -> bool {
+    if std::fs::remove_file(p).is_ok() {
+        return true;
+    }
+    // Never mutate attributes on links; for normal read-only files (common in
+    // `.git/objects` on SMB shares), clear read-only once and retry.
+    if !is_link_or_junction(meta) && meta.permissions().readonly() {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        if std::fs::set_permissions(p, perms).is_ok() {
+            return std::fs::remove_file(p).is_ok();
+        }
+    }
+    false
+}
+
+fn remove_dir_readonly_fallback(p: &Path, meta: &std::fs::Metadata) -> bool {
+    if std::fs::remove_dir(p).is_ok() {
+        return true;
+    }
+    // Windows Explorer sets FILE_ATTRIBUTE_READONLY on customized folders
+    // (desktop.ini) and Go sets it on module cache directories, causing
+    // RemoveDirectoryW to fail unless cleared first. Never mutate links.
+    if !is_link_or_junction(meta) && meta.permissions().readonly() {
+        let mut perms = meta.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        if std::fs::set_permissions(p, perms).is_ok() {
+            return std::fs::remove_dir(p).is_ok();
+        }
+    }
+    false
+}
+
+/// Permanently deletes a file or folder without following symlinks or
+/// junctions. Strictly limited to network shares and removable drives that do
+/// not have a Windows Recycle Bin; local fixed drives are refused.
+pub fn delete_permanent(path: &str) -> Outcome {
+    if let Some(why) = protected_reason(path) {
+        return Outcome {
+            message: format!("refused: {path} is {why}"),
+            ..Default::default()
+        };
+    }
+    let lex = match normalize_target_lexical(path) {
+        Ok(v) => v,
+        Err(why) => {
+            return Outcome {
+                message: format!("refused: {path} is {why}"),
+                ..Default::default()
+            }
+        }
+    };
+    if supports_recycle_bin(&lex) || (is_network_path(&lex) && resolves_to_fixed_local_volume(&lex))
+    {
+        return Outcome {
+            message: format!(
+                "refused: {lex} is on a local fixed drive with a Recycle Bin; use recycle instead"
+            ),
+            ..Default::default()
+        };
+    }
+    delete_permanent_at_lex(&lex)
+}
+
+fn delete_permanent_at_lex(lex: &str) -> Outcome {
+    let ext = extended_path(lex);
+    let p = Path::new(&ext);
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return Outcome {
+            message: format!("{lex} no longer exists"),
+            ..Default::default()
+        };
+    };
+    let is_dir = meta.file_attributes() & ATTR_DIRECTORY != 0;
+    if is_link_or_junction(&meta) {
+        let removed = if is_dir {
+            std::fs::remove_dir(p).is_ok()
+        } else {
+            std::fs::remove_file(p).is_ok()
+        };
+        return if removed {
+            Outcome {
+                ok: true,
+                freed: 0,
+                skipped: 0,
+                message: format!("permanently removed link {lex}"),
+            }
+        } else {
+            Outcome {
+                message: format!("could not remove link {lex}"),
+                ..Default::default()
+            }
+        };
+    }
+
+    let before = tree_size(p);
+    if !is_dir {
+        if remove_file_readonly_fallback(p, &meta) {
+            return Outcome {
+                ok: true,
+                freed: before,
+                skipped: 0,
+                message: format!("permanently deleted {lex}"),
+            };
+        }
+        return Outcome {
+            message: format!("could not permanently delete {lex}; it may be in use or read-only"),
+            ..Default::default()
+        };
+    }
+
+    let mut skipped = 0u64;
+    let gone = remove_dir_best_effort(p, &mut skipped);
+    let after = if gone { 0 } else { tree_size(p) };
+    let freed = before.saturating_sub(after);
+    if gone {
+        Outcome {
+            ok: true,
+            freed,
+            skipped,
+            message: format!("permanently deleted {lex}"),
+        }
+    } else if freed > 0 {
+        Outcome {
+            ok: true,
+            freed,
+            skipped: skipped.max(1),
+            message: format!(
+                "permanently deleted most of {lex}; {} item(s) in use were skipped",
+                skipped.max(1)
+            ),
+        }
+    } else {
+        Outcome {
+            ok: false,
+            freed: 0,
+            skipped: skipped.max(1),
+            message: format!(
+                "could not permanently delete {lex}; items may be in use or access was denied"
+            ),
+        }
+    }
+}
+
 /// Deletes everything inside `path` and keeps the folder. Items that are in
 /// use or locked are skipped and counted. Never follows junctions or symlinks.
 pub fn clear_contents(path: &str) -> Outcome {
@@ -626,7 +1269,7 @@ pub fn clear_contents(path: &str) -> Outcome {
             ..Default::default()
         };
     }
-    let lex = match normalize_lexical(path) {
+    let lex = match normalize_target_lexical(path) {
         Ok(v) => v,
         Err(why) => {
             return Outcome {
@@ -635,7 +1278,7 @@ pub fn clear_contents(path: &str) -> Outcome {
             }
         }
     };
-    let ext = format!(r"\\?\{lex}");
+    let ext = extended_path(&lex);
     let Ok(root_meta) = std::fs::symlink_metadata(&ext) else {
         return Outcome {
             message: format!("could not open {lex}"),
@@ -659,6 +1302,7 @@ pub fn clear_contents(path: &str) -> Outcome {
     for e in rd.flatten() {
         let p = e.path();
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            skipped += 1;
             continue;
         };
         let attrs = meta.file_attributes();
@@ -675,16 +1319,20 @@ pub fn clear_contents(path: &str) -> Outcome {
             continue;
         }
         let size = tree_size(&p);
+        let before_skipped = skipped;
         let res = if is_dir {
             remove_dir_best_effort(&p, &mut skipped)
         } else {
-            std::fs::remove_file(&p).is_ok()
+            remove_file_readonly_fallback(&p, &meta)
         };
         if res {
             freed = freed.saturating_add(size);
         } else if !is_dir {
             skipped += 1;
         } else {
+            if skipped == before_skipped {
+                skipped += 1;
+            }
             freed = freed.saturating_add(size.saturating_sub(tree_size(&p)));
         }
     }
@@ -714,31 +1362,40 @@ fn remove_dir_best_effort(p: &Path, skipped: &mut u64) -> bool {
             std::fs::remove_file(p).is_ok()
         };
     }
-    if let Ok(rd) = std::fs::read_dir(p) {
-        for e in rd.flatten() {
-            let c = e.path();
-            let Ok(cm) = std::fs::symlink_metadata(&c) else {
-                continue;
-            };
-            let cattrs = cm.file_attributes();
-            let c_dir = cattrs & ATTR_DIRECTORY != 0;
-            if is_link_or_junction(&cm) {
-                let ok = if c_dir {
-                    std::fs::remove_dir(&c).is_ok()
-                } else {
-                    std::fs::remove_file(&c).is_ok()
+    match std::fs::read_dir(p) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let c = e.path();
+                let Ok(cm) = std::fs::symlink_metadata(&c) else {
+                    *skipped += 1;
+                    continue;
                 };
-                if !ok {
+                let cattrs = cm.file_attributes();
+                let c_dir = cattrs & ATTR_DIRECTORY != 0;
+                if is_link_or_junction(&cm) {
+                    let ok = if c_dir {
+                        std::fs::remove_dir(&c).is_ok()
+                    } else {
+                        std::fs::remove_file(&c).is_ok()
+                    };
+                    if !ok {
+                        *skipped += 1;
+                    }
+                } else if c_dir {
+                    let before = *skipped;
+                    if !remove_dir_best_effort(&c, skipped) && *skipped == before {
+                        *skipped += 1;
+                    }
+                } else if !remove_file_readonly_fallback(&c, &cm) {
                     *skipped += 1;
                 }
-            } else if c_dir {
-                remove_dir_best_effort(&c, skipped);
-            } else if std::fs::remove_file(&c).is_err() {
-                *skipped += 1;
             }
         }
+        Err(_) => {
+            *skipped += 1;
+        }
     }
-    std::fs::remove_dir(p).is_ok()
+    remove_dir_readonly_fallback(p, &meta)
 }
 
 /// Bytes and item count in the Recycle Bin across all drives.
@@ -981,7 +1638,7 @@ pub fn uninstall_store_package(package_full_name: &str) -> Outcome {
 
 /// Opens Explorer with the item selected via Win32 shell API (no command-line interpolation).
 pub fn reveal(path: &str) -> Outcome {
-    let lex = match normalize_lexical(path) {
+    let lex = match normalize_target_lexical(path) {
         Ok(v) => v,
         Err(why) => {
             return Outcome {
@@ -990,7 +1647,7 @@ pub fn reveal(path: &str) -> Outcome {
             }
         }
     };
-    if std::fs::symlink_metadata(&lex).is_err() {
+    if std::fs::symlink_metadata(extended_path(&lex)).is_err() {
         return Outcome {
             message: format!("{lex} no longer exists"),
             ..Default::default()
@@ -1475,5 +2132,239 @@ mod tests {
 
         drop(_guard);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalizes_unc_protects_share_roots_and_parses_nt_network_paths() {
+        assert_eq!(
+            normalize_target_path(r"\\fileserver\home\docs\").unwrap(),
+            r"\\fileserver\home\docs"
+        );
+        assert_eq!(
+            normalize_target_path(r"\\?\UNC\fileserver\home\docs").unwrap(),
+            r"\\fileserver\home\docs"
+        );
+        assert_eq!(
+            extended_path(r"\\fileserver\home\docs"),
+            r"\\?\UNC\fileserver\home\docs"
+        );
+        assert_eq!(
+            extended_path(r"\\fileserver\home"),
+            r"\\?\UNC\fileserver\home\"
+        );
+        assert!(normalize_target_path(r"\\fileserver").is_err());
+        assert!(normalize_target_path(r"\\.\PhysicalDrive0").is_err());
+        assert!(normalize_target_path(r"\\?\GLOBALROOT\Device").is_err());
+        assert!(normalize_target_path(r"\\fileserver\IPC$\pipe").is_err());
+        assert!(normalize_target_path(r"\\127.0.0.1\C$\Windows\System32").is_err());
+        assert!(normalize_target_path(r"\\fileserver\D$\Program Files").is_err());
+        assert!(normalize_target_path(r"\\127.0.0.1\ADMIN$\System32").is_err());
+        assert!(normalize_target_path(r"\\fileserver\home\..\other").is_err());
+        // Multi-character hidden user shares (e.g. `users$`, `home$`) remain allowed.
+        assert_eq!(
+            normalize_target_path(r"\\fileserver\users$\alice\cache").unwrap(),
+            r"\\fileserver\users$\alice\cache"
+        );
+
+        assert!(protected_reason(r"\\fileserver\home").is_some());
+        assert!(protected_reason(r"\\fileserver\ADMIN$\System32").is_some());
+        assert!(protected_reason(r"\\127.0.0.1\C$\Windows\System32").is_some());
+        assert!(protected_reason(r"\\localhost\C$\Users\Alice\Documents").is_some());
+        assert!(protected_reason(r"\\fileserver\home\$Recycle.Bin").is_some());
+        assert!(protected_reason(r"\\fileserver\home\old-build\target").is_none());
+        assert!(protected_reason(r"\\fileserver\users$\alice\cache").is_none());
+
+        assert!(!supports_recycle_bin(r"\\fileserver\home\old.iso"));
+        assert!(supports_recycle_bin(r"C:\Temp\old.iso"));
+
+        assert_eq!(
+            nt_network_path_to_unc(r"\Device\Mup\fileserver\home\docs"),
+            Some(r"\\fileserver\home\docs".into())
+        );
+        assert_eq!(
+            nt_network_path_to_unc(
+                r"\Device\Mup\;LanmanRedirector\;U:0000000000012345\fileserver\home\docs"
+            ),
+            Some(r"\\fileserver\home\docs".into())
+        );
+        assert_eq!(
+            nt_network_path_to_unc(r"\Device\LanmanRedirector\;Z:00000001\nas\share\a"),
+            Some(r"\\nas\share\a".into())
+        );
+        assert!(is_local_nt_device(r"\Device\HarddiskVolume3\Windows"));
+        assert!(is_local_nt_device(r"\Device\MountPointManager"));
+        assert!(!is_local_nt_device(r"\Device\Mup\fileserver\home"));
+    }
+
+    #[test]
+    fn verify_network_canonical_fails_closed_on_missing_nt_local_device_admin_share_and_links() {
+        // Missing NT path must fail closed (never silently succeed).
+        assert!(
+            verify_network_canonical_with_nt(r"U:\work\tmp", None, Ok(None), Ok(false)).is_err()
+        );
+        // Local NT disk device behind a fake network path must fail closed.
+        assert!(verify_network_canonical_with_nt(
+            r"U:\work\tmp",
+            Some((r"\Device\HarddiskVolume3\Windows\System32".into(), true)),
+            Ok(None),
+            Ok(false)
+        )
+        .is_err());
+        // NT path pointing to an admin drive share must fail closed.
+        assert!(verify_network_canonical_with_nt(
+            r"U:\Windows",
+            Some((r"\Device\Mup\localhost\C$\Windows".into(), true)),
+            Ok(None),
+            Ok(false)
+        )
+        .is_err());
+        // Ancestor symlink/junction must fail closed.
+        assert!(verify_network_canonical_with_nt(
+            r"U:\link\sub",
+            Some((r"\Device\Mup\vdi-fs01\home\link\sub".into(), true)),
+            Ok(None),
+            Ok(true)
+        )
+        .is_err());
+        // Unexpanded 8.3 short names on FILE_NAME_OPENED fallback must fail closed
+        // for both direct canonical fallback and leaf-symlink target fallback.
+        assert!(verify_network_canonical_with_nt(
+            r"U:\CONFID~1\secret.txt",
+            Some((
+                r"\Device\Mup\vdi-fs01\home\CONFID~1\secret.txt".into(),
+                false
+            )),
+            Ok(None),
+            Ok(false)
+        )
+        .is_err());
+        assert!(verify_network_canonical_with_nt(
+            r"U:\CONFID~1\secret.txt",
+            Some((r"\Device\hgfs\home\CONFID~1\secret.txt".into(), false)),
+            Ok(None),
+            Ok(false)
+        )
+        .is_err());
+        assert!(verify_network_target_with_nt(Some((
+            r"\Device\Mup\vdi-fs01\home\APPDAT~1\Roaming".into(),
+            false
+        )))
+        .is_err());
+        // Clean non-tilde path on FILE_NAME_OPENED fallback remains allowed.
+        assert!(verify_network_canonical_with_nt(
+            r"U:\work\cache",
+            Some((r"\Device\Mup\vdi-fs01\home\work\cache".into(), false)),
+            Ok(None),
+            Ok(false)
+        )
+        .is_ok());
+        // Valid VDI redirector path returns both NT-expanded UNC and WNet UNC.
+        let ok = verify_network_canonical_with_nt(
+            r"U:\work\target",
+            Some((
+                r"\Device\Mup\;LanmanRedirector\;U:0001\vdi-fs01\home\work\target".into(),
+                true,
+            )),
+            Ok(Some(r"\\vdi-fs01\home\work\target".into())),
+            Ok(false),
+        )
+        .unwrap();
+        assert!(ok.normalized);
+        assert_eq!(ok.nt_unc.as_deref(), Some(r"\\vdi-fs01\home\work\target"));
+        assert_eq!(ok.extra_uncs.len(), 2);
+
+        // Redirected VDI profile roots protect both drive-letter and UNC aliases.
+        let roots = vec![
+            r"U:\AppData\Roaming".into(),
+            r"\\vdi-fs01\home\AppData\Roaming".into(),
+        ];
+        assert!(
+            check_protected_profile_roots_with(r"\\vdi-fs01\home\AppData\Roaming", &roots)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn delete_permanent_refuses_fixed_drives_handles_readonly_dirs_links_and_partial_locks() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        assert!(!delete_permanent(r"C:\Windows\System32").ok);
+        assert!(!delete_permanent(r"\\fileserver\share").ok);
+        assert!(!delete_permanent(r"\\127.0.0.1\C$\Temp\file.tmp").ok);
+        assert!(!recycle(r"\\fileserver\share\file.tmp").ok);
+
+        let base = std::env::temp_dir().join(format!("sift-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ro_sub = base.join("custom_ro_dir");
+        std::fs::create_dir_all(&ro_sub).unwrap();
+        let ro_file = ro_sub.join("readonly.bin");
+        std::fs::write(&ro_file, vec![7u8; 4096]).unwrap();
+        let mut fperms = std::fs::metadata(&ro_file).unwrap().permissions();
+        fperms.set_readonly(true);
+        std::fs::set_permissions(&ro_file, fperms).unwrap();
+        let mut dperms = std::fs::metadata(&ro_sub).unwrap().permissions();
+        dperms.set_readonly(true);
+        std::fs::set_permissions(&ro_sub, dperms).unwrap();
+
+        // Public delete_permanent MUST refuse local fixed drives (Recycle Bin required).
+        let refused = delete_permanent(base.to_str().unwrap());
+        assert!(!refused.ok, "expected local fixed drive refusal");
+        assert!(refused.message.contains("Recycle Bin"));
+        assert!(base.exists());
+
+        // Internal removal removes both readonly files AND readonly directories cleanly.
+        let lex = normalize_target_lexical(base.to_str().unwrap()).unwrap();
+        let out = delete_permanent_at_lex(&lex);
+        assert!(out.ok, "{}", out.message);
+        assert_eq!(out.skipped, 0);
+        assert!(out.freed >= 4096);
+        assert!(!base.exists());
+
+        // Leaf directory junction removal removes ONLY the junction, leaving target files intact.
+        let jbase = std::env::temp_dir().join(format!("sift-perm-junc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&jbase);
+        let target = jbase.join("target");
+        let link = jbase.join("link");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"must survive").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link.to_str().unwrap(),
+                target.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let link_lex = normalize_target_lexical(link.to_str().unwrap()).unwrap();
+        let link_out = delete_permanent_at_lex(&link_lex);
+        assert!(link_out.ok, "{}", link_out.message);
+        assert!(!link.exists());
+        assert!(target.join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&jbase);
+
+        // Partial delete with a locked file reports ok=true, freed>0, skipped>=1, folder intact.
+        let pbase = std::env::temp_dir().join(format!("sift-perm-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pbase);
+        std::fs::create_dir_all(&pbase).unwrap();
+        std::fs::write(pbase.join("removable.bin"), vec![1u8; 8192]).unwrap();
+        let locked = pbase.join("locked.bin");
+        std::fs::write(&locked, vec![2u8; 8192]).unwrap();
+        let _guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked)
+            .unwrap();
+        let plex = normalize_target_lexical(pbase.to_str().unwrap()).unwrap();
+        let pout = delete_permanent_at_lex(&plex);
+        assert!(pout.ok, "{}", pout.message);
+        assert!(pout.freed >= 8192);
+        assert!(pout.skipped >= 1);
+        assert!(pbase.exists());
+        drop(_guard);
+        let _ = std::fs::remove_dir_all(&pbase);
     }
 }

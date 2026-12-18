@@ -125,7 +125,7 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_drives",
-            "description": "List fixed local Windows drives with capacity, free space, label, and filesystem.",
+            "description": "List Windows drives (fixed local, mapped network, removable, and RAM drives) with kind, capacity, free space, remote UNC target, Recycle Bin support, and filesystem.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -147,11 +147,11 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "scan_path",
-            "description": "Read-only scan of a local drive or folder. Reuses the cached snapshot when use_cache is true and a cache exists.",
+            "description": "Read-only scan of a mounted Windows drive or folder (local fixed, mapped network such as U:\\ or Z:\\, or removable). Reuses the cached snapshot when use_cache is true and a cache exists.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "root": { "type": "string", "description": "Local drive or folder path (for example C:\\ or C:\\Users\\name\\Downloads)." },
+                    "root": { "type": "string", "description": "Mounted drive or folder path (for example C:\\, U:\\, or Z:\\Projects)." },
                     "use_cache": { "type": "boolean", "description": "Reuse cached snapshot if available (default true)." },
                     "save_cache": { "type": "boolean", "description": "Persist a fresh scan to the local snapshot cache (default false)." }
                 },
@@ -277,11 +277,11 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "check_path_safety",
-            "description": "Verify whether a local path is blocked by OS protected-path guards or the user's Never-Touch Policy before proposing it in a cleanup plan.",
+            "description": "Verify whether a Windows path (local, mapped network, or removable) is blocked by OS protected-path guards or the user's Never-Touch Policy before proposing it in a cleanup plan.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Local Windows path to verify." }
+                    "path": { "type": "string", "description": "Windows path to verify." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -290,11 +290,11 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "inspect_path_forensics",
-            "description": "Deep read-only Windows forensic inspection: Restart Manager active file locks, NTFS hard links, WOF/NTFS compression, OneDrive cloud status, PE owner metadata, and safety policy verdict.",
+            "description": "Deep read-only Windows forensic inspection: Restart Manager active file locks, NTFS hard links, WOF/NTFS compression, OneDrive cloud status, PE owner metadata, Recycle Bin support, and safety policy verdict.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Local Windows file or directory path to inspect." }
+                    "path": { "type": "string", "description": "Windows file or directory path to inspect." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -303,11 +303,11 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "inspect_repo_safety",
-            "description": "Check if a local folder is inside or contains a Git repository with uncommitted, untracked, or unpushed work, and whether it is a rebuildable build artifact with a manifest and rebuild command.",
+            "description": "Check if a folder is inside or contains a Git repository with uncommitted, untracked, or unpushed work, and whether it is a rebuildable build artifact with a manifest and rebuild command.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Local folder or file path to inspect." }
+                    "path": { "type": "string", "description": "Folder or file path to inspect." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -368,7 +368,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "disk_health_report",
-            "description": "Return a composite storage health briefing covering fixed drives, low-space warnings, safe reclaimable totals, file breakdown, top orphaned AppData candidates, VHDX totals, growth runway, pending plans, and active policy.",
+            "description": "Return a composite storage health briefing covering mounted drives (fixed, mapped network, removable, and RAM), low-space warnings, safe reclaimable totals, file breakdown, top orphaned AppData candidates, VHDX totals, growth runway, pending plans, and active policy.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -412,7 +412,7 @@ pub fn tool_definitions() -> Value {
                                 "reason": { "type": "string" },
                                 "action": {
                                     "type": "object",
-                                    "description": "One of {kind:'recycle',path}, {kind:'clear_contents',path}, {kind:'compress_lzx',path}, {kind:'empty_recycle_bin'}, or {kind:'uninstall',app_id,app_name}."
+                                    "description": "One of {kind:'recycle',path}, {kind:'delete_permanent',path}, {kind:'clear_contents',path}, {kind:'compress_lzx',path}, {kind:'empty_recycle_bin'}, or {kind:'uninstall',app_id,app_name}. Network/removable targets are clamped to delete_permanent with review risk; fixed drives always use recycle."
                                 }
                             },
                             "required": ["title", "reason", "action"],
@@ -587,8 +587,8 @@ pub fn resource_definitions() -> Value {
         },
         {
             "uri": "sift://drives",
-            "name": "Fixed Drives",
-            "description": "Live capacity, free space, labels, and filesystems for local fixed Windows drives.",
+            "name": "Drives",
+            "description": "Live capacity, free space, kind, remote UNC target, Recycle Bin support, and offline status for mounted Windows drives.",
             "mimeType": "application/json"
         },
         {
@@ -614,7 +614,7 @@ pub fn resource_definitions() -> Value {
 
 fn read_resource(session: &mut Session, uri: &str) -> Result<Value, String> {
     let payload = match uri {
-        "sift://drives" => json!({ "drives": drives::fixed_drives() }),
+        "sift://drives" => json!({ "drives": drives::all_drives() }),
         "sift://policy" => serde_json::to_value(policy::load()).unwrap_or(json!({})),
         "sift://plans/pending" => {
             let all = plans::list_plans();
@@ -786,14 +786,55 @@ fn err_tool(msg: impl Into<String>) -> Value {
     })
 }
 
+fn mcp_path_allowed(raw: &str, active_root: Option<&str>) -> Result<String, String> {
+    let norm = actions::normalize_target_path(raw)?;
+    if !norm.starts_with(r"\\") {
+        return Ok(norm);
+    }
+    // Prevent prompt-injected outbound SMB/NTLM connections by only allowing
+    // raw UNC paths inside an existing user-initiated UNC scan root.
+    if let Some(root) = active_root {
+        if let Ok(root_norm) = actions::normalize_target_path(root) {
+            if root_norm.starts_with(r"\\") {
+                let nl = norm.to_lowercase();
+                let rl = root_norm.to_lowercase();
+                if nl == rl || nl.strip_prefix(&rl).is_some_and(|r| r.starts_with('\\')) {
+                    return Ok(norm);
+                }
+            }
+        }
+    }
+    Err(
+        "raw UNC paths are not allowed via MCP unless already scanned by the user in disk-sift (or map the share to a drive letter)"
+            .into(),
+    )
+}
+
+fn validate_mcp_optional_root(
+    raw: Option<&str>,
+    active_root: Option<&str>,
+) -> Result<Option<String>, String> {
+    match raw {
+        Some(r) => mcp_path_allowed(r, active_root).map(Some),
+        None => Ok(None),
+    }
+}
+
 fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
     match name {
-        "list_drives" => ok_tool(json!({ "drives": drives::fixed_drives() })),
+        "list_drives" => ok_tool(json!({ "drives": drives::all_drives() })),
         "scan_status" => {
-            let root = args.get("root").and_then(|v| v.as_str());
             if session.scan.is_none() {
                 session.scan = cache::load_latest();
             }
+            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+            let root = match validate_mcp_optional_root(
+                args.get("root").and_then(|v| v.as_str()),
+                active_root,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_tool(e),
+            };
             let current = session.scan.as_ref().map(|(s, saved_at)| {
                 json!({
                     "root": s.root,
@@ -806,7 +847,7 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                     "denied": s.denied,
                 })
             });
-            let snapshots = cache::list_snapshots(root);
+            let snapshots = cache::list_snapshots(root.as_deref());
             ok_tool(json!({ "current": current, "snapshots": snapshots }))
         }
         "scan_path" => {
@@ -986,8 +1027,18 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             ok_tool(serde_json::to_value(report).unwrap_or(json!({})))
         }
         "file_breakdown" => {
-            let root = args.get("root").and_then(|v| v.as_str());
-            let (scan_res, _) = match session.ensure_scan(root) {
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+            let root = match validate_mcp_optional_root(
+                args.get("root").and_then(|v| v.as_str()),
+                active_root,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_tool(e),
+            };
+            let (scan_res, _) = match session.ensure_scan(root.as_deref()) {
                 Ok(v) => v,
                 Err(e) => return err_tool(e),
             };
@@ -1205,15 +1256,19 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             if session.scan.is_none() {
                 session.scan = cache::load_latest();
             }
+            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+            if let Err(e) = mcp_path_allowed(raw_path, active_root) {
+                return err_tool(e);
+            }
             let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
             let pol = policy::load();
-            let norm = actions::normalize_local_path(raw_path).ok();
+            let norm = actions::normalize_target_path(raw_path).ok();
             let os_reason = actions::protected_reason(raw_path);
             let pol_reason = pol.policy_reason(raw_path, tree, true);
             let pol_reason_compress = pol.policy_reason(raw_path, tree, false);
             let meta = norm
                 .as_deref()
-                .and_then(|lex| std::fs::symlink_metadata(format!(r"\\?\{lex}")).ok());
+                .and_then(|lex| std::fs::symlink_metadata(actions::extended_path(lex)).ok());
             let exists = meta.is_some();
             let (is_link, is_cloud) = meta
                 .as_ref()
@@ -1229,12 +1284,16 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                     (link, cloud)
                 })
                 .unwrap_or((false, false));
+            let drive_kind = norm.as_deref().and_then(drives::drive_kind_for_path);
+            let has_bin = norm.as_deref().is_some_and(actions::supports_recycle_bin);
             let is_ntfs = norm.as_deref().is_some_and(|lex| {
-                let drive_root = format!("{}\\", &lex[..2]);
-                drives::fixed_drives().iter().any(|d| {
-                    d.root.eq_ignore_ascii_case(&drive_root)
-                        && d.filesystem.eq_ignore_ascii_case("NTFS")
-                })
+                !lex.starts_with(r"\\") && {
+                    let drive_root = format!("{}\\", &lex[..2]);
+                    drives::fixed_drives().iter().any(|d| {
+                        d.root.eq_ignore_ascii_case(&drive_root)
+                            && d.filesystem.eq_ignore_ascii_case("NTFS")
+                    })
+                }
             });
             let git_repo_reason = if pol.protect_dirty_git_repos
                 && meta.as_ref().is_some_and(|m| m.is_dir())
@@ -1256,8 +1315,10 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                 .and_then(|lex| rules::is_verified_clear_contents_path(lex, &Env::from_process()))
                 .is_some();
             let is_real_dir = meta.as_ref().is_some_and(|m| m.is_dir()) && !is_link && !is_cloud;
-            let allowed_recycle =
+            let allowed_remove =
                 exists && os_reason.is_none() && pol_reason.is_none() && git_repo_reason.is_none();
+            let allowed_recycle = allowed_remove && has_bin;
+            let allowed_delete_permanent = allowed_remove && !has_bin;
             let allowed_clear_contents = exists
                 && is_real_dir
                 && is_verified_clear
@@ -1273,10 +1334,13 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                 "path": raw_path,
                 "normalized_path": norm,
                 "exists": exists,
+                "drive_kind": drive_kind,
+                "supports_recycle_bin": has_bin,
                 "os_protected_reason": os_reason,
                 "policy_reason": pol_reason,
                 "git_repo_reason": git_repo_reason,
                 "allowed_recycle": allowed_recycle,
+                "allowed_delete_permanent": allowed_delete_permanent,
                 "allowed_clear_contents": allowed_clear_contents,
                 "allowed_compress_lzx": allowed_compress,
                 "policy": pol
@@ -1288,6 +1352,10 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             };
             if session.scan.is_none() {
                 session.scan = cache::load_latest();
+            }
+            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+            if let Err(e) = mcp_path_allowed(raw_path, active_root) {
+                return err_tool(e);
             }
             let apps = session.ensure_apps().to_vec();
             let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
@@ -1301,6 +1369,13 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
                 return err_tool("missing required parameter: path");
             };
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+            if let Err(e) = mcp_path_allowed(raw_path, active_root) {
+                return err_tool(e);
+            }
             match forensics::inspect_repo_safety(raw_path) {
                 Ok(rep) => ok_tool(serde_json::to_value(rep).unwrap_or(json!({}))),
                 Err(e) => err_tool(e),
@@ -1356,8 +1431,15 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
         }
         "detect_growth_anomalies" => {
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
             let root = if let Some(r) = args.get("root").and_then(|v| v.as_str()) {
-                r.to_string()
+                let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+                match mcp_path_allowed(r, active_root) {
+                    Ok(norm) => norm,
+                    Err(e) => return err_tool(e),
+                }
             } else {
                 match session.ensure_scan(None) {
                     Ok((s, _)) => s.root.clone(),
@@ -1381,13 +1463,20 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             }
         }
         "disk_health_report" => {
-            let root_arg = args.get("root").and_then(|v| v.as_str());
-            let has_matching_scan = if let Some(r) = root_arg {
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+            let root_arg = match validate_mcp_optional_root(
+                args.get("root").and_then(|v| v.as_str()),
+                active_root,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_tool(e),
+            };
+            let has_matching_scan = if let Some(ref r) = root_arg {
                 session.ensure_scan(Some(r)).is_ok()
             } else {
-                if session.scan.is_none() {
-                    session.scan = cache::load_latest();
-                }
                 session.scan.is_some()
             };
             let apps = session.ensure_apps().to_vec();
@@ -1396,7 +1485,7 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
             } else {
                 None
             };
-            let root = root_arg.or_else(|| {
+            let root = root_arg.as_deref().or_else(|| {
                 if has_matching_scan {
                     session.scan.as_ref().map(|(s, _)| s.root.as_str())
                 } else {
@@ -1446,18 +1535,37 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                 Ok(v) => v,
                 Err(e) => return err_tool(format!("invalid items array: {e}")),
             };
-            let root = args
-                .get("root")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
+            if session.scan.is_none() {
+                session.scan = cache::load_latest();
+            }
+            let current_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+            let root = match validate_mcp_optional_root(
+                args.get("root").and_then(|v| v.as_str()),
+                current_root,
+            ) {
+                Ok(v) => v,
+                Err(e) => return err_tool(format!("refused root: {e}")),
+            };
             let has_matching_scan = if let Some(ref r) = root {
                 session.ensure_scan(Some(r)).is_ok()
             } else {
-                if session.scan.is_none() {
-                    session.scan = cache::load_latest();
-                }
                 session.scan.is_some()
             };
+            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+            for item in &proposed {
+                let maybe_path = match &item.action {
+                    plans::PlanAction::ClearContents { path }
+                    | plans::PlanAction::Recycle { path }
+                    | plans::PlanAction::DeletePermanent { path }
+                    | plans::PlanAction::CompressLzx { path } => Some(path.as_str()),
+                    _ => None,
+                };
+                if let Some(p) = maybe_path {
+                    if let Err(e) = mcp_path_allowed(p, active_root) {
+                        return err_tool(format!("refused target {p}: {e}"));
+                    }
+                }
+            }
             let apps = session.ensure_apps().to_vec();
             let tree = if has_matching_scan {
                 session.scan.as_ref().map(|(s, _)| &s.tree)
@@ -2070,5 +2178,118 @@ mod tests {
             parsed_health["breakdown"].is_null(),
             "disk_health_report must not attach FakeScanA tree to Z:\\UnscannedRoot999"
         );
+
+        // Raw unmapped UNC paths must be refused across MCP tools to prevent outbound SMB/NTLM leaks.
+        for (id, name, arguments) in [
+            (33, "scan_path", json!({ "root": "\\\\192.0.2.55\\share" })),
+            (
+                34,
+                "check_path_safety",
+                json!({ "path": "\\\\192.0.2.55\\share\\file.bin" }),
+            ),
+            (
+                35,
+                "inspect_path_forensics",
+                json!({ "path": "\\\\192.0.2.55\\share\\file.bin" }),
+            ),
+            (
+                36,
+                "inspect_repo_safety",
+                json!({ "path": "\\\\192.0.2.55\\share\\repo" }),
+            ),
+            (
+                37,
+                "stage_cleanup_plan",
+                json!({
+                    "title": "Bad UNC",
+                    "summary": "Should be refused",
+                    "items": [{
+                        "title": "Remote file",
+                        "reason": "test",
+                        "action": { "kind": "delete_permanent", "path": "\\\\192.0.2.55\\share\\file.bin" }
+                    }]
+                }),
+            ),
+            (
+                38,
+                "scan_status",
+                json!({ "root": "\\\\192.0.2.55\\share" }),
+            ),
+            (
+                39,
+                "disk_health_report",
+                json!({ "root": "\\\\192.0.2.55\\share" }),
+            ),
+            (
+                40,
+                "detect_growth_anomalies",
+                json!({ "root": "\\\\192.0.2.55\\share" }),
+            ),
+            (
+                41,
+                "file_breakdown",
+                json!({ "root": "\\\\192.0.2.55\\share" }),
+            ),
+            (
+                42,
+                "estimate_compact_savings",
+                json!({ "path": "\\\\192.0.2.55\\share\\file.bin" }),
+            ),
+            (
+                43,
+                "stage_cleanup_plan",
+                json!({
+                    "title": "Bad UNC root",
+                    "summary": "Should be refused",
+                    "root": "\\\\192.0.2.55\\share",
+                    "items": [{
+                        "title": "Empty bin",
+                        "reason": "test",
+                        "action": { "kind": "empty_recycle_bin" }
+                    }]
+                }),
+            ),
+            (
+                44,
+                "check_path_safety",
+                json!({ "path": "\\\\?\\UNC\\192.0.2.55\\share\\file.bin" }),
+            ),
+            (
+                45,
+                "check_path_safety",
+                json!({ "path": "//192.0.2.55/share/file.bin" }),
+            ),
+        ] {
+            let resp = handle_message(
+                &mut isolated,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }),
+            )
+            .unwrap();
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "MCP tool {name} must refuse raw unmapped UNC path"
+            );
+        }
+
+        // User-scanned UNC active_root allows child paths under that share,
+        // while blocking sibling shares and prefix-collision share names.
+        assert_eq!(
+            mcp_path_allowed(
+                r"\\fileserver\home\projects\target",
+                Some(r"\\fileserver\home")
+            )
+            .unwrap(),
+            r"\\fileserver\home\projects\target"
+        );
+        assert!(
+            mcp_path_allowed(r"\\fileserver\home2\secret", Some(r"\\fileserver\home")).is_err()
+        );
+        assert!(mcp_path_allowed(r"\\otherhost\home\file", Some(r"\\fileserver\home")).is_err());
+        assert!(mcp_path_allowed(r"\\127.0.0.1\C$\Windows", Some(r"\\127.0.0.1\C$")).is_err());
     }
 }

@@ -270,31 +270,178 @@ function updateWorkspace() {
   }
 }
 
+const DRIVE_KIND_LABELS = {
+  fixed: ["Local drives", "steel", "local"],
+  network: ["Network drives", "warn", "network"],
+  removable: ["Removable drives", "beacon", "usb"],
+  ram_disk: ["RAM drives", "steel", "ram"],
+};
+
+function driveKindForPath(path) {
+  if (!path) return null;
+  const norm = path.replace(/\//g, "\\");
+  if (norm.startsWith("\\\\")) return "network";
+  if (state.summary && state.summary.root) {
+    const r = state.summary.root.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    const p = norm.replace(/\\+$/, "").toLowerCase();
+    if (r && (p === r || p.startsWith(`${r}\\`)) && state.summary.drive_kind) {
+      return state.summary.drive_kind;
+    }
+  }
+  const drv = norm.slice(0, 3).toUpperCase();
+  const matched = state.drives.find((d) => (d.root || "").toUpperCase() === drv);
+  return matched ? (matched.kind || "fixed") : null;
+}
+
+function isPermanentPath(path) {
+  if (!path) return false;
+  const norm = path.replace(/\//g, "\\");
+  if (norm.startsWith("\\\\")) return true;
+  if (state.summary && state.summary.supports_recycle_bin === false) {
+    const r = (state.summary.root || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    const p = norm.replace(/\\+$/, "").toLowerCase();
+    if (r && (p === r || p.startsWith(`${r}\\`))) return true;
+  }
+  const drv = norm.slice(0, 3).toUpperCase();
+  const matched = state.drives.find((d) => (d.root || "").toUpperCase() === drv);
+  if (matched) return matched.supports_recycle_bin === false;
+  return false;
+}
+
+function removeBtnAttrs(path, name) {
+  if (isPermanentPath(path)) {
+    return {
+      title: "Delete permanently (no Recycle Bin)",
+      aria: `Permanently delete ${name}`,
+    };
+  }
+  return {
+    title: "Move to Recycle Bin",
+    aria: `Move ${name} to the Recycle Bin`,
+  };
+}
+
+function normRootKey(root) {
+  if (!root) return "";
+  const s = root.trim().replace(/\//g, "\\");
+  if (/^[a-zA-Z]:\\?$/.test(s)) return `${s[0].toUpperCase()}:\\`;
+  return s.replace(/\\+$/, "").toLowerCase();
+}
+
+function syncDriveSelect(activeRoot) {
+  const sel = $("#drive-select");
+  if (!sel) return;
+  for (const el of [...sel.querySelectorAll("[data-custom-root]")]) el.remove();
+  if (!activeRoot) return;
+  const targetKey = normRootKey(activeRoot);
+  const existing = [...sel.options].find((o) => !o.disabled && normRootKey(o.value) === targetKey);
+  if (existing) {
+    sel.value = existing.value;
+    return;
+  }
+  const og = document.createElement("optgroup");
+  og.label = "Active target";
+  og.dataset.customRoot = "1";
+  const opt = document.createElement("option");
+  opt.value = activeRoot;
+  opt.textContent = activeRoot;
+  og.appendChild(opt);
+  sel.appendChild(og);
+  sel.value = activeRoot;
+}
+
+function driveOptionText(d) {
+  const letter = d.root.slice(0, 2);
+  if (d.kind === "network") {
+    const target = d.remote_path || d.label || "Network drive";
+    return d.unavailable
+      ? `${target} (${letter}) · offline`
+      : d.total > 0
+        ? `${target} (${letter}) · ${bytes(d.free)} free`
+        : `${target} (${letter}) · mounted share`;
+  }
+  const fallback = d.kind === "removable" ? "Removable disk" : d.kind === "ram_disk" ? "RAM disk" : "Local disk";
+  return `${d.label || fallback} (${letter}) · ${bytes(d.free)} free`;
+}
+
 function renderDrives() {
   const sel = $("#drive-select");
   const prev = sel.value;
-  sel.replaceChildren(...state.drives.map(d =>
-    new Option(`${d.label || "Local disk"} (${d.root.slice(0, 2)}) · ${bytes(d.free)} free`, d.root)));
-  if (state.drives.some(d => d.root === prev)) sel.value = prev;
-  if (!state.drives.length) sel.add(new Option("No drives available", ""));
-  sel.disabled = $("#scan-btn").disabled = !state.drives.length;
-  $("#drive-grid").innerHTML = state.drives.map(d => {
-    const label = d.label || "Local disk";
+  const kinds = [...new Set(state.drives.map((d) => d.kind || "fixed"))];
+  const makeOpt = (d) => {
+    const o = document.createElement("option");
+    o.value = d.root;
+    o.disabled = Boolean(d.unavailable);
+    o.textContent = driveOptionText(d);
+    return o;
+  };
+  if (kinds.length > 1) {
+    sel.replaceChildren(
+      ...kinds.map((k) => {
+        const og = document.createElement("optgroup");
+        og.label = (DRIVE_KIND_LABELS[k] || DRIVE_KIND_LABELS.fixed)[0];
+        for (const d of state.drives.filter((x) => (x.kind || "fixed") === k)) {
+          og.appendChild(makeOpt(d));
+        }
+        return og;
+      }),
+    );
+  } else {
+    sel.replaceChildren(...state.drives.map(makeOpt));
+  }
+  if (state.summary && state.summary.root) {
+    syncDriveSelect(state.summary.root);
+  } else if (prev && [...sel.options].some((o) => o.value === prev && !o.disabled)) {
+    sel.value = prev;
+  } else {
+    const firstEnabled = [...sel.options].find((o) => !o.disabled);
+    if (firstEnabled) sel.value = firstEnabled.value;
+  }
+  const hasEnabled = [...sel.options].some((o) => !o.disabled && Boolean(o.value));
+  if (!state.drives.length && !hasEnabled) sel.add(new Option("No drives available", ""));
+  sel.disabled = $("#scan-btn").disabled = !hasEnabled;
+
+  $("#drive-grid").innerHTML = state.drives.map((d) => {
+    const kind = d.kind || "fixed";
+    const [, bTone, bTag] = DRIVE_KIND_LABELS[kind] || DRIVE_KIND_LABELS.fixed;
+    const fallbackLabel = kind === "network" ? "Network drive" : kind === "removable" ? "Removable disk" : kind === "ram_disk" ? "RAM disk" : "Local disk";
+    const label = d.label || fallbackLabel;
     const name = d.root.slice(0, 2);
-    const used = Math.max(0, d.total - d.free);
-    const pct = d.total ? Math.min(100, used * 100 / d.total) : 0;
-    return `<article class="drive">
+    const used = d.total > 0 ? Math.max(0, d.total - d.free) : 0;
+    const pct = d.total > 0 ? Math.min(100, (used * 100) / d.total) : 0;
+    const kindBadge = d.unavailable
+      ? `<span class="rfs-badge b-fail"><span class="k">[offline]</span></span>`
+      : `<span class="rfs-badge b-${bTone}"><span class="k">[${bTag}]</span></span>`;
+    const metaFallback = kind === "network" ? "Network share" : kind === "removable" ? "Removable drive" : kind === "ram_disk" ? "RAM drive" : "Local drive";
+    const remoteLine = d.remote_path
+      ? `<span class="drive-remote mono" title="${esc(d.remote_path)}">${esc(d.remote_path)}</span>`
+      : `<span>${esc(d.filesystem || metaFallback)}</span>`;
+    const capHtml = d.unavailable
+      ? `<div><span>Offline</span><span>Reconnect in Explorer, then refresh</span></div>
+         <div class="meter" aria-hidden="true"><span style="inline-size:0%"></span></div>`
+      : d.total > 0
+        ? `<div><span>${bytes(d.free)} free of ${bytes(d.total)}</span><span>${pct.toFixed(0)}% used</span></div>
+           <div class="meter ${pct >= 90 ? "is-full" : ""}" aria-hidden="true"><span style="inline-size:${pct.toFixed(1)}%"></span></div>`
+        : `<div><span>Mounted share</span><span>Capacity unknown</span></div>
+           <div class="meter" aria-hidden="true"><span style="inline-size:0%"></span></div>`;
+    const noteLine = !d.unavailable && d.supports_recycle_bin === false
+      ? `<div class="drive-note">No Recycle Bin — confirmed deletions are permanent.</div>`
+      : "";
+    return `<article class="drive ${d.unavailable ? "is-offline" : ""}">
       <div class="drive-head">
         <span class="drive-letter">${esc(name)}</span>
-        <div><h4>${esc(label)}</h4><span>${esc(d.filesystem || "Local drive")}</span></div>
+        <div class="drive-info">
+          <div class="drive-title-row"><h4>${esc(label)}</h4>${kindBadge}</div>
+          ${remoteLine}
+        </div>
       </div>
       <div class="capacity">
-        <div><span>${bytes(d.free)} free of ${bytes(d.total)}</span><span>${pct.toFixed(0)}% used</span></div>
-        <div class="meter ${pct >= 90 ? "is-full" : ""}" aria-hidden="true"><span style="inline-size:${pct.toFixed(1)}%"></span></div>
+        ${capHtml}
+        ${noteLine}
       </div>
-      <button class="rfs-btn rfs-btn-outline" type="button" data-scan="${esc(d.root)}" aria-label="Scan ${esc(name)} ${esc(label)}">Scan ${esc(name)} ${icon("arrow-right", "rfs-icon-sm")}</button>
+      <button class="rfs-btn rfs-btn-outline" type="button" data-scan="${esc(d.root)}" ${d.unavailable ? "disabled" : ""} aria-label="${d.unavailable ? `${esc(name)} ${esc(label)} is offline` : `Scan ${esc(name)} ${esc(label)}`}">${d.unavailable ? "Offline" : `Scan ${esc(name)} ${icon("arrow-right", "rfs-icon-sm")}`}</button>
     </article>`;
-  }).join("") || '<div class="rfs-state-box is-empty">No fixed drives found. Refresh the list or choose a folder.</div>';
+  }).join("") || '<div class="rfs-state-box is-empty">No drives found. Refresh the list, choose a folder, or enter a network path.</div>';
 }
 
 let driveRequest = 0;
@@ -310,7 +457,7 @@ async function loadDrives() {
     if (request !== driveRequest) return;
     state.drives = [];
     renderDrives();
-    $("#drive-grid").textContent = "Couldn’t load drives. Try Refresh or choose a folder.";
+    $("#drive-grid").textContent = "Couldn’t load drives. Try Refresh, choose a folder, or enter a network path.";
     toast("fail", String(err));
   } finally {
     if (request === driveRequest) $("#reload-drives").disabled = false;
@@ -320,21 +467,24 @@ async function loadDrives() {
 $("#reload-drives").addEventListener("click", loadDrives);
 $("#drive-grid").addEventListener("click", e => {
   const button = e.target.closest("[data-scan]");
-  if (button) {
-    $("#drive-select").value = button.dataset.scan;
+  if (button && !button.disabled) {
+    syncDriveSelect(button.dataset.scan);
     startScan(button.dataset.scan);
   }
 });
 $("#new-scan").addEventListener("click", async () => {
   await loadDrives();
+  if (state.summary?.root) syncDriveSelect(state.summary.root);
   if (!state.scanning && !$("#choose-scan").open) openDialog($("#choose-scan"));
 });
 $("#cancel-choose").addEventListener("click", () => $("#choose-scan").close());
 $("#choose-scan form").addEventListener("submit", e => {
   e.preventDefault();
-  if (!$("#drive-select").value) return;
+  const sel = $("#drive-select");
+  const opt = sel.selectedOptions[0];
+  if (!sel.value || (opt && opt.disabled)) return;
   $("#choose-scan").close();
-  startScan();
+  startScan(sel.value);
 });
 $("#rescan").addEventListener("click", () => startScan(state.summary?.root));
 async function chooseFolder() {
@@ -350,6 +500,82 @@ async function chooseFolder() {
 }
 $("#welcome-folder").addEventListener("click", chooseFolder);
 $("#pick-folder-btn").addEventListener("click", chooseFolder);
+
+let uncSubmitting = false;
+function openUncDialog() {
+  if (state.scanning) return;
+  if ($("#choose-scan").open) $("#choose-scan").close();
+  const dlg = $("#unc-dlg");
+  const inp = $("#unc-path-input");
+  const err = $("#unc-error");
+  err.hidden = true;
+  err.textContent = "";
+  inp.removeAttribute("aria-invalid");
+  dlg.returnValue = "";
+  if (!dlg.open) openDialog(dlg);
+  inp.focus();
+  inp.select();
+}
+$("#welcome-unc").addEventListener("click", openUncDialog);
+$("#choose-unc-btn").addEventListener("click", openUncDialog);
+$("#unc-cancel-btn").addEventListener("click", () => $("#unc-dlg").close());
+$("#unc-path-input").addEventListener("input", () => {
+  const err = $("#unc-error");
+  if (!err.hidden) {
+    err.hidden = true;
+    err.textContent = "";
+    $("#unc-path-input").removeAttribute("aria-invalid");
+  }
+});
+$("#unc-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (uncSubmitting || state.scanning) return;
+  const dlg = $("#unc-dlg");
+  const inp = $("#unc-path-input");
+  const err = $("#unc-error");
+  const btn = $("#unc-scan-btn");
+  if (state.dupesRunning) {
+    err.textContent = "Finish or stop the duplicate check before starting a new scan.";
+    err.hidden = false;
+    inp.setAttribute("aria-invalid", "true");
+    inp.focus();
+    return;
+  }
+  const raw = inp.value.trim().replace(/^"+|"+$/g, "").trim();
+  const normalized = raw.replace(/\//g, "\\");
+  const validDrive = /^[a-zA-Z]:($|\\)/.test(normalized);
+  const validUnc = /^\\\\[^\\/?*.][^\\/?*]*\\[^\\/?*]+/.test(normalized);
+  const validExtUnc = /^\\\\\?\\UNC\\[^\\/?*.][^\\/?*]*\\[^\\/?*]+/i.test(normalized);
+  const validExtDrive = /^\\\\\?\\[a-zA-Z]:\\/i.test(normalized);
+  if (!raw || (!validDrive && !validUnc && !validExtUnc && !validExtDrive)) {
+    err.textContent = "Enter a drive path (like U:\\) or UNC share (like \\\\fileserver\\share).";
+    err.hidden = false;
+    inp.setAttribute("aria-invalid", "true");
+    inp.focus();
+    return;
+  }
+  uncSubmitting = true;
+  btn.disabled = true;
+  try {
+    const id = await invoke("start_scan", { root: raw });
+    if (!dlg.open) {
+      invoke("cancel_scan", { id }).catch(() => {});
+      return;
+    }
+    dlg.close();
+    await startScan(raw, id);
+  } catch (ex) {
+    if (dlg.open) {
+      err.textContent = String(ex) || "Could not start scan for that path.";
+      err.hidden = false;
+      inp.setAttribute("aria-invalid", "true");
+      inp.focus();
+    }
+  } finally {
+    uncSubmitting = false;
+    btn.disabled = false;
+  }
+});
 
 const phases = {
   scanning: ["Scanning", "Reading files and folders…"],
@@ -510,6 +736,7 @@ const cacheListener = listen("cache-loaded", ({payload:s}) => {
 });
 
 function renderSummary(s) {
+  syncDriveSelect(s.root);
   $("#sum-safe").textContent = bytes(s.reclaim_safe);
   $("#sum-review").textContent = bytes(s.reclaim_review);
   $("#sum-scan-tag").textContent = s.cancelled ? "Partial scan" : s.cached ? "Saved scan"
@@ -525,18 +752,36 @@ function renderSummary(s) {
   partial.textContent = s.cancelled
     ? "Scan stopped. These totals are partial. Disk Sift skipped suggestions and kept your previous saved scan."
     : s.suggestions_skipped ? "File totals are complete. You stopped the scan before Disk Sift finished checking suggestions." : "";
+  const remoteNote = $("#remote-note");
+  if (s.supports_recycle_bin === false) {
+    const kindWord = s.drive_kind === "removable"
+      ? "Removable drive"
+      : s.drive_kind === "ram_disk"
+        ? "RAM disk"
+        : "Network share";
+    const serverHint = s.drive_kind === "network" ? " (unless your server keeps Previous Versions)" : "";
+    remoteNote.hidden = false;
+    remoteNote.innerHTML = `<strong>${kindWord}</strong>Windows does not have a Recycle Bin on <span class="mono">${esc(s.root)}</span>. Any deletion you confirm on this target permanently removes those files${serverHint}.`;
+  } else {
+    remoteNote.hidden = true;
+    remoteNote.textContent = "";
+  }
   const note = $("#denied-note");
   note.hidden = !s.denied;
   if (s.denied) {
-    note.textContent = `Disk Sift could not read ${num(s.denied)} ${s.denied === 1 ? "folder" : "folders"}. These totals may be low. `;
-    if (!s.elevated) {
-      const admin = document.createElement("button");
-      admin.type = "button";
-      admin.className = "rfs-btn rfs-btn-ghost rfs-btn-sm";
-      admin.id = "denied-elevate";
-      admin.textContent = "About admin mode";
-      admin.onclick = askElevate;
-      note.append(admin);
+    if (s.drive_kind === "network") {
+      note.textContent = `Disk Sift could not read ${num(s.denied)} network ${s.denied === 1 ? "folder" : "folders"} under your current credentials. These totals may be low.`;
+    } else {
+      note.textContent = `Disk Sift could not read ${num(s.denied)} ${s.denied === 1 ? "folder" : "folders"}. These totals may be low. `;
+      if (!s.elevated) {
+        const admin = document.createElement("button");
+        admin.type = "button";
+        admin.className = "rfs-btn rfs-btn-ghost rfs-btn-sm";
+        admin.id = "denied-elevate";
+        admin.textContent = "About admin mode";
+        admin.onclick = askElevate;
+        note.append(admin);
+      }
     }
   }
 }
@@ -590,7 +835,7 @@ const RISKS = [
   ["review", "warn", "!", "Review first"],
   ["info", "steel", "i", "Information"],
 ];
-const selectable = (s) => ["clear_contents", "recycle", "empty_recycle_bin"].includes(s.action.kind);
+const selectable = (s) => ["clear_contents", "recycle", "delete_permanent", "empty_recycle_bin"].includes(s.action.kind);
 
 async function loadSuggestions() {
   const gen = state.scanGen;
@@ -622,7 +867,7 @@ function suggRow(s, withControls) {
   return `<div class="sugg">
     <div class="check-slot">${check}</div>
     <div class="body">
-      <div class="title"><span>${esc(s.title)}</span><span class="rfs-badge b-steel"><span class="k">[${esc(s.category.toLowerCase())}]</span></span></div>
+      <div class="title"><span>${esc(s.title)}</span><span class="rfs-badge b-steel"><span class="k">[${esc(s.category.toLowerCase())}]</span></span>${s.action.kind === "delete_permanent" ? `<span class="rfs-badge b-fail"><span class="k">[!]</span> permanent delete</span>` : ""}</div>
       ${s.path ? `<div class="path mono" title="${esc(s.path)}">${esc(s.path)}</div>` : ""}
       <div class="reason">${codeify(s.reason)}</div>
     </div>
@@ -666,7 +911,7 @@ function renderSuggestions() {
       .map((s) => `<div class="sugg">
         <div class="check-slot"></div>
         <div class="body">
-          <div class="title"><span>${esc(s.title)}</span><span class="rfs-badge b-steel"><span class="k">[${esc(s.category.toLowerCase())}]</span></span></div>
+          <div class="title"><span>${esc(s.title)}</span><span class="rfs-badge b-steel"><span class="k">[${esc(s.category.toLowerCase())}]</span></span>${s.action.kind === "delete_permanent" ? `<span class="rfs-badge b-fail"><span class="k">[!]</span> permanent delete</span>` : ""}</div>
           ${s.path ? `<div class="path mono" title="${esc(s.path)}">${esc(s.path)}</div>` : ""}
         </div>
         <div class="size">${bytes(s.bytes)}</div>
@@ -729,18 +974,24 @@ $("#clean-btn").addEventListener("click", async () => {
   const chosen = state.suggestions.filter((s) => state.selected.has(s.id));
   if (!chosen.length) return;
   const deletes = chosen.filter((s) => s.action.kind === "clear_contents").length;
+  const perms = chosen.filter((s) => s.action.kind === "delete_permanent").length;
   const recycles = chosen.filter((s) => s.action.kind === "recycle").length;
   const parts = [];
   if (deletes) parts.push("Permanently clear the contents of " + deletes + (deletes === 1 ? " folder." : " folders."));
   if (chosen.some((s) => s.action.kind === "empty_recycle_bin")) {
     parts.push("Permanently empty the Recycle Bin on all drives.");
   }
+  if (perms) parts.push("Permanently delete " + perms + (perms === 1 ? " network or removable item" : " network or removable items") + " (no Windows Recycle Bin).");
   if (recycles) parts.push("Move " + recycles + (recycles === 1 ? " item" : " items") + " to the Recycle Bin.");
+  const totalBytes = chosen.reduce((a, s) => a + s.bytes, 0);
   const ok = await confirmAction({
-    title: "Clean " + chosen.length + (chosen.length === 1 ? " item?" : " items?"),
+    title: perms
+      ? (perms === chosen.length ? `Permanently delete ${chosen.length} ${chosen.length === 1 ? "item?" : "items?"}` : `Permanently delete & clean ${chosen.length} items?`)
+      : "Clean " + chosen.length + (chosen.length === 1 ? " item?" : " items?"),
     copy: parts.join(" ") + " Files in use are skipped.",
     items: chosen.map((s) => [s.path || s.title, bytes(s.bytes)]),
-    confirmLabel: `Clean ${bytes(chosen.reduce((a, s) => a + s.bytes, 0))}`,
+    confirmLabel: perms ? `Delete & clean ${bytes(totalBytes)}` : `Clean ${bytes(totalBytes)}`,
+    kind: perms ? "permanent deletion" : "destructive action",
   });
   if (!ok) return;
   $("#clean-btn").disabled = true;
@@ -752,7 +1003,7 @@ $("#clean-btn").addEventListener("click", async () => {
       else { failed++; toast("fail", out.message); }
     } catch (e) { failed++; toast("fail", String(e)); }
   }
-  toast(failed ? "warn" : "ok", `Freed ${bytes(freed)}${skipped ? `; ${num(skipped)} items in use were skipped` : ""}${failed ? `; ${failed} failed` : ""}.`);
+  toast(failed || skipped ? "warn" : "ok", `Freed ${bytes(freed)}${skipped ? `; ${num(skipped)} items in use were skipped` : ""}${failed ? `; ${failed} failed` : ""}.`);
   await refreshAfterChange();
 });
 
@@ -858,20 +1109,39 @@ document.addEventListener("click", async (e) => {
   }
   const rc = e.target.closest("[data-recycle]");
   if (rc) {
-    const ok = await confirmAction({
+    const targetPath = rc.dataset.recycle;
+    const perm = isPermanentPath(targetPath);
+    const kind = driveKindForPath(targetPath);
+    const serverHint = kind === "network" ? " (unless your server keeps Previous Versions)" : "";
+    const driveLabel = kind === "removable"
+      ? "Removable drives"
+      : kind === "ram_disk"
+        ? "RAM disks"
+        : "Network and removable drives";
+    const ok = await confirmAction(perm ? {
+      title: `Permanently delete ${rc.dataset.name}?`,
+      copy: `Are you sure? ${driveLabel} have no Windows Recycle Bin. ${targetPath} will be permanently deleted and cannot be undone locally${serverHint}.`,
+      items: [[targetPath, rc.dataset.size]],
+      confirmLabel: "Delete permanently",
+      kind: "permanent deletion",
+    } : {
       title: `Move ${rc.dataset.name} to the Recycle Bin?`,
-      copy: `Are you sure? ${rc.dataset.recycle} will be moved to the Recycle Bin. You can restore it from there until the bin is emptied.`,
-      items: [[rc.dataset.recycle, rc.dataset.size]],
+      copy: `Are you sure? ${targetPath} will be moved to the Recycle Bin. You can restore it from there until the bin is emptied.`,
+      items: [[targetPath, rc.dataset.size]],
       confirmLabel: "Move to Recycle Bin",
     });
     if (!ok) return;
     try {
-      const out = await invoke("act", { action: { kind: "recycle", path: rc.dataset.recycle }, id: null });
-      toast(out.ok ? "ok" : "fail", out.ok ? `Moved to the Recycle Bin (${bytes(out.freed)}).` : out.message);
+      const out = await invoke("act", { action: { kind: perm ? "delete_permanent" : "recycle", path: targetPath }, id: null });
       if (out.ok) {
-        if (state.dupes) {
+        if (out.skipped > 0) {
+          toast("warn", `Partially deleted (${bytes(out.freed)} freed; ${num(out.skipped)} items in use were skipped).`);
+        } else {
+          toast("ok", perm ? `Permanently deleted (${bytes(out.freed)}).` : `Moved to the Recycle Bin (${bytes(out.freed)}).`);
+        }
+        if (state.dupes && !(out.skipped > 0)) {
           for (const g of state.dupes.groups) {
-            g.files = g.files.filter((f) => f.path !== rc.dataset.recycle);
+            g.files = g.files.filter((f) => f.path !== targetPath);
             if (g.files.length && !g.files.some((f) => f.keep_recommended)) {
               g.files[0].keep_recommended = true;
             }
@@ -881,6 +1151,8 @@ document.addEventListener("click", async (e) => {
           renderDupes();
         }
         await refreshAfterChange();
+      } else {
+        toast("fail", out.message);
       }
     } catch (err) { toast("fail", String(err)); }
   }
@@ -984,6 +1256,7 @@ function renderFolderRows() {
           ? `<button class="dirlink" type="button" data-folder="${it.id}" title="${esc(it.name)}">${icon("folder", "rfs-icon-sm rfs-icon-steel")}<span>${esc(it.name)}</span></button>`
           : `<span class="name" title="${esc(it.name)}">${icon(kind, "rfs-icon-sm rfs-icon-mute")}<span>${esc(it.name)}</span></span>`;
         const path = `${f.path.replace(/\\$/, "")}\\${it.name}`;
+        const rm = removeBtnAttrs(path, it.name);
         return `<tr>
           <td><div class="name">${name} ${flags}<span class="share-info mute">${pct.toFixed(1)}%</span></div></td>
           <td><div class="share" title="${pct.toFixed(1)}%"><span style="inline-size:${pct.toFixed(2)}%"></span></div></td>
@@ -993,7 +1266,7 @@ function renderFolderRows() {
           <td><div class="acts">
             <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-copy="${esc(path)}" title="Copy path" aria-label="Copy path of ${esc(it.name)}">${icon("copy", "rfs-icon-sm")}</button>
             <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(path)}" title="Show in Explorer" aria-label="Show ${esc(it.name)} in Explorer">${icon("folder", "rfs-icon-sm")}</button>
-            <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-recycle="${esc(path)}" data-name="${esc(it.name)}" data-size="${bytes(it.allocated)}" title="Move to Recycle Bin" aria-label="Move ${esc(it.name)} to the Recycle Bin">${icon("trash", "rfs-icon-sm rfs-icon-fail")}</button>
+            <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-recycle="${esc(path)}" data-name="${esc(it.name)}" data-size="${bytes(it.allocated)}" title="${rm.title}" aria-label="${esc(rm.aria)}">${icon("trash", "rfs-icon-sm rfs-icon-fail")}</button>
           </div></td></tr>`;
       }).join("")
     : `<tr><td colspan="6" class="mute">[empty] no items match the filter</td></tr>`;
@@ -1179,7 +1452,7 @@ function wireMap(canvas, getRects, getBasePath) {
     }
     items.push(`<button type="button" role="menuitem" data-copy="${esc(fullPath)}"><span>Copy path</span></button>`);
     items.push(`<button type="button" role="menuitem" data-reveal="${esc(fullPath)}"><span>Show in Explorer</span></button>`);
-    items.push(`<button type="button" role="menuitem" class="is-fault" data-recycle="${esc(fullPath)}" data-name="${esc(r.name)}" data-size="${bytes(r.allocated)}"><span>Move to Recycle Bin...</span></button>`);
+    items.push(`<button type="button" role="menuitem" class="is-fault" data-recycle="${esc(fullPath)}" data-name="${esc(r.name)}" data-size="${bytes(r.allocated)}"><span>${isPermanentPath(fullPath) ? "Delete permanently…" : "Move to Recycle Bin…"}</span></button>`);
     menu.innerHTML = items.join("");
     menu.hidden = false;
     const x = Math.min(e.clientX, window.innerWidth - menu.offsetWidth - 10);
@@ -1270,6 +1543,7 @@ function renderFiles() {
     ? rows.map((f) => {
         let folder = f.path.slice(0, f.path.lastIndexOf("\\"));
         if (folder.endsWith(":")) folder += "\\";
+        const rm = removeBtnAttrs(f.path, f.name);
         return `<tr>
           <td><span class="name">${icon("file", "rfs-icon-sm rfs-icon-mute")}<span title="${esc(f.name)}">${esc(f.name)}</span></span></td>
           <td><div class="folder" title="${esc(folder)}">${esc(folder)}</div></td>
@@ -1279,7 +1553,7 @@ function renderFiles() {
             <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-jump="${esc(f.path)}" title="View in Folders" aria-label="View ${esc(f.name)} in Folders">${icon("search", "rfs-icon-sm")}</button>
             <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-copy="${esc(f.path)}" title="Copy path" aria-label="Copy path of ${esc(f.name)}">${icon("copy", "rfs-icon-sm")}</button>
             <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(f.path)}" title="Show in Explorer" aria-label="Show ${esc(f.name)} in Explorer">${icon("folder", "rfs-icon-sm")}</button>
-            <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-recycle="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${bytes(f.allocated)}" title="Move to Recycle Bin" aria-label="Move ${esc(f.name)} to the Recycle Bin">${icon("trash", "rfs-icon-sm rfs-icon-fail")}</button>
+            <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-recycle="${esc(f.path)}" data-name="${esc(f.name)}" data-size="${bytes(f.allocated)}" title="${rm.title}" aria-label="${esc(rm.aria)}">${icon("trash", "rfs-icon-sm rfs-icon-fail")}</button>
           </div></td></tr>`;
       }).join("")
     : `<tr><td colspan="5" class="mute">${state.summary ? "[empty] no files match the filter" : "[empty] scan a drive first"}</td></tr>`;
@@ -1355,6 +1629,7 @@ function renderDupes() {
     <div class="hash mono"><b>SHA-256</b> <span>${esc(g.hash)}</span></div>
     <div class="dupe-files">${g.files.map((f) => {
       const name = f.path.split("\\").pop();
+      const rm = removeBtnAttrs(f.path, name);
       return `<div class="dupe-file">
         <div>
           <div class="file-label"><strong>${esc(name)}</strong>${f.keep_recommended ? `<span class="rfs-badge b-ok dupe-keep-tag" title="${esc(f.keep_reason || "Recommended copy to keep")}"><span class="k">[keep]</span></span>` : ""}</div>
@@ -1364,7 +1639,7 @@ function renderDupes() {
         <div class="acts">
           <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-jump="${esc(f.path)}" title="View in Folders" aria-label="View ${esc(name)} in Folders">${icon("search", "rfs-icon-sm")}</button>
           <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(f.path)}" title="Show in Explorer" aria-label="Show ${esc(name)} in Explorer">${icon("folder", "rfs-icon-sm")}</button>
-          <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-recycle="${esc(f.path)}" data-name="${esc(name)}" data-size="${bytes(g.size)}" title="Move copy to Recycle Bin" aria-label="Move ${esc(name)} to the Recycle Bin">${icon("trash", "rfs-icon-sm rfs-icon-fail")}</button>
+          <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-recycle="${esc(f.path)}" data-name="${esc(name)}" data-size="${bytes(g.size)}" title="${rm.title}" aria-label="${esc(rm.aria)}">${icon("trash", "rfs-icon-sm rfs-icon-fail")}</button>
         </div>
       </div>`;
     }).join("")}</div>
@@ -1429,36 +1704,52 @@ function drainPendingLeftovers() {
   openLeftoversPrompt(next);
 }
 
-for (const dlgId of ["#leftovers-dlg", "#confirm", "#search-dlg", "#settings-dlg", "#elevate-dlg", "#plan-dlg"]) {
+for (const dlgId of ["#choose-scan", "#unc-dlg", "#leftovers-dlg", "#confirm", "#search-dlg", "#settings-dlg", "#elevate-dlg", "#plan-dlg"]) {
   $(dlgId).addEventListener("close", () => {
     setTimeout(drainPendingLeftovers, 50);
   });
 }
 
+const canRemoveLeftover = (it) => Boolean(it.can_recycle || it.can_delete_permanent);
+
 function syncLeftoverButtons() {
-  const chosen = leftoverItems.filter((it) => it.can_recycle && leftoverSelected.has(it.path));
-  const recyclable = leftoverItems.filter((it) => it.can_recycle);
+  const chosen = leftoverItems.filter((it) => canRemoveLeftover(it) && leftoverSelected.has(it.path));
+  const removable = leftoverItems.filter(canRemoveLeftover);
+  const anyPerm = chosen.some((it) => it.can_delete_permanent)
+    || (!chosen.length && removable.length > 0 && removable.every((it) => it.can_delete_permanent));
   const btn = $("#left-recycle-btn");
-  btn.hidden = recyclable.length === 0;
+  btn.hidden = removable.length === 0;
   btn.disabled = chosen.length === 0;
   const total = chosen.reduce((a, it) => a + it.bytes, 0);
-  btn.textContent = chosen.length
-    ? `Move ${chosen.length} to Recycle Bin (${bytes(total)})`
-    : "Move selected to Recycle Bin";
+  if (anyPerm) {
+    btn.textContent = chosen.length
+      ? `Delete ${chosen.length} selected (${bytes(total)})`
+      : "Delete selected permanently";
+  } else {
+    btn.textContent = chosen.length
+      ? `Move ${chosen.length} to Recycle Bin (${bytes(total)})`
+      : "Move selected to Recycle Bin";
+  }
   const allBtn = $("#left-select-all");
-  allBtn.hidden = recyclable.length === 0;
-  const allOn = recyclable.length > 0 && recyclable.every((it) => leftoverSelected.has(it.path));
+  allBtn.hidden = removable.length === 0;
+  const allOn = removable.length > 0 && removable.every((it) => leftoverSelected.has(it.path));
   allBtn.textContent = allOn ? "Deselect all" : "Select all";
 }
 
 function renderLeftoverRows() {
   $("#left-list").innerHTML = leftoverItems.map((it) => {
-    const check = it.can_recycle
+    const removable = canRemoveLeftover(it);
+    const check = removable
       ? `<input type="checkbox" class="rfs-check" data-left-sel="${esc(it.path)}" ${leftoverSelected.has(it.path) ? "checked" : ""} aria-label="Select ${esc(it.path)}">`
       : `<span class="rfs-badge b-steel"><span class="k">[i]</span></span>`;
+    const suffix = it.can_delete_permanent
+      ? " · network/removable (permanent delete — no Recycle Bin)"
+      : removable
+        ? ""
+        : " · protected path (open in Explorer to remove manually)";
     return `<div class="left-row">
       <div class="check-slot">${check}</div>
-      <div><div class="path mono">${esc(it.path)}</div><span class="mute">${esc(it.location)}${it.can_recycle ? "" : " · protected path (open in Explorer to remove manually)"}</span></div>
+      <div><div class="path mono">${esc(it.path)}</div><span class="mute">${esc(it.location)}${suffix}</span></div>
       <span class="mono">${bytes(it.bytes)}</span>
       <div class="acts">
         <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(it.path)}" title="Show in Explorer" aria-label="Show ${esc(it.path)} in Explorer">${icon("folder", "rfs-icon-sm")}</button>
@@ -1474,7 +1765,7 @@ function openLeftoversPrompt({ name, items, postUninstall }) {
   leftoverAppName = name;
   leftoverItems = [...(items || [])];
   leftoverSelected.clear();
-  dlg.classList.toggle("is-destructive", Boolean(postUninstall && leftoverItems.some((i) => i.can_recycle)));
+  dlg.classList.toggle("is-destructive", Boolean(postUninstall && leftoverItems.some(canRemoveLeftover)));
   const badgeEl = $("#left-badge");
   if (postUninstall) {
     badgeEl.className = "rfs-badge b-warn";
@@ -1493,9 +1784,13 @@ function openLeftoversPrompt({ name, items, postUninstall }) {
     syncLeftoverButtons();
   } else {
     const total = leftoverItems.reduce((a, x) => a + x.bytes, 0);
+    const hasPerm = leftoverItems.some((it) => it.can_delete_permanent);
+    const verb = hasPerm
+      ? "remove (local folders go to Recycle Bin; network/removable folders delete permanently)"
+      : "move to the Recycle Bin";
     $("#left-p").textContent = postUninstall
-      ? `${name} was uninstalled, leaving ${leftoverItems.length} associated folder${leftoverItems.length > 1 ? "s" : ""} (${bytes(total)}). Nothing is removed automatically — tick any folders you want moved to the Recycle Bin, or press Keep files.`
-      : `${leftoverItems.length} associated folder${leftoverItems.length > 1 ? "s" : ""} (${bytes(total)}). Tick any folders to move to the Recycle Bin (usually only after uninstalling ${name}).`;
+      ? `${name} was uninstalled, leaving ${leftoverItems.length} associated folder${leftoverItems.length > 1 ? "s" : ""} (${bytes(total)}). Nothing is removed automatically — tick any folders you want to ${verb}, or press Keep files.`
+      : `${leftoverItems.length} associated folder${leftoverItems.length > 1 ? "s" : ""} (${bytes(total)}). Tick any folders to ${verb} (usually only after uninstalling ${name}).`;
     renderLeftoverRows();
   }
   if (!dlg.open) openDialog(dlg);
@@ -1503,7 +1798,7 @@ function openLeftoversPrompt({ name, items, postUninstall }) {
 }
 
 $("#left-select-all").addEventListener("click", () => {
-  const rec = leftoverItems.filter((it) => it.can_recycle);
+  const rec = leftoverItems.filter(canRemoveLeftover);
   const allOn = rec.length > 0 && rec.every((it) => leftoverSelected.has(it.path));
   for (const it of rec) allOn ? leftoverSelected.delete(it.path) : leftoverSelected.add(it.path);
   renderLeftoverRows();
@@ -1519,10 +1814,17 @@ document.addEventListener("change", (e) => {
 $("#left-recycle-btn").addEventListener("click", async () => {
   const session = leftoverSession;
   const appName = leftoverAppName;
-  const chosen = leftoverItems.filter((it) => it.can_recycle && leftoverSelected.has(it.path));
+  const chosen = leftoverItems.filter((it) => canRemoveLeftover(it) && leftoverSelected.has(it.path));
   if (!chosen.length) return;
   const total = chosen.reduce((a, it) => a + it.bytes, 0);
-  const ok = await confirmAction({
+  const permCount = chosen.filter((it) => it.can_delete_permanent).length;
+  const ok = await confirmAction(permCount > 0 ? {
+    title: `Remove ${chosen.length} folder${chosen.length > 1 ? "s" : ""} for ${appName}?`,
+    copy: `Are you sure? ${permCount} folder${permCount > 1 ? "s are" : " is"} on a network or removable drive with no Windows Recycle Bin and will be permanently deleted.${permCount < chosen.length ? " Local fixed-drive folders will move to the Recycle Bin." : ""}`,
+    items: chosen.map((it) => [it.path, bytes(it.bytes)]),
+    confirmLabel: `Delete ${bytes(total)}`,
+    kind: "permanent deletion",
+  } : {
     title: `Move ${chosen.length} folder${chosen.length > 1 ? "s" : ""} for ${appName} to the Recycle Bin?`,
     copy: "Are you sure? These folders will move to the Recycle Bin. You can restore them from there until the bin is emptied.",
     items: chosen.map((it) => [it.path, bytes(it.bytes)]),
@@ -1530,13 +1832,15 @@ $("#left-recycle-btn").addEventListener("click", async () => {
   });
   if (!ok || session !== leftoverSession) return;
   $("#left-recycle-btn").disabled = true;
-  let freed = 0, failed = 0;
+  let freed = 0, skipped = 0, failed = 0;
   for (const it of chosen) {
     try {
-      const out = await invoke("act", { action: { kind: "recycle", path: it.path }, id: null });
+      const kind = it.can_delete_permanent ? "delete_permanent" : "recycle";
+      const out = await invoke("act", { action: { kind, path: it.path }, id: null });
       if (out.ok) {
         freed += out.freed;
-        if (session === leftoverSession) {
+        skipped += out.skipped || 0;
+        if (session === leftoverSession && !(out.skipped > 0)) {
           leftoverSelected.delete(it.path);
           leftoverItems = leftoverItems.filter((x) => x.path !== it.path);
         }
@@ -1549,7 +1853,8 @@ $("#left-recycle-btn").addEventListener("click", async () => {
       toast("fail", String(e));
     }
   }
-  toast(failed ? "warn" : "ok", `Moved ${chosen.length - failed} folder${chosen.length - failed === 1 ? "" : "s"} to the Recycle Bin (${bytes(freed)})${failed ? `; ${failed} failed` : ""}.`);
+  const doneCount = chosen.length - failed;
+  toast(failed || skipped ? "warn" : "ok", `${permCount > 0 ? "Removed" : "Moved"} ${doneCount} folder${doneCount === 1 ? "" : "s"} (${bytes(freed)})${skipped ? `; ${num(skipped)} items in use were skipped` : ""}${failed ? `; ${failed} failed` : ""}.`);
   if (session === leftoverSession) {
     if (!leftoverItems.length) $("#leftovers-dlg").close();
     else renderLeftoverRows();
@@ -1851,6 +2156,7 @@ async function runSearch() {
       ? rep.items.map((h) => {
           let folder = h.path.slice(0, h.path.lastIndexOf("\\"));
           if (folder.endsWith(":")) folder += "\\";
+          const rm = removeBtnAttrs(h.path, h.name);
           return `<tr>
             <td><span class="name">${icon(h.is_dir ? "folder" : "file", "rfs-icon-sm rfs-icon-mute")}<span title="${esc(h.name)}">${esc(h.name)}</span></span></td>
             <td><div class="folder" title="${esc(folder)}">${esc(folder)}</div></td>
@@ -1860,7 +2166,7 @@ async function runSearch() {
               <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-jump="${esc(h.path)}" title="View in Folders" aria-label="View ${esc(h.name)} in Folders">${icon("search", "rfs-icon-sm")}</button>
               <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-copy="${esc(h.path)}" title="Copy path" aria-label="Copy path of ${esc(h.name)}">${icon("copy", "rfs-icon-sm")}</button>
               <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-reveal="${esc(h.path)}" title="Show in Explorer" aria-label="Show ${esc(h.name)} in Explorer">${icon("folder", "rfs-icon-sm")}</button>
-              <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-recycle="${esc(h.path)}" data-name="${esc(h.name)}" data-size="${bytes(h.allocated)}" title="Move to Recycle Bin" aria-label="Move ${esc(h.name)} to the Recycle Bin">${icon("trash", "rfs-icon-sm rfs-icon-fail")}</button>
+              <button class="rfs-btn rfs-btn-ghost rfs-btn-sm icon-btn" type="button" data-recycle="${esc(h.path)}" data-name="${esc(h.name)}" data-size="${bytes(h.allocated)}" title="${rm.title}" aria-label="${esc(rm.aria)}">${icon("trash", "rfs-icon-sm rfs-icon-fail")}</button>
             </div></td></tr>`;
         }).join("")
       : `<tr><td colspan="5" class="mute">[empty] no matching items</td></tr>`;
@@ -2037,6 +2343,7 @@ function planActionTag(action) {
   switch (action.kind) {
     case "clear_contents": return badge("warn", "empty", "Empty folder");
     case "recycle": return badge("warn", "recycle", "Recycle Bin");
+    case "delete_permanent": return badge("fail", "!", "Permanent delete");
     case "empty_recycle_bin": return badge("warn", "bin", "Empty Recycle Bin");
     case "compress_lzx": return badge("steel", "lzx", "Compress (LZX)");
     case "uninstall": return badge("warn", "app", "Uninstall");
@@ -2360,21 +2667,28 @@ $("#plan-exec-btn").addEventListener("click", async () => {
   const items = plan.items.filter(item => planSelected.has(item.item_id));
   if (!items.length) return;
   const actions = {
-    clear_contents:"Empty permanently", empty_recycle_bin:"Empty permanently", uninstall:"Uninstall",
-    recycle:"Move to Recycle Bin", compress_lzx:"Compress",
+    clear_contents: "Empty permanently",
+    delete_permanent: "Delete permanently",
+    empty_recycle_bin: "Empty permanently",
+    uninstall: "Uninstall",
+    recycle: "Move to Recycle Bin",
+    compress_lzx: "Compress",
   };
-  const permanent = items.some(it => ["clear_contents", "empty_recycle_bin"].includes(it.action.kind));
+  const hasPermDelete = items.some((it) => it.action.kind === "delete_permanent");
+  const permanent = items.some((it) => ["clear_contents", "empty_recycle_bin", "delete_permanent"].includes(it.action.kind));
   const ok = await confirmAction({
     title: "Apply " + items.length + (items.length === 1 ? " change?" : " changes?"),
-    copy: permanent
-      ? "Check each location. Permanently emptied files can’t be restored from the Recycle Bin."
-      : "Disk Sift will apply only the changes listed below.",
-    items: items.map(it => [
+    copy: hasPermDelete
+      ? "Check each location. Selected items on network or removable drives have no Recycle Bin and will be permanently deleted."
+      : permanent
+        ? "Check each location. Permanently emptied files can’t be restored from the Recycle Bin."
+        : "Disk Sift will apply only the changes listed below.",
+    items: items.map((it) => [
       (actions[it.action.kind] || it.action.kind) + " · " + (planActionPath(it.action) || it.title || it.item_id),
       bytes(it.estimated_bytes || 0),
     ]),
-    confirmLabel: "Apply changes",
-    kind: "Review changes",
+    confirmLabel: hasPermDelete ? "Delete permanently & apply" : "Apply changes",
+    kind: hasPermDelete ? "permanent deletion" : "Review changes",
   });
   if (!ok || activePlan !== plan || planExecuting || !$("#plan-dlg").open) return;
   planExecuting = true;
@@ -2405,7 +2719,7 @@ $("#plan-exec-btn").addEventListener("click", async () => {
 });
 
 function hasBlockingModal() {
-  return ["#choose-scan", "#confirm", "#leftovers-dlg", "#settings-dlg", "#elevate-dlg", "#plan-dlg"].some((sel) => $(sel).open);
+  return ["#choose-scan", "#unc-dlg", "#confirm", "#leftovers-dlg", "#settings-dlg", "#elevate-dlg", "#plan-dlg"].some((sel) => $(sel).open);
 }
 
 // ---------- keyboard shortcuts ----------

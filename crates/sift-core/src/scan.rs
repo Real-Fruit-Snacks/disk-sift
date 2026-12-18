@@ -90,11 +90,27 @@ struct DirScan {
     dirs: Vec<DirScan>,
 }
 
-/// Normalizes `C:`, `c:/`, `C:\`, and relative paths (`.`, `.\sub`) into a
-/// clean absolute Windows path.
+/// Normalizes `C:`, `c:/`, `C:\`, relative paths (`.`, `.\sub`), and UNC paths
+/// (`\\server\share\...`, `\\?\UNC\server\share\...`) into a clean absolute
+/// Windows path.
 pub fn normalize_root(root: &str) -> String {
     let trimmed = root.trim();
     let mut r = trimmed.replace('/', "\\");
+    if let Some(rest) = r.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest
+            .get(..4)
+            .filter(|h| h.eq_ignore_ascii_case(r"UNC\"))
+            .map(|_| &rest[4..])
+        {
+            r = format!(r"\\{unc}");
+        } else if rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\'
+        {
+            r = rest.to_string();
+        }
+    }
     if r.len() == 2 && r.as_bytes()[0].is_ascii_alphabetic() && r.ends_with(':') {
         r.push('\\');
     }
@@ -130,9 +146,36 @@ pub fn normalize_root(root: &str) -> String {
         } else {
             format!("{drive}:\\{}", parts.join("\\"))
         };
+    } else if let Some(unc) = r.strip_prefix(r"\\") {
+        if !unc.starts_with('.') && !unc.starts_with('?') && !unc.starts_with('\\') {
+            let mut segs = unc.split('\\');
+            let server = segs.next().unwrap_or("");
+            let share = segs.next().unwrap_or("");
+            if !server.is_empty() && !share.is_empty() {
+                let mut parts: Vec<&str> = Vec::new();
+                for seg in segs {
+                    match seg {
+                        "" | "." => {}
+                        ".." => {
+                            parts.pop();
+                        }
+                        other => parts.push(other),
+                    }
+                }
+                r = if parts.is_empty() {
+                    format!(r"\\{server}\{share}")
+                } else {
+                    format!(r"\\{server}\{share}\{}", parts.join("\\"))
+                };
+            }
+        }
     }
-    if r.len() > 3 {
+    if r.len() > 3 && !r.starts_with(r"\\") {
         while r.ends_with('\\') {
+            r.pop();
+        }
+    } else if r.starts_with(r"\\") {
+        while r.ends_with('\\') && r.len() > 2 {
             r.pop();
         }
     }
@@ -142,21 +185,43 @@ pub fn normalize_root(root: &str) -> String {
     r
 }
 
-/// Validates that `raw` refers to a non-empty local (non-UNC, non-device,
-/// non-remote) drive or folder path, returning its normalized root.
-pub fn validate_local_scan_root(raw: &str) -> Result<String, String> {
+/// Validates a scan root path (local fixed, mapped network, removable, RAM, or
+/// — when `allow_unc` is true — direct `\\server\share` UNC paths). Device and
+/// NT namespace paths (`\\.\...`, `\\?\GLOBALROOT\...`) are always rejected.
+pub fn validate_scan_root(raw: &str, allow_unc: bool) -> Result<String, String> {
     let trimmed = raw.trim().trim_matches('"').trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("path must not be empty or contain NUL".into());
     }
     let slashed = trimmed.replace('/', "\\");
-    if slashed.starts_with(r"\\") {
-        return Err("UNC and device paths are not allowed".into());
+    if slashed.starts_with(r"\\.\") {
+        return Err("Windows device paths are not allowed".into());
+    }
+    if let Some(rest) = slashed.strip_prefix(r"\\?\") {
+        let is_unc_ext = rest
+            .get(..4)
+            .is_some_and(|h| h.eq_ignore_ascii_case(r"UNC\"));
+        let is_drive_ext = rest.len() >= 3
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest.as_bytes()[1] == b':'
+            && rest.as_bytes()[2] == b'\\';
+        if !is_unc_ext && !is_drive_ext {
+            return Err("Windows NT and device paths are not allowed".into());
+        }
     }
     let norm = normalize_root(&slashed);
+    if norm.starts_with(r"\\") {
+        if !allow_unc {
+            return Err(
+                "raw UNC paths are not allowed via MCP; map the share to a drive letter or scan it directly in disk-sift"
+                    .into(),
+            );
+        }
+        return crate::actions::normalize_target_path(&norm);
+    }
     let b = norm.as_bytes();
     if b.len() < 3 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
-        return Err("only local drive or folder paths are allowed".into());
+        return Err("only drive letter or \\\\server\\share paths are allowed".into());
     }
     let drive_root: Vec<u16> = format!("{}:\\", (b[0] as char).to_ascii_uppercase())
         .encode_utf16()
@@ -164,11 +229,27 @@ pub fn validate_local_scan_root(raw: &str) -> Result<String, String> {
         .collect();
     let dtype =
         unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(drive_root.as_ptr()) };
-    // Reject DRIVE_UNKNOWN (0), DRIVE_NO_ROOT_DIR (1), and DRIVE_REMOTE (4).
-    if matches!(dtype, 0 | 1 | 4) {
-        return Err("only local (non-network) drives are allowed".into());
+    // Reject DRIVE_UNKNOWN (0) and DRIVE_NO_ROOT_DIR (1). Allow fixed (3),
+    // mapped network (4), removable (2), optical (5), and RAM (6) drives.
+    if matches!(dtype, 0 | 1) {
+        return Err("drive letter is not mounted or does not exist".into());
     }
     Ok(norm)
+}
+
+/// Validates that `raw` refers to a mounted drive letter (fixed, mapped
+/// network, removable, or RAM) — rejecting raw unmapped UNC and device paths
+/// to prevent unsolicited outbound SMB/NTLM connections.
+pub fn validate_local_scan_root(raw: &str) -> Result<String, String> {
+    validate_scan_root(raw, false)
+}
+
+fn resolve_file_alloc(alloc: u64, size: u64, cloud: bool, fallback_alloc_to_size: bool) -> u64 {
+    if fallback_alloc_to_size && !cloud && alloc == 0 && size > 0 {
+        size
+    } else {
+        alloc
+    }
 }
 
 fn join(parent: &str, name: &str) -> String {
@@ -187,6 +268,7 @@ fn scan_dir(
     name: Box<str>,
     modified: u64,
     flags: u8,
+    fallback_alloc_to_size: bool,
     progress: &Progress,
 ) -> DirScan {
     let mut out = DirScan {
@@ -244,7 +326,8 @@ fn scan_dir(
                 f,
             ));
         } else {
-            bytes = bytes.saturating_add(e.alloc);
+            let alloc = resolve_file_alloc(e.alloc, e.size, cloud, fallback_alloc_to_size);
+            bytes = bytes.saturating_add(alloc);
             let mut f = 0u8;
             if cloud {
                 f |= FLAG_CLOUD;
@@ -255,7 +338,7 @@ fn scan_dir(
             out.files.push(FileRec {
                 name: e.name.into_boxed_str(),
                 size: e.size,
-                alloc: e.alloc,
+                alloc,
                 modified: e.modified,
                 accessed: e.accessed,
                 flags: f,
@@ -279,12 +362,20 @@ fn scan_dir(
             return None;
         }
         let p = join(path, &n);
+        let child_handle = match ntdir::open_child(&handle, &w) {
+            Ok(h) => Ok(h),
+            Err(ntdir::ListError::Denied) => Err(ntdir::ListError::Denied),
+            // Some SMB/DFS/VDI redirectors reject handle-relative
+            // NtOpenFile; fall back to an absolute extended-path open.
+            Err(_) => ntdir::open_path(&p),
+        };
         Some(scan_dir(
-            ntdir::open_child(&handle, &w),
+            child_handle,
             &p,
             n,
             m,
             f,
+            fallback_alloc_to_size,
             progress,
         ))
     };
@@ -384,12 +475,22 @@ fn flatten(root: DirScan, root_path: &str, capacity: usize) -> Tree {
 }
 
 /// Scans `root` and returns the full tree. Uses direct NTFS `$MFT` reading
-/// when elevated on a drive root, falling back to a parallel folder walk.
+/// when elevated on a fixed drive root, falling back to a parallel folder walk
+/// (with SMB-friendly concurrency caps and handle fallbacks on network shares).
 pub fn scan(root: &str, opts: &ScanOptions, progress: &Progress) -> ScanResult {
     let start = Instant::now();
     let root = normalize_root(root);
+    let kind = crate::drives::drive_kind_for_path(&root);
+    let is_fixed = kind == Some(crate::drives::DriveKind::Fixed);
+    let is_remote = kind == Some(crate::drives::DriveKind::Network);
+    let fallback_alloc_to_size = !is_fixed;
 
-    if opts.allow_mft && root.len() == 3 && root.ends_with(":\\") && crate::elevate::is_elevated() {
+    if opts.allow_mft
+        && is_fixed
+        && root.len() == 3
+        && root.ends_with(":\\")
+        && crate::elevate::is_elevated()
+    {
         if let Ok(res) = crate::mft::scan_ntfs_mft(&root, progress) {
             return res;
         }
@@ -404,7 +505,12 @@ pub fn scan(root: &str, opts: &ScanOptions, progress: &Progress) -> ScanResult {
         .map(|n| n.get())
         .unwrap_or(4);
     let threads = if opts.threads == 0 {
-        max_threads
+        if is_remote {
+            // Avoid saturating SMB credits or VDI file-server IOPS.
+            max_threads.min(6)
+        } else {
+            max_threads
+        }
     } else {
         opts.threads.min(max_threads.saturating_mul(4).max(16))
     };
@@ -416,8 +522,26 @@ pub fn scan(root: &str, opts: &ScanOptions, progress: &Progress) -> ScanResult {
         .or_else(|_| rayon::ThreadPoolBuilder::new().num_threads(1).build());
 
     let top = match pool {
-        Ok(p) => p.install(|| scan_dir(ntdir::open_path(&root), &root, "".into(), 0, 0, progress)),
-        Err(_) => scan_dir(ntdir::open_path(&root), &root, "".into(), 0, 0, progress),
+        Ok(p) => p.install(|| {
+            scan_dir(
+                ntdir::open_path(&root),
+                &root,
+                "".into(),
+                0,
+                0,
+                fallback_alloc_to_size,
+                progress,
+            )
+        }),
+        Err(_) => scan_dir(
+            ntdir::open_path(&root),
+            &root,
+            "".into(),
+            0,
+            0,
+            fallback_alloc_to_size,
+            progress,
+        ),
     };
     let files = progress.files.load(Ordering::Relaxed);
     let dirs = progress.dirs.load(Ordering::Relaxed);
@@ -445,12 +569,38 @@ mod tests {
         assert_eq!(normalize_root("C:/"), "C:\\");
         assert_eq!(normalize_root("C:\\Users\\"), "C:\\Users");
         assert_eq!(normalize_root(r"C:\Users\a\..\b\."), r"C:\Users\b");
+        assert_eq!(
+            normalize_root(r"\\fileserver\share\a\..\b\."),
+            r"\\fileserver\share\b"
+        );
+        assert_eq!(
+            normalize_root(r"\\?\UNC\fileserver\share\"),
+            r"\\fileserver\share"
+        );
         assert!(!normalize_root("..").contains(r"\.."));
         assert!(validate_local_scan_root("//192.0.2.10/share").is_err());
         assert!(validate_local_scan_root(r"/\192.0.2.10/share").is_err());
         assert!(validate_local_scan_root(r"//./GLOBALROOT/Device").is_err());
         assert!(validate_local_scan_root("").is_err());
         assert!(validate_local_scan_root(r"C:\").is_ok());
+        assert_eq!(
+            validate_scan_root(r"\\fileserver\home\", true).unwrap(),
+            r"\\fileserver\home"
+        );
+        assert_eq!(
+            validate_scan_root(r"\\fileserver\users$\alice", true).unwrap(),
+            r"\\fileserver\users$\alice"
+        );
+        assert!(validate_scan_root(r"\\fileserver", true).is_err());
+        assert!(validate_scan_root(r"\\127.0.0.1\C$", true).is_err());
+        assert!(validate_scan_root(r"\\127.0.0.1\ADMIN$", true).is_err());
+        assert!(validate_scan_root(r"\\fileserver\IPC$", true).is_err());
+        assert!(validate_scan_root(r"\\.\PhysicalDrive0", true).is_err());
+        assert!(validate_scan_root(r"\\?\GLOBALROOT\Device", true).is_err());
+        assert_eq!(resolve_file_alloc(0, 4096, false, true), 4096);
+        assert_eq!(resolve_file_alloc(0, 4096, true, true), 0);
+        assert_eq!(resolve_file_alloc(0, 4096, false, false), 0);
+        assert_eq!(resolve_file_alloc(8192, 4096, false, true), 8192);
     }
 
     #[test]

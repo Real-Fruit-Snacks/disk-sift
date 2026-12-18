@@ -39,7 +39,7 @@ enum Command {
         #[arg(long)]
         save: bool,
     },
-    /// List fixed drives with free space.
+    /// List fixed, mapped network, removable, and RAM drives with free space.
     Drives,
     /// List installed apps, sizes and last use.
     Apps,
@@ -576,19 +576,39 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Command::Drives => {
-            let drives = sift_core::drives::fixed_drives();
+            let drives = sift_core::drives::all_drives();
             if cli.json {
                 writeln!(stdout, "{}", serde_json::to_string_pretty(&drives).unwrap()).ok();
             } else {
                 for d in drives {
+                    let kind_tag = match d.kind {
+                        sift_core::drives::DriveKind::Fixed => "local",
+                        sift_core::drives::DriveKind::Network => "network",
+                        sift_core::drives::DriveKind::Removable => "removable",
+                        sift_core::drives::DriveKind::RamDisk => "ramdisk",
+                    };
+                    let space = if d.unavailable {
+                        "offline / unavailable".to_string()
+                    } else {
+                        format!("{} free of {}", human(d.free), human(d.total))
+                    };
+                    let remote = d
+                        .remote_path
+                        .as_deref()
+                        .map(|r| format!("  ({r})"))
+                        .unwrap_or_default();
+                    let note = if !d.supports_recycle_bin {
+                        "  [no Recycle Bin]"
+                    } else {
+                        ""
+                    };
                     writeln!(
                         stdout,
-                        "{} {}  {}  {} free of {}  {}",
+                        "{} {}  [{kind_tag}]  {}  {}  {}{remote}{note}",
                         out.info(),
                         d.root,
                         d.filesystem,
-                        human(d.free),
-                        human(d.total),
+                        space,
                         d.label
                     )
                     .ok();
@@ -724,8 +744,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 .ok();
                 writeln!(
                     stdout,
-                    "  can_recycle={} can_clear={} can_compress_lzx={}",
-                    f.can_recycle, f.can_clear_contents, f.can_compress_lzx
+                    "  drive_kind={} supports_recycle_bin={} can_recycle={} can_delete_permanent={} can_clear={} can_compress_lzx={}",
+                    f.drive_kind
+                        .map(|k| format!("{k:?}").to_ascii_lowercase())
+                        .unwrap_or_else(|| "unknown".into()),
+                    f.supports_recycle_bin,
+                    f.can_recycle,
+                    f.can_delete_permanent,
+                    f.can_clear_contents,
+                    f.can_compress_lzx
                 )
                 .ok();
                 if let Some(ref app) = f.owner.matched_app {
@@ -822,6 +849,17 @@ fn run(cli: Cli) -> Result<(), String> {
                 writeln!(stdout, "{}", serde_json::to_string_pretty(&rep).unwrap()).ok();
             } else {
                 for d in &rep.drives {
+                    if d.unavailable {
+                        writeln!(
+                            stdout,
+                            "{} {}  offline / unavailable  {}",
+                            out.warn(),
+                            d.root,
+                            d.remote_path.as_deref().unwrap_or(&d.label)
+                        )
+                        .ok();
+                        continue;
+                    }
                     let tag = if d.low_space_warning {
                         out.warn()
                     } else {

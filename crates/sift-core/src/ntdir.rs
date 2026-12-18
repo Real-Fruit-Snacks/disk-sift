@@ -125,14 +125,21 @@ thread_local! {
 }
 
 /// Encodes `path` as a NUL-terminated wide string with the `\\?\` prefix so
-/// paths past 260 characters still open.
+/// paths past 260 characters still open (and `\\server\share` becomes
+/// `\\?\UNC\server\share\`).
 pub fn wide_path(path: &str) -> Vec<u16> {
-    let mut s = String::with_capacity(path.len() + 8);
+    let mut s = String::with_capacity(path.len() + 10);
     if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
         s.push_str(path);
     } else if let Some(unc) = path.strip_prefix(r"\\") {
         s.push_str(r"\\?\UNC\");
         s.push_str(unc);
+        // Share roots (`\\server\share`) need a trailing backslash for some SMB
+        // redirectors when opened via `\\?\UNC\`.
+        let trimmed = unc.trim_end_matches('\\');
+        if trimmed.matches('\\').count() == 1 && !s.ends_with('\\') {
+            s.push('\\');
+        }
     } else {
         s.push_str(r"\\?\");
         s.push_str(path);
@@ -400,5 +407,19 @@ mod tests {
         assert_eq!(filetime_to_unix(1), 0);
         assert_eq!(filetime_to_unix(116_444_736_000_000_000), 0);
         assert_eq!(filetime_to_unix(u64::MAX), 1_833_029_933_770);
+    }
+
+    #[test]
+    fn wide_path_formats_local_and_unc_roots() {
+        let decode = |w: Vec<u16>| String::from_utf16_lossy(&w[..w.len() - 1]);
+        assert_eq!(decode(wide_path(r"C:\Temp")), r"\\?\C:\Temp");
+        assert_eq!(
+            decode(wide_path(r"\\fileserver\home")),
+            r"\\?\UNC\fileserver\home\"
+        );
+        assert_eq!(
+            decode(wide_path(r"\\fileserver\home\docs")),
+            r"\\?\UNC\fileserver\home\docs"
+        );
     }
 }

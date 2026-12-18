@@ -18,7 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{
-    measure_path_allocated, normalize_local_path, protected_reason, recycle_bin_size,
+    extended_path, measure_path_allocated, normalize_local_path, normalize_target_path,
+    protected_reason, recycle_bin_size, supports_recycle_bin,
 };
 use crate::apps::App;
 use crate::cache;
@@ -47,6 +48,7 @@ pub enum PlanStatus {
 pub enum PlanAction {
     ClearContents { path: String },
     Recycle { path: String },
+    DeletePermanent { path: String },
     EmptyRecycleBin,
     Uninstall { app_id: String, app_name: String },
     CompressLzx { path: String },
@@ -57,6 +59,7 @@ impl PlanAction {
         match self {
             PlanAction::ClearContents { .. } => "clear_contents",
             PlanAction::Recycle { .. } => "recycle",
+            PlanAction::DeletePermanent { .. } => "delete_permanent",
             PlanAction::EmptyRecycleBin => "empty_recycle_bin",
             PlanAction::Uninstall { .. } => "uninstall",
             PlanAction::CompressLzx { .. } => "compress_lzx",
@@ -67,6 +70,7 @@ impl PlanAction {
         match self {
             PlanAction::ClearContents { path }
             | PlanAction::Recycle { path }
+            | PlanAction::DeletePermanent { path }
             | PlanAction::CompressLzx { path } => path.clone(),
             PlanAction::EmptyRecycleBin => "Recycle Bin (all drives)".into(),
             PlanAction::Uninstall { app_name, app_id } => {
@@ -259,7 +263,7 @@ fn estimate_path_bytes(lex: &str, tree: Option<&Tree>) -> u64 {
             return n.alloc;
         }
     }
-    measure_path_allocated(Path::new(&format!(r"\\?\{lex}")))
+    measure_path_allocated(Path::new(&extended_path(lex)))
 }
 
 /// Validates and stages a new pending [`CleanupPlan`] in `dir`.
@@ -301,12 +305,12 @@ pub fn stage_plan_in(
     for s in &active_suggestions {
         match &s.action {
             Action::ClearContents { path } => {
-                if let Ok(norm) = normalize_local_path(path) {
+                if let Ok(norm) = normalize_target_path(path) {
                     allowed_clear.insert(lower_path(&norm), s.risk);
                 }
             }
             Action::Recycle { path } if s.risk == Risk::Safe => {
-                if let Ok(norm) = normalize_local_path(path) {
+                if let Ok(norm) = normalize_target_path(path) {
                     safe_recycle.insert(lower_path(&norm));
                 }
             }
@@ -381,7 +385,7 @@ pub fn stage_plan_in(
                 });
             }
             PlanAction::ClearContents { ref path } => {
-                let lex = match normalize_local_path(path) {
+                let lex = match normalize_target_path(path) {
                     Ok(v) => v,
                     Err(why) => {
                         push_reject(path.clone(), why);
@@ -419,7 +423,7 @@ pub fn stage_plan_in(
                     );
                     continue;
                 };
-                let ext = format!(r"\\?\{lex}");
+                let ext = extended_path(&lex);
                 let Ok(meta) = fs::symlink_metadata(&ext) else {
                     push_reject(lex, "target cache folder does not exist on disk".into());
                     continue;
@@ -461,8 +465,8 @@ pub fn stage_plan_in(
                     warnings,
                 });
             }
-            PlanAction::Recycle { ref path } => {
-                let lex = match normalize_local_path(path) {
+            PlanAction::Recycle { ref path } | PlanAction::DeletePermanent { ref path } => {
+                let lex = match normalize_target_path(path) {
                     Ok(v) => v,
                     Err(why) => {
                         push_reject(path.clone(), why);
@@ -470,7 +474,7 @@ pub fn stage_plan_in(
                     }
                 };
                 let key = lower_path(&lex);
-                if !seen_keys.insert(format!("recycle:{key}")) {
+                if !seen_keys.insert(format!("remove:{key}")) {
                     continue;
                 }
                 if let Some(other) = find_overlapping_target(&lex, &staged_targets) {
@@ -488,7 +492,7 @@ pub fn stage_plan_in(
                     push_reject(lex, format!("blocked by user policy: {why}"));
                     continue;
                 }
-                let ext = format!(r"\\?\{lex}");
+                let ext = extended_path(&lex);
                 let Ok(meta) = fs::symlink_metadata(&ext) else {
                     push_reject(lex, "target path does not exist on disk".into());
                     continue;
@@ -500,6 +504,13 @@ pub fn stage_plan_in(
                     1
                 };
                 let mut warnings = Vec::new();
+                let has_bin = supports_recycle_bin(&lex);
+                if !has_bin {
+                    warnings.push(
+                        "Permanent delete: network and removable drives have no Windows Recycle Bin and cannot be undone locally."
+                            .into(),
+                    );
+                }
                 if is_cloud {
                     warnings.push("Online-only cloud placeholder: freeing 0 bytes on disk".into());
                 }
@@ -546,12 +557,23 @@ pub fn stage_plan_in(
                 } else {
                     estimate_path_bytes(&lex, tree)
                 };
-                let risk = if safe_recycle.contains(&key) {
-                    Risk::Safe
+                // Fixed local drives always use Recycle Bin (even if caller asked for
+                // delete_permanent); network/removable drives always use DeletePermanent
+                // and are clamped to Review risk.
+                let (risk, action) = if has_bin {
+                    let r = if safe_recycle.contains(&key) {
+                        Risk::Safe
+                    } else {
+                        Risk::Review
+                    };
+                    (r, PlanAction::Recycle { path: lex.clone() })
                 } else {
-                    Risk::Review
+                    (
+                        Risk::Review,
+                        PlanAction::DeletePermanent { path: lex.clone() },
+                    )
                 };
-                staged_targets.push(lex.clone());
+                staged_targets.push(lex);
                 let id = format!("item-{}", accepted.len() + 1);
                 accepted.push(PlanItem {
                     item_id: id,
@@ -559,7 +581,7 @@ pub fn stage_plan_in(
                     category: item_cat,
                     reason: item_reason,
                     risk,
-                    action: PlanAction::Recycle { path: lex },
+                    action,
                     estimated_bytes: bytes,
                     warnings,
                 });
@@ -786,12 +808,12 @@ pub fn reverify_plan_for_display(
     for s in &active_suggestions {
         match &s.action {
             Action::ClearContents { path } => {
-                if let Ok(norm) = normalize_local_path(path) {
+                if let Ok(norm) = normalize_target_path(path) {
                     allowed_clear.insert(lower_path(&norm), s.risk);
                 }
             }
             Action::Recycle { path } if s.risk == Risk::Safe => {
-                if let Ok(norm) = normalize_local_path(path) {
+                if let Ok(norm) = normalize_target_path(path) {
                     safe_recycle.insert(lower_path(&norm));
                 }
             }
@@ -801,6 +823,7 @@ pub fn reverify_plan_for_display(
 
     let is_pending = plan.status == PlanStatus::Pending;
     for item in &mut plan.items {
+        let is_perm_action = matches!(item.action, PlanAction::DeletePermanent { .. });
         let mut push_warn = |msg: String| {
             if !item.warnings.iter().any(|w| w == &msg) {
                 item.warnings.push(msg);
@@ -816,7 +839,7 @@ pub fn reverify_plan_for_display(
                     }
                 }
             }
-            PlanAction::ClearContents { path } => match normalize_local_path(path) {
+            PlanAction::ClearContents { path } => match normalize_target_path(path) {
                 Ok(lex) => {
                     let key = lower_path(&lex);
                     let clear_risk = allowed_clear
@@ -851,59 +874,79 @@ pub fn reverify_plan_for_display(
                     }
                 }
             },
-            PlanAction::Recycle { path } => match normalize_local_path(path) {
-                Ok(lex) => {
-                    let key = lower_path(&lex);
-                    item.risk = if safe_recycle.contains(&key) {
-                        Risk::Safe
-                    } else {
-                        Risk::Review
-                    };
-                    if is_pending {
-                        let ext = format!(r"\\?\{lex}");
-                        if let Ok(meta) = fs::symlink_metadata(&ext) {
-                            let (is_link, is_cloud) = is_link_or_cloud(&meta);
-                            let hard_links = if !meta.is_dir() && !is_link && !is_cloud {
-                                forensics::file_hard_link_count(&lex)
-                            } else {
-                                1
-                            };
-                            item.estimated_bytes = if is_link || is_cloud || hard_links > 1 {
-                                0
-                            } else {
-                                estimate_path_bytes(&lex, tree)
-                            };
-                            if policy.protect_dirty_git_repos && meta.is_dir() && !is_link {
-                                if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
-                                    if (repo.is_git_repo || repo.scan_truncated)
-                                        && !repo.is_rebuildable_artifact
-                                        && !repo.safe_to_delete_target
-                                    {
-                                        push_warn(
-                                            "Blocked by user policy: dirty or unverified Git repository"
-                                                .into(),
-                                        );
+            PlanAction::Recycle { path } | PlanAction::DeletePermanent { path } => {
+                match normalize_target_path(path) {
+                    Ok(lex) => {
+                        let key = lower_path(&lex);
+                        let has_bin = supports_recycle_bin(&lex);
+                        item.risk = if !is_perm_action && has_bin && safe_recycle.contains(&key) {
+                            Risk::Safe
+                        } else {
+                            Risk::Review
+                        };
+                        if is_pending {
+                            if !has_bin {
+                                push_warn(
+                                    "Permanent delete: network and removable drives have no Windows Recycle Bin and cannot be undone locally."
+                                        .into(),
+                                );
+                            }
+                            if is_perm_action && has_bin {
+                                push_warn(
+                                    "Tampered plan: local fixed drive must use Recycle Bin; execution will be blocked"
+                                        .into(),
+                                );
+                            } else if !is_perm_action && !has_bin {
+                                push_warn(
+                                    "Target drive has no Recycle Bin; recycle will be blocked"
+                                        .into(),
+                                );
+                            }
+                            let ext = extended_path(&lex);
+                            if let Ok(meta) = fs::symlink_metadata(&ext) {
+                                let (is_link, is_cloud) = is_link_or_cloud(&meta);
+                                let hard_links = if !meta.is_dir() && !is_link && !is_cloud {
+                                    forensics::file_hard_link_count(&lex)
+                                } else {
+                                    1
+                                };
+                                item.estimated_bytes = if is_link || is_cloud || hard_links > 1 {
+                                    0
+                                } else {
+                                    estimate_path_bytes(&lex, tree)
+                                };
+                                if policy.protect_dirty_git_repos && meta.is_dir() && !is_link {
+                                    if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
+                                        if (repo.is_git_repo || repo.scan_truncated)
+                                            && !repo.is_rebuildable_artifact
+                                            && !repo.safe_to_delete_target
+                                        {
+                                            push_warn(
+                                                "Blocked by user policy: dirty or unverified Git repository"
+                                                    .into(),
+                                            );
+                                        }
                                     }
                                 }
+                            } else {
+                                item.estimated_bytes = 0;
                             }
-                        } else {
+                            if let Some(why) = protected_reason(&lex) {
+                                push_warn(format!("Blocked by OS guard: {why}"));
+                            } else if let Some(why) = policy.policy_reason(&lex, tree, true) {
+                                push_warn(format!("Blocked by user policy: {why}"));
+                            }
+                        }
+                    }
+                    Err(why) => {
+                        item.risk = Risk::Review;
+                        if is_pending {
                             item.estimated_bytes = 0;
-                        }
-                        if let Some(why) = protected_reason(&lex) {
-                            push_warn(format!("Blocked by OS guard: {why}"));
-                        } else if let Some(why) = policy.policy_reason(&lex, tree, true) {
-                            push_warn(format!("Blocked by user policy: {why}"));
+                            push_warn(format!("Invalid target path: {why}"));
                         }
                     }
                 }
-                Err(why) => {
-                    item.risk = Risk::Review;
-                    if is_pending {
-                        item.estimated_bytes = 0;
-                        push_warn(format!("Invalid target path: {why}"));
-                    }
-                }
-            },
+            }
             PlanAction::CompressLzx { path } => {
                 item.risk = Risk::Safe;
                 if is_pending {
@@ -1542,6 +1585,67 @@ mod tests {
             stage_res.is_err(),
             "expected both truncated dir and nonexistent ClearContents to be rejected"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn downgrades_delete_permanent_to_recycle_on_fixed_drive_and_flags_tampered_plan() {
+        let base = std::env::temp_dir().join(format!("sift-plan-perm-{}", std::process::id()));
+        let plans_dir = base.join("plans");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let f = base.join("old.bin");
+        fs::write(&f, vec![2u8; 4096]).unwrap();
+
+        let env = Env::from_process();
+        let pol = Policy::default();
+        let mut plan = stage_plan_in(
+            &plans_dir,
+            "Downgrade test",
+            "Local fixed drive must downgrade DeletePermanent to Recycle",
+            None,
+            vec![ProposedPlanItem {
+                title: "Old bin".into(),
+                category: "Cleanup".into(),
+                reason: "Test".into(),
+                action: PlanAction::DeletePermanent {
+                    path: f.to_string_lossy().into_owned(),
+                },
+            }],
+            None,
+            &[],
+            &pol,
+            &env,
+        )
+        .unwrap();
+        assert!(matches!(plan.items[0].action, PlanAction::Recycle { .. }));
+
+        // Tamper the staged plan back to DeletePermanent on a fixed drive: reverify must warn.
+        plan.items[0].action = PlanAction::DeletePermanent {
+            path: f.to_string_lossy().into_owned(),
+        };
+        reverify_plan_for_display(&mut plan, None, &[], &pol, &env);
+        assert!(plan.items[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("must use Recycle Bin")));
+
+        // A Recycle item pointing to a non-Recycle-Bin UNC target must be flagged on reverify.
+        plan.items[0].action = PlanAction::Recycle {
+            path: r"\\fileserver\home\old.bin".into(),
+        };
+        plan.items[0].warnings.clear();
+        reverify_plan_for_display(&mut plan, None, &[], &pol, &env);
+        assert_eq!(plan.items[0].risk, Risk::Review);
+        assert!(plan.items[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("no Recycle Bin")));
+        assert!(plan.items[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("Permanent delete")));
 
         let _ = fs::remove_dir_all(&base);
     }
