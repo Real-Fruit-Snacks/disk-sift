@@ -53,6 +53,19 @@ function textOptions(selector, strings) {
   });
 }
 
+// Firefox can leave just the bottom edge of a focused tile visible. Keep
+// its name and size in view without moving a map that is already readable.
+$('.tiles').addEventListener('focusin', event => {
+  const tile = event.target;
+  if (!tile.matches('button:focus-visible')) return;
+  const port = $('#page-scroll').getBoundingClientRect();
+  const name = tile.querySelector('span').getBoundingClientRect();
+  const size = tile.querySelector('small').getBoundingClientRect();
+  if (name.top >= port.top && size.bottom <= port.bottom) return;
+  const block = tile.offsetHeight > port.height ? 'start' : 'center';
+  tile.scrollIntoView({block, inline: 'nearest', behavior: 'instant'});
+});
+
 const examples = {
   Users: {
     files: {Videos: 92, Photos: 40, Downloads: 28},
@@ -75,26 +88,32 @@ const examples = {
     note: 'Compare older backups before recycling an archive. Keep a working recovery copy.',
   },
 };
-const showNote = textOptions('#tile-note', Object.fromEntries(
-  Object.entries(examples).map(([key, sample]) => [key, sample.note])
-));
-showNote('Users');
-group('tile', name => {
-  const {files} = examples[name];
-  const size = Object.values(files).reduce((sum, value) => sum + value, 0);
-  $('#tile-name').textContent = name;
-  $('#tile-size').textContent = `${size} GB · ${size / 4}% of used space`;
-  $('#tile-list').replaceChildren(...Object.entries(files).map(([key, value]) => {
-    const pair = document.createElement('div');
-    const dt = document.createElement('dt');
-    const dd = document.createElement('dd');
-    dt.textContent = key;
-    dd.textContent = `${value} GB`;
-    pair.append(dt, dd);
-    return pair;
-  }));
-  showNote(name);
-});
+// Reserve each field independently. A shorter size or folder name must
+// not move the rows below it when lines wrap at larger text sizes.
+function tileField(selector, value) {
+  return textOptions(selector, Object.fromEntries(
+    Object.entries(examples).map(([name, sample]) => [name, value(sample, name)])
+  ));
+}
+const tileFields = [
+  tileField('#tile-name', (_, name) => name),
+  tileField('#tile-size', ({files}) => {
+    const size = Object.values(files).reduce((sum, bytes) => sum + bytes, 0);
+    return `${size} GB · ${size / 4}% of used space`;
+  }),
+  tileField('#tile-note', sample => sample.note),
+];
+for (const [i] of Array.from($('#tile-list').children).entries()) {
+  const pair = `#tile-list > div:nth-child(${i + 1})`;
+  tileFields.push(
+    tileField(pair + ' dt', ({files}) => Object.keys(files)[i]),
+    tileField(pair + ' dd', ({files}) => Object.values(files)[i] + ' GB'),
+  );
+}
+const displayTile = name => tileFields.forEach(show => show(name));
+displayTile('Users');
+group('tile', displayTile);
+
 const fields = ['#method', '#mode-scan', '#mode-links', '#mode-scope'].map($);
 const modes = {
   standard: fields.map(item => item.textContent),

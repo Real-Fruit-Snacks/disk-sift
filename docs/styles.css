@@ -147,8 +147,8 @@ footer { border-top: 1px solid var(--rfs-line); padding-block: 1.75rem; font-siz
 #detail h3 { font-size:1.55rem; margin-bottom:.4rem }
 #tile-size { color:var(--rfs-steel-ink) }
 #tile-list { margin:1.3rem 0 }
-#tile-list>div { display:flex; align-items:baseline; justify-content:space-between; gap:.5rem; padding:.6rem 0; border-bottom:1px solid var(--rfs-line) }
-#tile-list dd { margin:0; white-space:nowrap; color:var(--rfs-text) }
+#tile-list>div { display:grid; grid-template-columns:minmax(0,1fr) max-content; align-items:baseline; gap:.5rem; padding:.6rem 0; border-bottom:1px solid var(--rfs-line) }
+#tile-list dd { justify-items:end; margin:0; white-space:nowrap; color:var(--rfs-text) }
 #tile-note { font-size:.98rem; color:var(--rfs-mute); line-height:1.55 }
 .tip { display:flex; align-items:baseline; gap:.85rem; color:var(--rfs-mute); font-size:.97rem }
 .tip svg { align-self:flex-start; margin-top:.1rem; color:var(--rfs-steel-ink); flex:none }
@@ -290,6 +290,18 @@ td .rfs-badge { white-space:nowrap }
   .map-head svg { display:none }
   .tiles button svg { right:.33rem; width:.75rem }
 }
+/* On short screens the tall first tile can exceed the scrollport, hiding
+   its label when keyboard focus wraps from the last folder to the first. */
+@media (max-height:36rem) {
+  .tiles {
+    grid-template-columns:1fr 1fr;
+    grid-template-rows:40fr 30fr 18fr 12fr;
+    grid-template-areas:"users users" "apps apps" "projects system" "projects other";
+    min-height:24rem;
+  }
+  .tiles button { padding:.5rem .75rem; gap:.25rem }
+  .tiles button svg { top:.6rem; right:.7rem }
+}
 @container page (max-width:19rem) {
   .site-header nav { display:none }
   .code-head { flex-wrap:wrap; gap:.3rem; padding:.45rem .65rem }
@@ -302,7 +314,8 @@ td .rfs-badge { white-space:nowrap }
   .tiles button svg { top:.75rem; right:.5rem; bottom:auto }
   .map-head { flex-wrap:wrap; gap:.25rem }
   #detail { padding:.75rem }
-  #tile-list > div { flex-wrap:wrap; gap:.15rem }
+  #tile-list > div { grid-template-columns:minmax(0,1fr); gap:.15rem }
+  #tile-list dd { justify-items:start }
   .filter-row .options, .terminal .options { grid-template-columns:1fr }
   .rule-pager { width:100%; grid-template-columns:44px minmax(0,1fr) 44px; gap:.12rem }
   .benefits article, .actions-grid article { display:block }
@@ -325,6 +338,10 @@ td .rfs-badge { white-space:nowrap }
     text-decoration:underline;
     text-underline-offset:.22em;
   }
-  .options button[aria-pressed=true], .tiles button[aria-pressed=true] { border:2px solid Highlight }
-  .tiles button { border:1px solid ButtonText }
+  .options button, .tiles button { border:2px solid ButtonText }
+  .options button[aria-pressed=true], .tiles button[aria-pressed=true] {
+    border-color:Highlight;
+    text-decoration:underline;
+    text-underline-offset:.18em;
+  }
 }
