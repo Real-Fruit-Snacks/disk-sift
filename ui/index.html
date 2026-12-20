@@ -80,12 +80,12 @@
         <div id="overview-empty">
           <div class="welcome">
             <div class="landscape" aria-hidden="true">
-              <img class="dark-only" src="assets/afterglow-dark-static.png" alt="">
-              <img class="light-only" src="assets/afterglow-light-static.png" alt="">
+              <img class="dark-only" src="assets/landscapes/stillwater.webp" alt="">
+              <img class="light-only" src="assets/landscapes/alpine-day.webp" alt="">
             </div>
             <div class="welcome-copy">
               <h2>Scan your storage</h2>
-              <p>Pick a local, network, or removable drive below, choose a folder, or enter a network share path.</p>
+              <p>Scan a drive below, choose a folder or enter a network path.</p>
               <div class="row">
                 <button type="button" id="welcome-folder" class="rfs-btn rfs-btn-beacon"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-folder"></use></svg> Choose a folder</button>
                 <button type="button" id="welcome-unc" class="rfs-btn rfs-btn-outline"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-up-right"></use></svg> Network path…</button>
@@ -103,10 +103,10 @@
         <div id="scan-progress" class="progress-card" hidden>
           <div class="scan-hero">
             <div class="landscape" aria-hidden="true">
-              <img class="dark-only" src="assets/afterglow-dark-static.png" alt="">
-              <img class="light-only" src="assets/afterglow-light-static.png" alt="">
+              <img class="dark-only" src="assets/landscapes/stillwater.webp" alt="">
+              <img class="light-only" src="assets/landscapes/alpine-day.webp" alt="">
             </div>
-            <div><p class="label" id="scan-state" role="status">Scanning</p>
+            <div><p class="label" id="scan-state" role="status" tabindex="-1">Scanning</p>
               <h2 id="prog-root"></h2>
               <div class="row">
                 <button id="cancel-btn" class="rfs-btn rfs-btn-outline" type="button"><svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-x-circle"></use></svg> Stop scan</button>
@@ -174,7 +174,7 @@
             <h3>Storage map</h3>
             <button class="rfs-btn rfs-btn-ghost" type="button" data-goto="folders">Browse folders <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-right"></use></svg></button>
           </div>
-          <canvas id="overview-map" class="treemap" height="272" aria-label="Space used by the largest items. Browse folders for the same information as a table."></canvas>
+          <canvas id="overview-map" class="treemap" tabindex="-1" height="272" aria-label="Space used by the largest items. Browse folders for the same information as a table."></canvas>
           <div class="section-head">
             <h3>Top suggestions</h3>
             <button class="rfs-btn rfs-btn-ghost" type="button" data-goto="suggest">All suggestions <svg class="rfs-icon" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-arrow-right"></use></svg></button>
@@ -188,17 +188,18 @@
         <div class="toolbar">
           <div>
             <h2>Suggestions</h2>
-            <p class="mute">Check each path. Clearing a cache deletes its contents. Local files move to the Recycle Bin; network and removable files delete permanently.</p>
+            <p class="mute">Check each path. Clearing a cache deletes its contents. Recycling moves local files to the Recycle Bin. Deleting files on network drives, removable drives and RAM disks is permanent.</p>
           </div>
           <div class="row">
             <button class="rfs-btn rfs-btn-outline" type="button" data-export="suggestions" data-fmt="csv"><svg class="rfs-icon rfs-icon-sm" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-download"></use></svg> Export CSV</button>
             <button id="select-safe-btn" class="rfs-btn rfs-btn-outline" type="button" disabled>Select lower risk</button>
-            <button id="clean-btn" class="rfs-btn rfs-btn-beacon" type="button" disabled>
+            <button id="clean-btn" aria-describedby="clean-summary" class="rfs-btn rfs-btn-beacon" type="button" disabled>
               <svg class="rfs-icon" aria-hidden="true"><use href="assets/rfs-icons.svg#rfs-i-trash"/></svg>
               <span id="clean-label">Review selection</span>
             </button>
           </div>
         </div>
+        <p class="selection-summary" id="clean-summary" role="status">0 selected · 0 B</p>
         <div id="suggest-body"></div>
         <details id="dismissed-box" class="dismissed-box" hidden>
           <summary><span id="dismissed-summary">Dismissed suggestions</span></summary>
@@ -222,7 +223,7 @@
             <button class="rfs-btn rfs-btn-outline" type="button" data-export="folder" data-fmt="csv"><svg class="rfs-icon rfs-icon-sm" aria-hidden="true" width="20" height="20"><use href="assets/rfs-icons.svg#rfs-i-download"></use></svg> Export CSV</button>
           </div>
         </div>
-        <canvas id="folder-map" class="treemap" height="300" aria-label="Treemap of this folder"></canvas>
+        <canvas id="folder-map" class="treemap" tabindex="-1" height="300" aria-label="Treemap of this folder"></canvas>
         <div class="rfs-table-wrap">
           <table class="grid" id="folder-table">
             <thead>
@@ -282,7 +283,7 @@
               <option value="500">At least 500 MB</option>
             </select>
             <button id="dupe-run-btn" class="rfs-btn rfs-btn-beacon" type="button">Find duplicates</button>
-            <button id="dupe-stop-btn" class="rfs-btn rfs-btn-outline" type="button" hidden>Stop</button>
+            <button id="dupe-stop-btn" class="rfs-btn rfs-btn-outline" type="button" hidden>Stop check</button>
           </div>
         </div>
         <div id="dupe-progress" class="rfs-card" hidden>
@@ -383,9 +384,9 @@
         <h2 class="rfs-dialog-title" id="unc-h">Scan a network share or drive</h2>
         <div class="unc-field">
           <label for="unc-path-input">Folder or share path</label>
-          <p id="unc-hint" class="mute">Enter a mapped network drive (for example <code>U:\</code>) or UNC share (for example <code>\\fileserver\share</code>). Windows has no Recycle Bin on network drives; confirmed deletions are permanent.</p>
+          <p id="unc-hint" class="mute">Use a mapped drive like <code>U:\</code> or a share like <code>\\fileserver\share</code>. Deleting files from network drives is permanent.</p>
           <input id="unc-path-input" name="unc_path" class="rfs-input mono" type="text" placeholder="\\fileserver\share or U:\Projects" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="go" aria-describedby="unc-hint unc-error" required autofocus>
-          <div id="unc-error" class="rfs-callout is-fail" role="alert" hidden></div>
+          <div class="unc-feedback"><div id="unc-error" class="rfs-callout is-fail" role="alert" hidden></div></div>
         </div>
       </div>
       <div class="rfs-dialog-actions">
@@ -486,9 +487,9 @@
             <div class="row">
               <button id="copy-mcp-btn" class="rfs-btn rfs-btn-outline rfs-btn-sm" type="button">Copy command</button>
               <button id="copy-mcp-json-btn" class="rfs-btn rfs-btn-steel rfs-btn-sm" type="button">Copy MCP JSON</button>
-              <span id="mcp-copy-status" class="mute mono" role="status"></span>
             </div>
           </div>
+          <div id="mcp-copy-status" class="mute mono" role="status"></div>
           <details class="mcp-json-details">
             <summary>Connection settings · JSON</summary>
             <pre class="mcp-json-pre mono rfs-code-card"><code id="mcp-json-code"></code></pre>
@@ -584,7 +585,7 @@
         <button id="plan-dismiss-btn" class="rfs-btn rfs-btn-ghost" type="button">Dismiss plan</button>
         <span style="flex:1"></span>
         <button id="plan-cancel-btn" class="rfs-btn rfs-btn-outline" type="button" autofocus>Cancel</button>
-        <button id="plan-exec-btn" class="rfs-btn rfs-btn-beacon" type="button" disabled>Review selected</button>
+        <button id="plan-exec-btn" aria-describedby="plan-sel-summary" class="rfs-btn rfs-btn-beacon" type="button" disabled>Review selected</button>
       </div>
     </div>
   </dialog>
@@ -615,11 +616,12 @@
         </div>
         <h2 class="rfs-dialog-title" id="left-h">App data folders</h2>
         <p class="rfs-dialog-copy mute" id="left-p"></p>
+        <p class="selection-summary" id="left-summary" role="status" hidden></p>
         <div id="left-list" class="left-list"></div>
       </div>
       <div class="rfs-dialog-actions">
         <button id="left-close-btn" class="rfs-btn rfs-btn-outline" value="close" autofocus>Keep files</button>
-        <button id="left-recycle-btn" class="rfs-btn rfs-btn-fault" type="button" disabled hidden>Move selected to Recycle Bin</button>
+        <button id="left-recycle-btn" class="rfs-btn rfs-btn-beacon" type="button" aria-describedby="left-summary" disabled hidden>Review selection</button>
       </div>
     </form>
   </dialog>

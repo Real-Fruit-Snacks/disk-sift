@@ -2,6 +2,13 @@
 
 Disk Sift releases use `vX.Y.Z` tags.
 
+## 0.5.1
+
+- Keep tab controls, command examples and review buttons in place as their contents change.
+- Show each action and its path. Report deleted bytes separately from files moved to the Recycle Bin.
+- When you approve both actions, empty the Recycle Bin first so the same cleanup cannot purge newly recycled files.
+- Update the desktop and website with local Steel and Day artwork, clearer selections and motion settings.
+
 ## 0.5.0
 
 - Scan and inspect mapped network drives (such as VDI `U:\` shares), direct UNC shares (`\\server\share`), removable drives (USB/SD), and RAM disks alongside local fixed drives.

@@ -11,7 +11,7 @@ disk-sift/
 
 ## Desktop assets and events
 
-`app/build.rs` stages the three `ui/` files plus an explicit list of shared files from `docs/` in `app/gen/frontend/`. Tauri embeds that directory at compile time. The desktop window runs offline and loads local fonts. Both executables use `app/icons/icon.ico` for Windows resources.
+`app/build.rs` stages the three `ui/` files plus an explicit list of shared files from `docs/` in `app/gen/desktop/`. Tauri embeds that directory at compile time. The desktop window runs offline and loads local fonts. Both executables use `app/icons/icon.ico` for Windows resources.
 
 Each `start_scan` call returns an ID. The window polls `scan_update` for the current phase, counts and result summary. The job retains its final state, so the UI can catch up even if a small folder finishes before the first poll. Stop requests carry the same ID and cannot cancel a newer scan. The UI discards replies from older scans and redraws maps from their CSS dimensions at the current device scale. Tables expose the same file actions to keyboard users.
 

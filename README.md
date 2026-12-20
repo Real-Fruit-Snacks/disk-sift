@@ -3,11 +3,13 @@
 Find large files and unused apps on Windows drives
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cover-dark.svg">
-  <img src="docs/assets/cover-light.svg" alt="Disk Sift. An orange folder rises from a storage map beside the silver platter of a hard drive." width="100%">
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: light)" srcset="docs/assets/cover-light.png">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/cover-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/cover-light.svg">
+  <img src="docs/assets/cover-dark.svg" alt="Disk Sift. An orange folder rises from a storage map beside the silver platter of a hard drive." width="100%">
 </picture>
 
-[Download for Windows](https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.5.0/disk-sift-v0.5.0-x86_64-pc-windows-msvc.zip) · [Try the sample drive](https://real-fruit-snacks.github.io/disk-sift/#preview) · [All releases](https://github.com/Real-Fruit-Snacks/disk-sift/releases)
+[Download for Windows](https://github.com/Real-Fruit-Snacks/disk-sift/releases/download/v0.5.1/disk-sift-v0.5.1-x86_64-pc-windows-msvc.zip) · [Try the sample drive](https://real-fruit-snacks.github.io/disk-sift/#preview) · [All releases](https://github.com/Real-Fruit-Snacks/disk-sift/releases)
 
 ## Start a scan
 
@@ -22,7 +24,7 @@ Use Windows 10 or 11 x64 with WebView2. The ZIP includes the portable desktop ap
 - Sort files by space on disk and check for identical copies.
 - Compare saved scans to find the folders that grew.
 - Review installed apps by size and last recorded use.
-- Check the path and action before confirming cleanup. Local files move to the Recycle Bin; caches and files on network or removable drives delete permanently.
+- Check the path and action before confirming cleanup. Recycling sends local files to the Recycle Bin. Clearing caches and deleting files on network drives, removable drives or RAM disks are permanent.
 
 Scans and history stay on your PC. No account or telemetry. An optional MCP client can read scan results and propose a plan for you to review.
 

@@ -8,7 +8,7 @@ Start `disk-sift.exe`. If a saved scan appears, its sizes reflect the last time 
 
 1. Under **Overview**, choose a local, mapped network (for example a VDI `U:\` drive), or removable drive, select **Choose a folder**, or select **Network path…** to enter a direct UNC share (`\\server\share`). Standard access is enough to get started. Choose **Stop scan** to inspect partial totals without replacing the last saved scan.
 2. Check the location and file count. Disk Sift reports folders it couldn’t read. Select a file type to search for it. Larger tiles on the storage map represent more space on disk.
-3. Open **Suggestions** to review the possible changes. Check individual items, a group or **Select lower risk**. **Review selection** lists the targets and effects. Cancel leaves all items in place.
+3. Open **Suggestions** to review the possible changes. Check individual items, a group or **Select lower risk**. **Review selection** lists the action beside each path. **Apply permanent changes** means at least one action removes data permanently. Cancel leaves all items in place. Files moved to the Recycle Bin still use disk space until the bin is emptied.
 4. Dismiss suggestions you want to hide. Expand **Dismissed suggestions** to restore them later.
 
 ### Saving a scan
@@ -33,6 +33,8 @@ Choose **Tools** in the header. You can add **Scan with Disk Sift** to your Wind
 The optional MCP connection lets a compatible client read scan results and propose changes. Review what your client shares before connecting it. The command and JSON in **Tools** point to the CLI beside the desktop app.
 
 **Cleanup exclusions** limit the proposals an assistant can make. Add protected paths and extensions, set a minimum age or keep folders with unsaved Git changes off limits. A pending plan opens with no items selected. Pick the changes to review, select **Review selected**, then check the actions and paths. Choose **Cancel** to keep everything unchanged or **Apply changes** to proceed.
+
+When you approve both emptying the Recycle Bin and moving files to it, the review lists the bin first. Disk Sift empties it on all drives before recycling the selected files. This applies to both Suggestions and staged plans. Leave the bin unchecked to keep its existing contents.
 
 ### Local history
 

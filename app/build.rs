@@ -12,8 +12,8 @@ const SHARED: &[&str] = &[
     "assets/rfs-fonts.css",
     "assets/rfs-icons.svg",
     "assets/rfs-motion.js",
-    "assets/afterglow-dark-static.png",
-    "assets/afterglow-light-static.png",
+    "assets/landscapes/stillwater.webp",
+    "assets/landscapes/alpine-day.webp",
     "assets/fonts/albert-sans-latin-ext.woff2",
     "assets/fonts/albert-sans-latin.woff2",
     "assets/fonts/azeret-mono-latin-ext.woff2",
@@ -47,7 +47,7 @@ fn check_contents(root: &Path, dir: &Path) -> std::io::Result<()> {
 }
 
 fn main() -> std::io::Result<()> {
-    let root = Path::new("gen/frontend");
+    let root = Path::new("gen/desktop");
     fs::create_dir_all(root)?;
     check_contents(root, root)?;
     for (dir, names) in [("../ui", DESKTOP), ("../docs", SHARED)] {

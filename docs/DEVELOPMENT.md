@@ -12,7 +12,7 @@ cargo build --release --locked
 
 Keep both executables in the same folder. Use `cargo run -p disk-sift` for a debug build. The workspace links the MSVC runtime statically. A plain Cargo build stages and embeds the frontend without a Node.js toolchain.
 
-The UI lives in `ui/`. The shared icon, styles, fonts, sprite and landscape come from `docs/`. When adding a desktop asset, include it in `app/build.rs`. The build checks `app/gen/frontend/` for unexpected files. That directory is generated locally and stays out of Git.
+The UI lives in `ui/`. The shared icon, styles, fonts, sprite and landscape come from `docs/`. When adding a desktop asset, include it in `app/build.rs`. The build checks `app/gen/desktop/` for unexpected files. That directory is generated locally and stays out of Git.
 
 ## Test the change
 
@@ -24,9 +24,15 @@ cargo test --workspace --locked
 
 The CLI integration tests run against their own source folder. Core tests create temporary fixtures. For UI checks, use a small sample folder and verify a fresh scan, saved results, search, stopping a scan and the cleanup confirmation. Cancel any action that would remove data. Check both themes at the minimum window size and at 200% display scale.
 
+## Stable layouts
+
+At the same window size and text scale, switch between all seven views. Check every dropdown value, short and long scan dates, selection counts and copy feedback. Measure control coordinates, widths and heights before and after each change. The next action should stay under the pointer. Test at 760 × 520, 1200 × 800 and 1320 × 860 with regular and enlarged text.
+
+On the website, compare every map tile, access level, cleanup page and command example. Keep the same space for the longest state at each width. Check the next heading as well as the active panel. All text needs to remain available at 320 px and when zoomed.
+
 ## App icon and artwork
 
-Use the [RFS brand kit](https://github.com/Real-Fruit-Snacks/rfs-brand) v3.1.0 in a sibling `rfs-brand` checkout. The generators use Python 3.11 or newer and the rendering dependencies listed in the kit.
+Use the [RFS brand kit](https://github.com/Real-Fruit-Snacks/rfs-brand) v3.3.0 in a sibling `rfs-brand` checkout. The generators use Python 3.11 or newer and the rendering dependencies listed in the kit.
 
 ```powershell
 python ..\rfs-brand\tools\make-app-icon.py --svg docs\icon.svg --out docs --favicon-pngs --desktop-ico app\icons\icon.ico
@@ -35,7 +41,7 @@ python ..\rfs-brand\tools\make-cover.py docs\assets\cover.toml
 python ..\rfs-brand\tools\verify-brand.py --repo .
 ```
 
-The product drawing lives in `docs/icon.svg`. The public site and both covers reuse `docs/assets/lift.svg`. The cover helper combines it with both landscapes. Only the two README SVGs and the dark social preview PNG are needed as rendered exports.
+The product drawing lives in `docs/icon.svg`. The public site and both covers reuse `docs/assets/lift.svg`. The cover helper combines it with both landscapes. Ship both README SVGs, both still PNGs for reduced motion and the dark social preview. The site and the embedded desktop app use the same local Steel and Day stills from the brand kit.
 
 ## Release checks
 

@@ -37,6 +37,8 @@
   --rfs-on-fault-dark: #ffffff;
   --rfs-code-bg-dark: #08080b;
   --rfs-focus-dark: #ff9254;
+  --rfs-selection-dark: #74b8e8;
+  --rfs-on-selection-dark: #050507;
 
   /* Light mode raw palette (Alabaster Day / LX 512) */
   --rfs-bg-light: #f5f7f9;
@@ -61,6 +63,8 @@
   --rfs-on-fault-light: #ffffff;
   --rfs-code-bg-light: #eef2f5;
   --rfs-focus-light: #ad3d0a;
+  --rfs-selection-light: #164669;
+  --rfs-on-selection-light: #ffffff;
 
   /* Resolved tokens — Dark (LX 263 Beacon Horizon) is the default */
   --rfs-bg: var(--rfs-bg-dark);
@@ -85,6 +89,8 @@
   --rfs-on-fault: var(--rfs-on-fault-dark);
   --rfs-code-bg: var(--rfs-code-bg-dark);
   --rfs-focus: var(--rfs-focus-dark);
+  --rfs-selection: var(--rfs-selection-dark);
+  --rfs-on-selection: var(--rfs-on-selection-dark);
 
   /* Typography */
   --rfs-font-display: "Big Shoulders Stencil", "Arial Narrow", sans-serif;
@@ -154,6 +160,15 @@
   --rfs-viz-6: var(--rfs-mute);
   --rfs-viz-grid: var(--rfs-line);
 
+  /* Lighting cues generated from rfs.tokens.json */
+  --rfs-lx-001: linear-gradient(125deg in oklab, #06070A 0%, #090B10 55%, #131922 100%);
+  --rfs-lx-127: linear-gradient(125deg in oklab, #070A0E 0%, #133954 52%, #1F547A 100%);
+  --rfs-lx-263: linear-gradient(125deg in oklab, #07090D 0%, #1E5078 46%, #F06E2B 100%);
+  --rfs-lx-389: linear-gradient(125deg in oklab, #0B0707 0%, #7A2A0A 54%, #CC5016 100%);
+  --rfs-lx-455: linear-gradient(125deg in oklab, #FDF8F5 0%, #F0E6DE 52%, #DCE5ED 100%);
+  --rfs-lx-512: linear-gradient(125deg in oklab, #F5F7F9 0%, #F0F4F8 52%, #FDF5F0 100%);
+  /* End lighting cues */
+
   --rfs-horizon-gradient: linear-gradient(125deg var(--rfs-in-oklab), var(--rfs-steel-fill) 0%, var(--rfs-steel) 42%, #8a3e20 74%, #bd4811 100%);
   --rfs-horizon-rule: linear-gradient(90deg var(--rfs-in-oklab), var(--rfs-steel-ink) 0%, var(--rfs-steel) 48%, var(--rfs-beacon) 100%);
   --rfs-sb-thumb: var(--rfs-line-strong);
@@ -204,6 +219,8 @@
   --rfs-on-fault: var(--rfs-on-fault-dark);
   --rfs-code-bg: var(--rfs-code-bg-dark);
   --rfs-focus: var(--rfs-focus-dark);
+  --rfs-selection: var(--rfs-selection-dark);
+  --rfs-on-selection: var(--rfs-on-selection-dark);
 }
 
 /* Explicit light mode override via <meta name="color-scheme" content="light"> or data-theme="light" */
@@ -235,6 +252,8 @@
   --rfs-on-fault: var(--rfs-on-fault-light);
   --rfs-code-bg: var(--rfs-code-bg-light);
   --rfs-focus: var(--rfs-focus-light);
+  --rfs-selection: var(--rfs-selection-light);
+  --rfs-on-selection: var(--rfs-on-selection-light);
 }
 
 @media (forced-colors: active) {
@@ -257,6 +276,8 @@
     --rfs-on-fault: HighlightText;
     --rfs-code-bg: Canvas;
     --rfs-focus: Highlight;
+    --rfs-selection: Highlight;
+    --rfs-on-selection: HighlightText;
   }
 }
 

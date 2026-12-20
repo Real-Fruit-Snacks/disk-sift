@@ -1630,6 +1630,24 @@ fn validate_plan_item_execution(
     }
 }
 
+// An approved bin purge must never include files recycled by this same plan.
+// Derive the order here as well as in the review. Approval IDs carry no ordering.
+fn execution_order<'a>(
+    items: &'a [plans::PlanItem],
+    approved: &HashSet<String>,
+) -> Vec<&'a plans::PlanItem> {
+    let mut order: Vec<_> = items.iter().collect();
+    if items.iter().any(|item| {
+        matches!(item.action, PlanAction::Recycle { .. }) && approved.contains(&item.item_id)
+    }) {
+        order.sort_by_key(|item| {
+            !(matches!(item.action, PlanAction::EmptyRecycleBin)
+                && approved.contains(&item.item_id))
+        });
+    }
+    order
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_plan_in_dir(
     dir: &std::path::Path,
@@ -1674,7 +1692,7 @@ fn execute_plan_in_dir(
     let mut tree_updates: Vec<(String, Outcome, bool)> = Vec::new();
     let mut compress_updates: Vec<(String, u64)> = Vec::new();
 
-    for item in &plan.items {
+    for item in execution_order(&plan.items, approved_set) {
         if !approved_set.contains(&item.item_id) {
             declined_count += 1;
             results.push(PlanItemReceipt {
@@ -2453,6 +2471,49 @@ mod tests {
     use super::*;
     use sift_core::rules::Risk;
     use sift_core::tree::{Node, FLAG_DIR, NO_PARENT};
+
+    #[test]
+    fn only_approved_bin_purges_precede_new_recycling() {
+        let item = |id: &str, action| plans::PlanItem {
+            item_id: id.into(),
+            action,
+            title: id.into(),
+            category: String::new(),
+            reason: String::new(),
+            risk: Risk::Safe,
+            estimated_bytes: 0,
+            warnings: vec![],
+        };
+        let mut items = vec![
+            item("first", PlanAction::Recycle { path: "a".into() }),
+            item("skip", PlanAction::EmptyRecycleBin),
+            item("second", PlanAction::Recycle { path: "b".into() }),
+            item("bin", PlanAction::EmptyRecycleBin),
+        ];
+        let order = |items: &[plans::PlanItem], ids: &[&str]| {
+            let approved = ids.iter().map(|id| id.to_string()).collect();
+            execution_order(items, &approved)
+                .iter()
+                .map(|i| i.item_id.clone())
+                .collect::<Vec<_>>()
+        };
+        let unchanged = ["first", "skip", "second", "bin"];
+        assert_eq!(order(&items, &["first", "second"]), unchanged);
+        assert_eq!(order(&items, &["bin"]), unchanged);
+        assert_eq!(
+            order(&items, &["first", "bin", "second"]),
+            ["bin", "first", "skip", "second"]
+        );
+        assert_eq!(
+            order(&items, &["first", "bin", "skip"]),
+            ["skip", "bin", "first", "second"]
+        );
+        items.rotate_right(1);
+        assert_eq!(
+            order(&items, &["first", "bin"]),
+            ["bin", "first", "skip", "second"]
+        );
+    }
 
     fn sample_state() -> AppState {
         let tree = Tree {

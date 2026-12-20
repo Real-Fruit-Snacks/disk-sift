@@ -2,38 +2,10 @@
 'use strict';
 
 const $ = selector => document.querySelector(selector);
-const root = document.documentElement;
 const themeButton = $('#theme');
-const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-
-function setTheme(name) {
-  root.dataset.theme = name;
-  $('[name=color-scheme]').content = name;
-  $('[name=theme-color]').content = name === 'light' ? '#F5F7F9' : '#050507';
+appearance(themeButton, name => {
   themeButton.ariaLabel = themeButton.title = name === 'light' ? 'Use dark theme' : 'Use light theme';
-}
-themeButton.addEventListener('click', async () => {
-  const next = root.dataset.theme === 'dark' ? 'light' : 'dark';
-  try {
-    localStorage.setItem('rfs-theme', next);
-    localStorage.setItem('color-scheme', next);
-  } catch {}
-  if (reduced.matches || !document.startViewTransition) return setTheme(next);
-  const rect = themeButton.getBoundingClientRect();
-  const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
-  const radius = Math.ceil(Math.hypot(Math.max(x, innerWidth-x), Math.max(y, innerHeight-y)));
-  const transition = document.startViewTransition(() => setTheme(next));
-  try {
-    await transition.ready;
-    root.animate({clipPath: [0,radius].map(r => `circle(${r}px at ${x}px ${y}px)`)},
-      {duration: 440, easing: 'ease-out', pseudoElement: '::view-transition-new(root)'});
-  } catch { /* A second click can supersede the transition. */ }
 });
-window.addEventListener('storage', e => {
-  if (['rfs-theme','color-scheme'].includes(e.key) && ['light','dark'].includes(e.newValue)
-      && root.dataset.theme !== e.newValue) setTheme(e.newValue);
-});
-setTheme(root.dataset.theme);
 
 function group(attribute, select) {
   const buttons = Array.from(document.querySelectorAll(`[data-${attribute}]`));
@@ -59,6 +31,28 @@ function group(attribute, select) {
   }
 }
 
+// Stack the alternatives in one grid cell. The tallest at this width sets
+// the height, even after a font change. Only the visible option is exposed.
+function alternatives(container, entries, render) {
+  container.classList.add('alternatives');
+  const options = Object.entries(entries).map(([name, value]) => [name, render(value)]);
+  container.replaceChildren(...options.map(([, element]) => element));
+  return name => {
+    for (const [key, element] of options) {
+      element.inert = key !== name;
+      element.classList.toggle('standby', key !== name);
+    }
+  };
+}
+
+function textOptions(selector, strings) {
+  return alternatives($(selector), strings, value => {
+    const label = document.createElement('span');
+    label.textContent = value;
+    return label;
+  });
+}
+
 const examples = {
   Users: {
     files: {Videos: 92, Photos: 40, Downloads: 28},
@@ -81,8 +75,12 @@ const examples = {
     note: 'Compare older backups before recycling an archive. Keep a working recovery copy.',
   },
 };
+const showNote = textOptions('#tile-note', Object.fromEntries(
+  Object.entries(examples).map(([key, sample]) => [key, sample.note])
+));
+showNote('Users');
 group('tile', name => {
-  const {files, note} = examples[name];
+  const {files} = examples[name];
   const size = Object.values(files).reduce((sum, value) => sum + value, 0);
   $('#tile-name').textContent = name;
   $('#tile-size').textContent = `${size} GB · ${size / 4}% of used space`;
@@ -95,7 +93,7 @@ group('tile', name => {
     pair.append(dt, dd);
     return pair;
   }));
-  $('#tile-note').textContent = note;
+  showNote(name);
 });
 const fields = ['#method', '#mode-scan', '#mode-links', '#mode-scope'].map($);
 const modes = {
@@ -107,11 +105,93 @@ const modes = {
     'You can also review Windows temp and update caches. Protected paths stay off limits and changes still need confirmation.',
   ],
 };
-group('mode', mode => fields.forEach((el, i) => { el.textContent = modes[mode][i]; }));
-const rows = Array.from(document.querySelectorAll('#rules-body tr'));
-group('risk', filter => {
-  for (const row of rows) row.hidden = !(filter === 'all' || row.dataset.kind === filter);
-  $('#rule-count').textContent = rows.filter(row => !row.hidden).length + ' examples';
+const modeFields = fields.map((el, i) => textOptions('#' + el.id, {
+  standard: modes.standard[i], admin: modes.admin[i],
+}));
+const displayMode = mode => modeFields.forEach(show => show(mode));
+displayMode('standard');
+group('mode', displayMode);
+
+// The complete table is available without JavaScript. In the interactive
+// preview, keep the pager and the next section anchored across all levels.
+const sourceTable = $('#rules-list table');
+const rows = Array.from(sourceTable.tBodies[0].rows);
+const levels = {};
+const previous = $('#rules-prev');
+const next = $('#rules-next');
+const pageSize = () => getComputedStyle(sourceTable).display === 'block' ? 2 : 3;
+let filter = 'all';
+let offset = 0;
+let showPage;
+function selectPage(index) {
+  const {total, limit, count} = levels[filter];
+  if (index < 0 || index >= count) return;
+  offset = index;
+  const start = index * limit;
+  showPage(filter + index);
+  $('#rule-count').textContent = `${start + 1}–${Math.min(start + limit, total)} of ${total}`;
+  // Preserve keyboard focus when the user reaches either end.
+  previous.setAttribute('aria-disabled', String(index === 0));
+  next.setAttribute('aria-disabled', String(index + 1 === count));
+}
+function buildPages() {
+  const first = offset * (levels[filter]?.limit || 0);
+  const pages = {};
+  const limit = pageSize();
+  for (const button of document.querySelectorAll('[data-risk]')) {
+    const level = button.dataset.risk;
+    const subset = rows.filter(row => level === 'all' || row.dataset.kind === level);
+    const count = Math.ceil(subset.length / limit);
+    levels[level] = {total: subset.length, limit, count};
+    for (let i = 0; i < count; i++) {
+      const start = i * limit;
+      pages[level + i] = subset.slice(start, start + limit);
+    }
+  }
+  // Keep a single accessible table. Within each slot the tallest possible
+  // cell sets its size, so even the dividers stay put as the page changes.
+  const slots = rows.slice(0, limit).map((template, index) => {
+    const row = template.cloneNode(true);
+    const variants = {};
+    for (const page of Object.values(pages)) {
+      const item = page[index];
+      if (item) variants[rows.indexOf(item)] = item;
+    }
+    const fields = Array.from(row.cells, (cell, column) => {
+      const stack = document.createElement('div');
+      cell.replaceChildren(stack);
+      return alternatives(stack, variants, item => {
+        const value = document.createElement('div');
+        value.append(...Array.from(item.cells[column].childNodes, node => node.cloneNode(true)));
+        return value;
+      });
+    });
+    return {row, fields};
+  });
+  sourceTable.tBodies[0].replaceChildren(...slots.map(slot => slot.row));
+  showPage = key => slots.forEach(({row, fields}, index) => {
+    const item = pages[key][index];
+    row.inert = !item;
+    row.dataset.kind = item?.dataset.kind || '';
+    for (const show of fields) show(String(rows.indexOf(item)));
+  });
+  selectPage(Math.floor(first / limit));
+}
+buildPages();
+// Rebuilding changes the table height. Defer that write to the next frame
+// so the observer can finish delivering the active resize notification.
+new ResizeObserver(() => {
+  if (pageSize() === levels[filter].limit) return;
+  requestAnimationFrame(() => {
+    if (pageSize() !== levels[filter].limit) buildPages();
+  });
+}).observe(sourceTable);
+$('.rule-pager').hidden = $('.filter-row .options').hidden = false;
+previous.addEventListener('click', () => selectPage(offset - 1));
+next.addEventListener('click', () => selectPage(offset + 1));
+group('risk', level => {
+  filter = level;
+  selectPage(0);
 });
 
 const commands = {
@@ -133,14 +213,10 @@ let example = 'scan';
 let feedback;
 const copyButton = $('#copy-code');
 const copyLabel = copyButton.querySelector('span');
-group('command', name => {
-  example = name;
-  clearTimeout(feedback);
-  copyLabel.textContent = 'Copy';
-  $('#copy-result').textContent = '';
-  const [source, note] = commands[name];
+const showCommand = alternatives($('#sample-code'), commands, ([source]) => {
+  const line = document.createElement('span');
   const parts = source.split(/("[^"]+"|--[\w-]+|\b\d+\b|(?:^|\n)(?:\S+))/g);
-  $('#sample-code').replaceChildren(...parts.map((token, i) => {
+  line.append(...parts.map((token, i) => {
     if (i % 2 === 0) return document.createTextNode(token);
     const span = document.createElement('span');
     const kind = token.startsWith('"') ? 'str' : token.startsWith('--') ? 'kw' : /^\d+$/.test(token) ? 'num' : 'fn';
@@ -148,8 +224,21 @@ group('command', name => {
     span.textContent = token;
     return span;
   }));
-  $('#command-note').textContent = note;
+  return line;
 });
+const showGuide = textOptions('#command-note', Object.fromEntries(
+  Object.entries(commands).map(([key, [, note]]) => [key, note])
+));
+function selectExample(name) {
+  example = name;
+  clearTimeout(feedback);
+  copyLabel.textContent = 'Copy';
+  $('#copy-result').textContent = '';
+  showCommand(name);
+  showGuide(name);
+}
+selectExample('scan');
+group('command', selectExample);
 copyButton.addEventListener('click', async () => {
   const name = example;
   clearTimeout(feedback);
@@ -161,11 +250,11 @@ copyButton.addEventListener('click', async () => {
   } catch {
     if (name !== example) return;
     const range = document.createRange();
-    range.selectNodeContents($('#sample-code'));
+    range.selectNodeContents($('#sample-code > :not(.standby)'));
     const selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
-    copyLabel.textContent = 'Copy manually';
+    copyLabel.textContent = 'Selected';
     $('#copy-result').textContent = '[!] Clipboard unavailable. Copy the selected text.';
   }
   feedback = setTimeout(() => { copyLabel.textContent = 'Copy'; }, 2600);

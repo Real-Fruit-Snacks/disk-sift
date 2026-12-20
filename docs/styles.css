@@ -12,7 +12,7 @@ button, a { touch-action: manipulation }
 button, input, select, summary { min-height: 44px }
 :focus-visible { outline: 2px solid var(--rfs-focus); outline-offset: 3px }
 a:focus-visible, button:focus-visible { border-radius: var(--rfs-radius-sm) }
-::selection { background: var(--rfs-steel-fill); color: var(--rfs-on-steel) }
+::selection { background: var(--rfs-selection); color: var(--rfs-on-selection) }
 img { display: block; max-width: 100%; height: auto }
 h1, h2, h3, h4, p, figure, pre { margin: 0 }
 h1, h2, h3, h4 { line-height: 1.08; text-wrap: balance }
@@ -26,6 +26,9 @@ p, li { text-wrap: pretty }
 #top, :target { scroll-margin-block: 1.5rem }
 .visually-hidden, .skip:not(:focus) { position: absolute; overflow: hidden; width: 1px; height: 1px; clip-path: inset(50%); white-space: nowrap; padding: 0; border: 0 }
 .skip:focus { position: fixed; top: 10px; left: 10px; z-index: 500; background: var(--rfs-surface); padding: .8rem }
+/* Reflow for the actual space available to the header and article,
+   including user font-size overrides and non-overlay scrollbars. */
+.site-header, #page-scroll { container:page / inline-size }
 .site-header { border-bottom: 1px solid var(--rfs-line); background: var(--rfs-bg) }
 .header-inner, .site-header nav, .brand, .site-header nav a, .actions, .footer-inner, .eyebrow { display: flex; align-items: center }
 .header-inner { gap: clamp(1rem,3vw,3rem); min-height: 4.6rem; justify-content: space-between }
@@ -49,11 +52,29 @@ footer { border-top: 1px solid var(--rfs-line); padding-block: 1.75rem; font-siz
 .footer-inner { gap: .92rem 1.6rem; flex-wrap: wrap }
 .footer-inner > :first-child { margin-inline-end: auto }
 .footer-inner a { display: inline-flex; min-height: 44px; align-items: center }
+::view-transition-group(root) { animation: none; }
+::view-transition-old(root) {
+  animation: none;
+  mix-blend-mode: normal;
+  z-index: 1;
+}
+::view-transition-new(root) {
+  animation: rfs-vt-circle 480ms var(--rfs-ease-in-out) both;
+  mix-blend-mode: normal;
+  z-index: 2;
+}
+@keyframes rfs-vt-circle {
+  from { clip-path: circle(0px at var(--vt-x, 50%) var(--vt-y, 50%)); }
+  to { clip-path: circle(var(--vt-r, 150vmax) at var(--vt-x, 50%) var(--vt-y, 50%)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-new(root) { animation: none; }
+}
+
 @media (prefers-reduced-motion:no-preference) {
-  ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal }
   .icon-button { transition: border-color var(--rfs-dur-fast), background-color var(--rfs-dur-fast) }
 }
-@media (max-width:47rem) {
+@container page (max-width:47rem) {
   .site-header nav .wide { display: none }
   .header-inner { min-height: 4rem; gap: .875rem }
   .brand { font-size: 1.08rem; gap: .56rem }
@@ -62,7 +83,7 @@ footer { border-top: 1px solid var(--rfs-line); padding-block: 1.75rem; font-siz
   .footer-inner { gap: .22rem 1.25rem }
   .footer-inner > :first-child { width: 100% }
 }
-@media (max-width:27rem) {
+@container page (max-width:27rem) {
   .site-header nav .medium { display: none }
   .wrap { width: calc(100% - 2rem) }
   .header-inner { gap: .6rem }
@@ -76,9 +97,10 @@ footer { border-top: 1px solid var(--rfs-line); padding-block: 1.75rem; font-siz
 #top:focus { outline:none }
 .hero { --hero-width:min(74rem,90vw); position:relative; isolation:isolate; overflow:clip; border-bottom:1px solid var(--rfs-line) }
 .hero-inner { min-height:clamp(32rem,40vw,37rem); position:relative; display:flex; align-items:center; isolation:isolate }
-.sky { position:absolute; inset:0 auto 0 calc(50% - var(--hero-width) * .31); width:calc(var(--hero-width) * 1.05); z-index:-1; mask-image:linear-gradient(to right in oklab,transparent 6%, #000 44% 78%, transparent) }
-.sky img { width:100%; height:100%; object-fit:cover; object-position:54% 50% }
-.sky .lift { position:absolute; inset:0 auto auto 50%; width:auto; max-width:60%; object-fit:contain; transform:translateX(-50%) }
+.sky { position:absolute; inset:0 auto 0 calc(50% - var(--hero-width) * .31); width:min(calc(50% + var(--hero-width) * .31),var(--hero-width)); z-index:-1; mask-image:linear-gradient(to right in oklab,transparent 18%, #000 48% 81%, transparent) }
+.sky img { width:100%; height:100%; object-fit:cover; object-position:60.2% 50% }
+.sky .only-light { object-position:63% 50% }
+.sky .lift { position:absolute; inset:0 auto auto 58%; width:auto; max-width:56%; object-fit:contain; transform:translateX(-50%) }
 .intro { width:50%; max-width:31rem; padding-block:3.25rem }
 .intro .rfs-btn-outline { background:var(--rfs-surface) }
 .intro h1 { margin:1.45rem 0 1.5rem; font-size:clamp(4.3rem,8.3vw,7.55rem) }
@@ -127,12 +149,12 @@ footer { border-top: 1px solid var(--rfs-line); padding-block: 1.75rem; font-siz
 #tile-list { margin:1.3rem 0 }
 #tile-list>div { display:flex; align-items:baseline; justify-content:space-between; gap:.5rem; padding:.6rem 0; border-bottom:1px solid var(--rfs-line) }
 #tile-list dd { margin:0; white-space:nowrap; color:var(--rfs-text) }
-#tile-note { font-size:.98rem; color:var(--rfs-mute); min-height:4.7em }
+#tile-note { font-size:.98rem; color:var(--rfs-mute); line-height:1.55 }
 .tip { display:flex; align-items:baseline; gap:.85rem; color:var(--rfs-mute); font-size:.97rem }
 .tip svg { align-self:flex-start; margin-top:.1rem; color:var(--rfs-steel-ink); flex:none }
 .tip kbd { font-size:.86em; border:1px solid var(--rfs-line-strong); padding:.1rem .33rem; border-radius:4px; background:var(--rfs-surface); color:var(--rfs-text) }
 .modes, .start { display:grid; grid-template-columns:minmax(0,43fr) minmax(0,55fr); gap:clamp(2.8rem,6vw,5rem); align-items:start }
-.mode-copy { display:grid; gap:1.05rem; padding-inline-start:clamp(2rem,4.6vw,3.5rem); border-inline-start:1px solid var(--rfs-line); min-height:21rem }
+.mode-copy { display:grid; gap:1.05rem; padding-inline-start:clamp(2rem,4.6vw,3.5rem); border-inline-start:1px solid var(--rfs-line); align-content:start }
 .mode-copy h3 { font-size:1.13rem }
 .mode-copy p, .actions-grid p { margin-top:.54rem }
 .options { display:inline-flex; flex-wrap:wrap; gap:.44rem }
@@ -141,14 +163,24 @@ footer { border-top: 1px solid var(--rfs-line); padding-block: 1.75rem; font-siz
 .options button[aria-pressed=true] { color:var(--rfs-beacon-ink); border-color:currentColor; background:color-mix(in oklab, var(--rfs-beacon) 11%, var(--rfs-bg)) }
 .modes .options, .filter-row { margin-top:1.7rem }
 .filter-row { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.86rem; margin-bottom:1.1rem }
-.rules-table { overflow:clip; border:1px solid var(--rfs-line); border-radius:var(--rfs-radius-md); background:var(--rfs-surface) }
+.alternatives { display:grid; grid-template-columns:minmax(0,1fr); align-items:start }
+.alternatives > * { grid-area:1/1; min-inline-size:0 }
+.alternatives > .standby { visibility:hidden; pointer-events:none; user-select:none }
+.rule-pager { display:grid; grid-template-columns:2.75rem 10ch 2.75rem; align-items:center; justify-items:center; gap:.65rem }
+.rule-pager [aria-disabled=true] { color:var(--rfs-mute); border-color:transparent; cursor:default }
+#rule-count { white-space:nowrap; font-variant-numeric:tabular-nums }
+#copy-code { min-inline-size:8.25rem; justify-content:center; transform:none }
+.rules-table { container:rules / inline-size; overflow:clip; border:1px solid var(--rfs-line); border-radius:var(--rfs-radius-md); background:var(--rfs-surface) }
 table { border-collapse:collapse; width:100%; table-layout:fixed; font-size:.97rem }
 th, td { text-align:left; vertical-align:middle; padding:.92rem 1.2rem; overflow-wrap:anywhere }
 thead { background:var(--rfs-raised); font-size:.92rem }
-thead th:first-child { width:47% }
+thead th:first-child { width:40% }
+thead th:nth-child(2) { width:9rem }
+thead th:nth-child(3) { width:12rem }
 tbody :is(th,td) { border-top:1px solid var(--rfs-line) }
 tbody th { font-weight:680 }
 tbody th span { color:var(--rfs-mute); font-size:.91rem; font-weight:480; display:block }
+tbody tr[inert] { visibility:hidden }
 tbody tr:hover { background:color-mix(in oklab,var(--rfs-steel-ink) 5%,transparent) }
 td .rfs-badge { white-space:nowrap }
 .footnote { max-width:81ch; font-size:.96rem }
@@ -160,33 +192,32 @@ td .rfs-badge { white-space:nowrap }
 .terminal .rfs-code-card { margin-top:.75rem; border:1px solid var(--rfs-line); border-radius:var(--rfs-radius-md); overflow:clip }
 .code-head { display:flex; justify-content:space-between; align-items:center; background:var(--rfs-surface); border-bottom:1px solid var(--rfs-line); padding:.18rem .4rem .18rem 1rem; font:560 .84rem/1.4 var(--rfs-font-mono) }
 .terminal pre { padding:1.12rem; margin:0; white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65 }
-.terminal pre code { font-size:.86rem; font-weight:500 }
+.terminal pre code { white-space:pre-wrap; overflow-wrap:anywhere; font-size:.86rem; font-weight:500 }
 .terminal .guide { font-size:.94rem; margin:1rem 0 }
 .terminal>a { display:inline-flex; align-items:center; gap:.33rem; font-weight:620; min-height:44px }
 .terminal>a svg { width:1.05rem }
 @media (prefers-reduced-motion:no-preference) {
   .options button, .tiles button { transition:box-shadow var(--rfs-dur-fast), border-color var(--rfs-dur-fast) }
 }
-@media (max-width:66rem) {
+@container page (max-width:66rem) {
   .intro { width:54% }
   .lead { max-width:32ch }
   .tiles { padding:.96rem; grid-template-columns:40fr 30fr 30fr }
   .tiles button { padding:.85rem }
   .tiles button svg { inset:auto .6rem .6rem auto; width:1rem }
   .mode-copy { padding-inline-start:2.2rem }
-  thead th:first-child { width:40% }
   th, td { padding-inline:.9rem }
   .benefits article { gap:.55rem .75rem }
   .terminal .options button { padding-inline:.68rem }
 }
-@media (max-width:56rem) {
+@container page (max-width:56rem) {
   .site-header nav .wide { display:none }
   .hero-inner { min-height:28rem }
   .intro { padding-block:2.4rem; width:59%; max-width:26.25rem }
   .lead { font-size:1.07rem }
   .intro .actions { gap:.45rem }
   .intro .actions .rfs-btn { padding-inline:.75rem }
-  .sky { inset-inline-start:calc(50% - var(--hero-width) * .3); width:calc(var(--hero-width) * 1.12) }
+  .sky { inset-inline-start:calc(50% - var(--hero-width) * .3); width:calc(50% + var(--hero-width) * .3) }
   .sky .lift { max-width:46%; object-position:center bottom; height:90%; top:6% }
   .benefits article { display:block }
   .benefits article+article { padding-inline-start:1rem }
@@ -201,11 +232,11 @@ td .rfs-badge { white-space:nowrap }
   table { font-size:.92rem }
   td .rfs-badge { font-size:.75rem }
 }
-@media (max-width:45rem) {
+@container page (max-width:45rem) {
   .hero { display:flex; flex-direction:column-reverse }
   .hero-inner { display:block; min-height:0 }
   .sky { position:relative; width:100%; align-self:center; inset:auto; height:clamp(16rem,71vw,26rem); mask-image:linear-gradient(to bottom in oklab,transparent,#000 17% 96%,transparent) }
-  .sky .lift { top:0; width:100%; height:100%; max-width:none; object-position:center center }
+  .sky .lift { top:0; left:50%; width:100%; height:100%; max-width:none; object-position:center center }
   .intro { width:100%; padding:2.3rem 0 .75rem }
   .intro h1 { margin:1.1rem 0 1rem; font-size:clamp(4.05rem,17.8vw,6.2rem) }
   .lead { max-width:none; font-size:1.13rem }
@@ -218,8 +249,15 @@ td .rfs-badge { white-space:nowrap }
   .benefits h3 { margin:0 }
   .benefits svg, .actions-grid svg { width:1.5rem; height:1.5rem; margin:0; grid-row:1/3 }
   .actions-grid { margin:1.7rem 0 }
+  .rule-pager { margin-inline:auto; gap:.375rem }
   .filter-row .options, .terminal .options { display:grid; width:100%; grid-template-columns:repeat(2,minmax(0,1fr)) }
   .options button { padding-inline:.65rem }
+  .explain { font-size:1rem }
+  #safety .tip { padding:1rem }
+  .tiles { padding:.72rem }
+}
+/* Keep the risk token clear of the action column at larger text sizes. */
+@container rules (max-width:49rem) {
   table, tbody, tbody th, tbody th span { display:block }
   thead { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden }
   tbody tr { display:grid; gap:.55rem; padding:1rem; border-bottom:1px solid var(--rfs-line) }
@@ -227,12 +265,16 @@ td .rfs-badge { white-space:nowrap }
   tbody :is(th,td) { padding:0; border:none }
   tbody th { font-size:1rem }
   tbody td { display:flex; gap:.75rem; align-items:center; justify-content:space-between }
+  tbody td .alternatives { justify-items:end; text-align:right }
   tbody td::before { content:attr(data-label); color:var(--rfs-mute) }
-  .explain { font-size:1rem }
-  #safety .tip { padding:1rem }
-  .tiles { padding:.72rem }
 }
-@media (max-width:36rem) {
+@container rules (max-width:16.5rem) {
+  tbody tr { padding-inline:.75rem }
+  tbody td { display:grid; gap:.25rem }
+  tbody td .alternatives { justify-items:start; text-align:left }
+  td .rfs-badge { white-space:normal; max-inline-size:100% }
+}
+@container page (max-width:36rem) {
   .map-head { padding:.85rem 1rem }
   .map-head span:first-child { font-size:1rem }
   .tiles { grid-template-columns:50fr 50fr; grid-template-rows:40fr 30fr 18fr 12fr; grid-template-areas:"users users" "apps apps" "projects system" "projects other"; min-height:27rem }
@@ -242,11 +284,32 @@ td .rfs-badge { white-space:nowrap }
   .tiles button span { font-size:.94rem }
   .map-head span+span, #tile-size, #tile-list dd, #rule-count { font-size:.8rem }
 }
-@media (max-width:24.5rem) {
+@container page (max-width:24.5rem) {
   .intro .actions { display:grid; grid-template-columns:1fr }
   .intro .actions .rfs-btn { justify-content:center }
   .map-head svg { display:none }
   .tiles button svg { right:.33rem; width:.75rem }
+}
+@container page (max-width:19rem) {
+  .site-header nav { display:none }
+  .code-head { flex-wrap:wrap; gap:.3rem; padding:.45rem .65rem }
+  #copy-code { margin-inline-start:auto; min-inline-size:min(8.25rem,100%); padding-inline:.35rem }
+  .header-inner .brand { font-size:1rem; gap:.4rem }
+  .header-inner .brand img { width:1.65rem; height:1.65rem }
+  .actions .rfs-btn { white-space:normal; text-align:center }
+  .tiles { display:flex; flex-direction:column; min-height:0 }
+  .tiles button { padding:.7rem }
+  .tiles button svg { top:.75rem; right:.5rem; bottom:auto }
+  .map-head { flex-wrap:wrap; gap:.25rem }
+  #detail { padding:.75rem }
+  #tile-list > div { flex-wrap:wrap; gap:.15rem }
+  .filter-row .options, .terminal .options { grid-template-columns:1fr }
+  .rule-pager { width:100%; grid-template-columns:44px minmax(0,1fr) 44px; gap:.12rem }
+  .benefits article, .actions-grid article { display:block }
+  .benefits h3, .actions-grid h3 { margin-block:.35rem }
+  #safety .tip { display:block }
+  #safety .tip svg { display:none }
+  .section, .hero, .footer-inner, .options button { overflow-wrap:anywhere }
 }
 @media (forced-colors:active) {
   /* Use the system button pair so the contrast theme's text backing stays legible. */

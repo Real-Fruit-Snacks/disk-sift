@@ -1,4 +1,4 @@
-/* RFS Cyclorama Dawn Drop-In Motion Controller (v3.1.0, zero dependencies).
+/* RFS Cyclorama Dawn Drop-In Motion Controller (v3.3.0, zero dependencies).
    Progressive enhancement for:
    - [data-rfs-radio-jump]  : 60fps compositor ballistic arc for Reticle Jump & Aperture Hop radios
    - [data-rfs-segmented]   : Sliding segmented cue bar indicator sync
@@ -6,7 +6,7 @@
    - [data-rfs-arm]         : Two-stage destructive confirmation latch (keyboard + pointer safe)
    - [data-rfs-led-ladder]  : 20-cell hardware Patch-Bay LED progress bar controller
    - [data-rfs-icon-click]  : Opt-in click micro-animations on Cyclorama Precision Silkscreen icons
-   - .rfs-progress-ring     : Fallback MutationObserver for browsers without typed CSS attr() */
+   - native progress       : Follow the browser's position and completion state */
 (() => {
   "use strict";
 
@@ -249,24 +249,21 @@
     setLadder(el, initVal === "indeterminate" ? null : Number(initVal ?? 68));
   };
 
-  // ---- 6. Native <progress class="rfs-progress-ring"> Value Sync ----
-  const syncRing = (el) => {
-    const raw = el.getAttribute("value");
-    if (raw === null) {
-      el.style.removeProperty("--rfs-ring-val");
-    } else {
-      const max = parseFloat(el.getAttribute("max")) || 100;
-      const pct = Math.max(0, Math.min(100, (parseFloat(raw) / max) * 100));
-      el.style.setProperty("--rfs-ring-val", String(pct));
-    }
+  // ---- 6. Native progress. position honors fractional values, max and its default of 1. ----
+  const syncProgress = (el) => {
+    const position = el.position;
+    el.toggleAttribute("data-rfs-complete", position === 1);
+    if (!el.classList.contains("rfs-progress-ring")) return;
+    if (position < 0) el.style.removeProperty("--rfs-ring-val");
+    else el.style.setProperty("--rfs-ring-val", String(position * 100));
   };
 
-  const initRing = (el) => {
-    if (el.dataset.rfsRingBound) return;
-    el.dataset.rfsRingBound = "1";
-    syncRing(el);
+  const initProgress = (el) => {
+    if (el.dataset.rfsProgressBound) return;
+    el.dataset.rfsProgressBound = "1";
+    syncProgress(el);
     if ("MutationObserver" in window) {
-      const mo = new MutationObserver(() => syncRing(el));
+      const mo = new MutationObserver(() => syncProgress(el));
       mo.observe(el, { attributes: true, attributeFilter: ["value", "max"] });
     }
   };
@@ -628,14 +625,14 @@
     root.querySelectorAll("input[type='range'].rfs-fader, [data-rfs-fader]").forEach(initFader);
     root.querySelectorAll("[data-rfs-arm]").forEach(initArmedLatch);
     root.querySelectorAll("[data-rfs-led-ladder]").forEach(initLedLadder);
-    root.querySelectorAll("progress.rfs-progress-ring").forEach(initRing);
+    root.querySelectorAll("progress:is(.rfs-progress, .rfs-progress-dmx, .rfs-progress-ring)").forEach(initProgress);
     root.querySelectorAll("[data-rfs-icon-click]").forEach(initIconClick);
   };
 
   window.RFS = Object.assign(window.RFS || {}, {
     initMotion,
     setLadder,
-    syncRing,
+    syncRing: syncProgress,
     getIconMotion,
     triggerIconMotion,
     stopIconMotion,
