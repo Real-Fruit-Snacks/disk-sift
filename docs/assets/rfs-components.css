@@ -1,4 +1,4 @@
-/* RFS Cyclorama Dawn Drop-In Component Kit v3.3.0 (load after rfs.css).
+/* RFS Cyclorama Dawn Drop-In Component Kit v3.3.2 (load after rfs.css).
    Provides reusable buttons, D · Terminal Token badges, underlines, highlights,
    keycaps, callouts, inputs, syntax roles, stroke icons + opt-in icon motion,
    animated hardware controls (checkboxes, switches, jumping radios, faders),
@@ -1172,6 +1172,9 @@ dialog.rfs-dialog.is-destructive .rfs-dialog-bar {
   overflow: visible;
   z-index: var(--rfs-z-toast);
   max-width: min(25rem, calc(100vw - 2rem));
+  max-block-size: calc(100dvh - 2.5rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   pointer-events: none;
 }
 
@@ -1204,6 +1207,8 @@ dialog.rfs-dialog.is-destructive .rfs-dialog-bar {
   transition-behavior: allow-discrete;
 }
 
+.rfs-toast > :first-child { min-inline-size: 0; overflow-wrap: anywhere; }
+.rfs-toast > .rfs-toast-close { flex-shrink: 0; }
 .rfs-toast.is-ok {
   --toast-accent: var(--rfs-signal);
   --toast-border: color-mix(in oklab, var(--rfs-signal) 52%, var(--rfs-line));
@@ -2322,3 +2327,44 @@ button.rfs-chip, input.rfs-input, select.rfs-select { min-block-size: 44px; }
     --rfs-ring-track: Canvas;
   }
 }
+
+/* Short alternate panels share a grid cell. Keep inactive alternatives out of
+   navigation and paint, but let their natural heights size the shared row. */
+.rfs-panel-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.rfs-panel-stack > * { grid-area: 1 / 1; min-inline-size: 0; }
+.rfs-panel-stack > [hidden] {
+  display: var(--rfs-panel-display, block) !important;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* Long listings keep their own labelled, focusable reading area. */
+.rfs-reading-area {
+  min-inline-size: 0;
+  block-size: var(--rfs-reading-height, clamp(18rem, 54svh, 32rem));
+  overflow: auto;
+  scrollbar-gutter: stable;
+  scroll-padding-block: .75rem;
+}
+.rfs-reading-area:focus-visible {
+  outline: 2px solid var(--rfs-focus);
+  outline-offset: -2px;
+}
+
+/* Frame every label in the same grid cell, even after font substitution. */
+.rfs-label-slot {
+  display: inline-grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+.rfs-label-slot > span { grid-area: 1 / 1; }
+.rfs-label-slot > [data-measure] { visibility: hidden; user-select: none; pointer-events: none; }
+.rfs-label-slot > [data-measure]::before { content: attr(data-measure); }

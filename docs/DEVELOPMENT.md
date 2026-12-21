@@ -32,7 +32,7 @@ On the website, compare every map tile, access level, cleanup page and command e
 
 ## App icon and artwork
 
-Use the [RFS brand kit](https://github.com/Real-Fruit-Snacks/rfs-brand) v3.3.0 in a sibling `rfs-brand` checkout. The generators use Python 3.11 or newer and the rendering dependencies listed in the kit.
+Use the [RFS brand kit](https://github.com/Real-Fruit-Snacks/rfs-brand) v3.3.2 in a sibling `rfs-brand` checkout. The generators use Python 3.11 or newer and the rendering dependencies listed in the kit.
 
 ```powershell
 python ..\rfs-brand\tools\make-app-icon.py --svg docs\icon.svg --out docs --favicon-pngs --desktop-ico app\icons\icon.ico
@@ -41,7 +41,7 @@ python ..\rfs-brand\tools\make-cover.py docs\assets\cover.toml
 python ..\rfs-brand\tools\verify-brand.py --repo .
 ```
 
-The product drawing lives in `docs/icon.svg`. The public site and both covers reuse `docs/assets/lift.svg`. The cover helper combines it with both landscapes. Ship both README SVGs, both still PNGs for reduced motion and the dark social preview. The site and the embedded desktop app use the same local Steel and Day stills from the brand kit.
+The product drawing lives in `docs/icon.svg`. The public site and both covers reuse `docs/assets/lift.svg`. The cover helper combines it with both landscapes. Ship both README SVGs, both still PNGs for reduced motion and the dark social preview. The site and the desktop app share the Stillwater and Alpine Day images. Check the five geese on the README covers and social card separately, including at 400 px wide.
 
 ## Release checks
 

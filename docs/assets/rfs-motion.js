@@ -1,4 +1,4 @@
-/* RFS Cyclorama Dawn Drop-In Motion Controller (v3.3.0, zero dependencies).
+/* RFS Cyclorama Dawn Drop-In Motion Controller (v3.3.2, zero dependencies).
    Progressive enhancement for:
    - [data-rfs-radio-jump]  : 60fps compositor ballistic arc for Reticle Jump & Aperture Hop radios
    - [data-rfs-segmented]   : Sliding segmented cue bar indicator sync
@@ -165,6 +165,25 @@
     input.addEventListener("input", sync);
   };
 
+  // Keep the target large enough for every label at the current width and
+  // type size. Empty measuring spans carry no text into copy or live regions.
+  const reserveLabel = (target, ...alternatives) => {
+    const slot = document.createElement("span");
+    slot.className = "rfs-label-slot";
+    const labels = new Set([target.textContent, ...alternatives]);
+    const current = document.createElement("span");
+    current.textContent = target.textContent;
+    slot.append(current);
+    for (const value of labels) {
+      const measure = document.createElement("span");
+      measure.setAttribute("aria-hidden", "true");
+      measure.dataset.measure = value;
+      slot.append(measure);
+    }
+    target.replaceChildren(slot);
+    return current;
+  };
+
   // ---- 4. Two-Stage Armed Destructive Latch ----
   const initArmedLatch = (btn) => {
     if (btn.dataset.rfsArmBound) return;
@@ -172,6 +191,7 @@
     const idleLabel = btn.dataset.armIdle || btn.textContent.trim();
     const armedLabel = btn.dataset.armConfirm || "[!] Confirm Action";
     const doneLabel = btn.dataset.armDone || "[ok] Completed";
+    const label = reserveLabel(btn, armedLabel, doneLabel);
     const timeoutMs = Number(btn.dataset.armTimeout || 3000);
     let timer = 0;
 
@@ -182,18 +202,18 @@
       clearTimeout(timer);
       if (state === "idle") {
         btn.dataset.armed = "armed";
-        btn.textContent = armedLabel;
+        label.textContent = armedLabel;
         timer = setTimeout(() => {
           btn.dataset.armed = "idle";
-          btn.textContent = idleLabel;
+          label.textContent = idleLabel;
         }, timeoutMs);
       } else if (state === "armed") {
         btn.dataset.armed = "done";
-        btn.textContent = doneLabel;
+        label.textContent = doneLabel;
         btn.dispatchEvent(new CustomEvent("rfs:armed-confirm", { bubbles: true }));
         timer = setTimeout(() => {
           btn.dataset.armed = "idle";
-          btn.textContent = idleLabel;
+          label.textContent = idleLabel;
         }, 1600);
       }
     });
@@ -587,7 +607,8 @@
   function initCopyText(button) {
     if (boundControls.has(button)) return;
     boundControls.add(button);
-    const label = button.querySelector("[data-rfs-copy-label]");
+    const host = button.querySelector("[data-rfs-copy-label]");
+    const label = host && reserveLabel(host, "[ok] Copied", "[x] Copy failed");
     const idle = label?.textContent;
     let timer;
     button.addEventListener("click", async () => {
@@ -631,6 +652,7 @@
 
   window.RFS = Object.assign(window.RFS || {}, {
     initMotion,
+    reserveLabel,
     setLadder,
     syncRing: syncProgress,
     getIconMotion,
