@@ -37,9 +37,13 @@ windows-sys = { version = "0.61", features = [
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
 
-# Dependencies stay optimized in dev builds so a debug scan is still usable.
+# Dependencies stay optimized in dev builds so a debug scan is still usable. Level 2 ran no
+# faster than 1 and took a third more CPU time to build. Hashing files needs more.
 [profile.dev.package."*"]
-opt-level = 2
+opt-level = 1
+
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"
