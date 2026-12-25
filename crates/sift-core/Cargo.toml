@@ -15,3 +15,15 @@ serde_json.workspace = true
 sha2 = "0.10"
 winreg.workspace = true
 windows-sys.workspace = true
+
+[dev-dependencies]
+# 0.8 needs a newer Rust than the workspace's rust-version.
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+
+# The unit tests' harness would refuse criterion's arguments.
+[lib]
+bench = false
+
+[[bench]]
+name = "scan"
+harness = false

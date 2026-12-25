@@ -24,6 +24,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
+`cargo bench -p sift-core` times a folder walk, reading an NTFS file table and sorting names, all on made-up data. Run it before and after a scanner change. Criterion prints the difference.
+
 The CLI integration tests run against their own source folder. Core tests create temporary fixtures. For UI checks, use a small sample folder and verify a fresh scan, saved results, search, stopping a scan and the cleanup confirmation. Cancel any action that would remove data. Check both themes at the minimum window size and at 200% display scale.
 
 ## Stable layouts

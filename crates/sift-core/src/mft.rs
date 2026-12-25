@@ -535,11 +535,50 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
         ));
     }
 
-    let bps = vol_data.BytesPerSector as usize;
-    let bpc = vol_data.BytesPerCluster as u64;
-    let rec_size = vol_data.BytesPerFileRecordSegment as usize;
-    let valid_len = vol_data.MftValidDataLength.max(0) as u64;
-    let mft_start = vol_data.MftStartLcn.max(0) as u64;
+    let volume = Volume {
+        sector: vol_data.BytesPerSector as usize,
+        cluster: vol_data.BytesPerCluster as u64,
+        record: vol_data.BytesPerFileRecordSegment as usize,
+        mft_start: vol_data.MftStartLcn.max(0) as u64,
+        mft_len: vol_data.MftValidDataLength.max(0) as u64,
+    };
+    let mut result = scan_volume(root, &volume, progress, |offset, buf| {
+        read_exact_at(handle.0, offset, buf)
+    })?;
+    result.elapsed_ms = start.elapsed().as_millis() as u64;
+    Ok(result)
+}
+
+/// What reading a volume's `$MFT` needs to know about it, in bytes and clusters.
+#[doc(hidden)]
+pub struct Volume {
+    pub sector: usize,
+    pub cluster: u64,
+    /// Bytes in one file record.
+    pub record: usize,
+    /// First cluster of `$MFT`, which starts with its own record.
+    pub mft_start: u64,
+    /// Bytes of `$MFT` in use.
+    pub mft_len: u64,
+}
+
+/// Reads every record of `$MFT` and builds the tree. `read_at` fills a buffer from an offset on
+/// the volume, so the tests and benchmarks can use one made up in memory.
+#[doc(hidden)]
+pub fn scan_volume(
+    root: &str,
+    volume: &Volume,
+    progress: &Progress,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> Result<usize, String>,
+) -> Result<ScanResult, String> {
+    let start = Instant::now();
+    let &Volume {
+        sector: bps,
+        cluster: bpc,
+        record: rec_size,
+        mft_start,
+        mft_len: valid_len,
+    } = volume;
     if bps < 512
         || bpc == 0
         || rec_size < 512
@@ -557,7 +596,7 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
     let rec0_off = mft_start
         .checked_mul(bpc)
         .ok_or("MFT start offset overflow")?;
-    read_exact_at(handle.0, rec0_off, &mut rec0)?;
+    read_at(rec0_off, &mut rec0)?;
     if !apply_fixup(&mut rec0[..rec_size], USA_STRIDE) {
         return Err("MFT record 0 fixup failed".into());
     }
@@ -616,7 +655,7 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
             let read_off = lcn_byte_off
                 .checked_add(run_off)
                 .ok_or("$MFT read offset overflow")?;
-            let got = read_exact_at(handle.0, read_off, &mut buf[..aligned_want])?;
+            let got = read_at(read_off, &mut buf[..aligned_want])?;
             let usable = got.min(want);
             let mut chunk_files = 0u64;
             let mut chunk_dirs = 0u64;
@@ -983,5 +1022,200 @@ mod tests {
         let merged = entries.get(&42).unwrap();
         assert_eq!(&*merged.name, "Downloads");
         assert!(!merged.name_is_dos);
+    }
+
+    /// A made-up volume whose `$MFT` starts at cluster 1. Records not given are free.
+    fn volume(records: &[(u64, Vec<u8>)], count: u64) -> (Volume, Vec<u8>) {
+        const CLUSTER: usize = 4096;
+        let clusters = (count as usize * 1024).div_ceil(CLUSTER);
+        let mut image = vec![0u8; CLUSTER * (1 + clusters)];
+        let mut own = build_record(false, 0, None, Some(("$MFT", 1, 5)), None, None);
+        let at = 56 + (24 + 66 + 8usize).div_ceil(8) * 8;
+        let mut run = vec![0x14];
+        run.extend((clusters as u32).to_le_bytes());
+        run.push(1);
+        own[at..at + 4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        own[at + 4..at + 8].copy_from_slice(&72u32.to_le_bytes());
+        own[at + 8] = 1;
+        own[at + 32..at + 34].copy_from_slice(&64u16.to_le_bytes());
+        own[at + 64..at + 64 + run.len()].copy_from_slice(&run);
+        own[at + 72..at + 76].copy_from_slice(&ATTR_END.to_le_bytes());
+        for (id, record) in std::iter::once((0, own)).chain(records.iter().cloned()) {
+            let mut r = record;
+            r[4..6].copy_from_slice(&48u16.to_le_bytes());
+            r[6..8].copy_from_slice(&3u16.to_le_bytes());
+            r[48..50].copy_from_slice(&[7, 0]);
+            for sector in 1..=2 {
+                let end = sector * 512 - 2;
+                r.copy_within(end..end + 2, 48 + sector * 2);
+                r[end..end + 2].copy_from_slice(&[7, 0]);
+            }
+            let at = CLUSTER + id as usize * 1024;
+            image[at..at + 1024].copy_from_slice(&r);
+        }
+        let volume = Volume {
+            sector: 512,
+            cluster: CLUSTER as u64,
+            record: 1024,
+            mft_start: 1,
+            mft_len: count * 1024,
+        };
+        (volume, image)
+    }
+
+    fn scan_image(volume: &Volume, image: &[u8]) -> Result<ScanResult, String> {
+        scan_volume(r"X:\", volume, &Progress::default(), |offset, buf| {
+            let from = image.get(offset as usize..).ok_or("past the end")?;
+            let n = buf.len().min(from.len());
+            buf[..n].copy_from_slice(&from[..n]);
+            Ok(n)
+        })
+    }
+
+    fn folder(name: &str, parent: u64) -> Vec<u8> {
+        build_record(true, 0, None, Some((name, 1, parent)), None, None)
+    }
+
+    fn file(name: &str, parent: u64, size: u64) -> Vec<u8> {
+        let alloc = size.next_multiple_of(4096);
+        build_record(
+            false,
+            0,
+            None,
+            Some((name, 1, parent)),
+            Some((size, alloc)),
+            None,
+        )
+    }
+
+    /// Every path with its size, sorted.
+    fn listing(r: &ScanResult) -> Vec<(String, u64)> {
+        let mut all: Vec<_> = (1..r.tree.nodes.len() as u32)
+            .map(|i| (r.tree.path(i), r.tree.get(i).size))
+            .collect();
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn builds_a_tree_from_a_volume() {
+        let mut damaged = file("damaged.bin", 5, 7);
+        damaged[0] = b'B';
+        let (volume, image) = volume(
+            &[
+                (5, folder(".", 5)),
+                (9, file("$Secure", 5, 1 << 30)),
+                (11, folder("$Extend", 5)),
+                (17, file("reserved.bin", 5, 1 << 20)),
+                (24, file("$Quota", 11, 1 << 20)),
+                (30, folder("Users", 5)),
+                (31, file("inside.txt", 30, 10)),
+                // Its folder has a higher number than the file.
+                (32, file("early.txt", 40, 100)),
+                (40, folder("later", 30)),
+                (41, folder("$Recycle.Bin", 5)),
+                (42, file("deleted.txt", 41, 1000)),
+                // A link to a folder is listed but not followed.
+                (
+                    43,
+                    build_record(
+                        true,
+                        0,
+                        None,
+                        Some(("Documents", 1, 30)),
+                        None,
+                        Some(0xA000_0003),
+                    ),
+                ),
+                (44, file("behind the link.txt", 43, 1 << 20)),
+                // Parents that don't exist, and a loop nothing in the root reaches.
+                (45, file("orphan.txt", 46, 1 << 20)),
+                (47, file("orphan.txt", 1 << 40, 1 << 20)),
+                (48, folder("loop a", 49)),
+                (49, folder("loop b", 48)),
+                (50, damaged),
+                // A file whose name and size are in extension records.
+                (51, build_record(false, 0, None, None, None, None)),
+                (
+                    52,
+                    build_record(false, 51, None, Some(("split.bin", 1, 40)), None, None),
+                ),
+                (
+                    20,
+                    build_record(false, 51, None, None, Some((5000, 8192)), None),
+                ),
+                (
+                    53,
+                    build_record(false, 0, None, None, Some((1 << 20, 1 << 20)), None),
+                ),
+                (299, folder("last", 5)),
+            ],
+            300,
+        );
+        let r = scan_image(&volume, &image).unwrap();
+        let expected = [
+            (r"X:\$Recycle.Bin", 1000),
+            (r"X:\$Recycle.Bin\deleted.txt", 1000),
+            (r"X:\Users", 5110),
+            (r"X:\Users\Documents", 0),
+            (r"X:\Users\inside.txt", 10),
+            (r"X:\Users\later", 5100),
+            (r"X:\Users\later\early.txt", 100),
+            (r"X:\Users\later\split.bin", 5000),
+            (r"X:\last", 0),
+        ];
+        assert_eq!(
+            listing(&r),
+            expected.map(|(path, size)| (path.to_string(), size))
+        );
+        assert_eq!((r.files, r.dirs), (4, 6));
+        assert_eq!(r.tree.root().size, 6110);
+        assert_eq!(r.tree.root().files, 4);
+        assert_eq!(&*r.tree.root().name, r"X:\");
+        assert!(!r.cancelled);
+    }
+
+    #[test]
+    fn reads_every_record_of_a_large_volume_once() {
+        // More than one 2 MiB read and many parsing batches, ending partway through both.
+        let count = 5_000u64;
+        let mut records = vec![(5, folder(".", 5))];
+        for id in 24..count {
+            let parent = if id % 100 == 24 {
+                5
+            } else {
+                id - (id - 24) % 100
+            };
+            let record = if id % 100 == 24 {
+                folder(&format!("folder {id}"), parent)
+            } else {
+                file(&format!("file {id}"), parent, id)
+            };
+            records.push((id, record));
+        }
+        let (volume, image) = volume(&records, count);
+        let r = scan_image(&volume, &image).unwrap();
+        let mut expected: Vec<_> = (24..count)
+            .map(|id| {
+                let own = id - (id - 24) % 100;
+                if id == own {
+                    let size = (id + 1..count.min(id + 100)).sum();
+                    (format!(r"X:\folder {id}"), size)
+                } else {
+                    (format!(r"X:\folder {own}\file {id}"), id)
+                }
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(listing(&r), expected);
+    }
+
+    #[test]
+    fn an_empty_volume_has_only_its_root() {
+        let (volume, image) = volume(&[], 4);
+        let r = scan_image(&volume, &image).unwrap();
+        assert_eq!((r.tree.nodes.len(), r.files, r.dirs), (1, 0, 1));
+        let damaged = vec![0u8; image.len()];
+        assert!(scan_image(&volume, &damaged).is_err());
     }
 }
