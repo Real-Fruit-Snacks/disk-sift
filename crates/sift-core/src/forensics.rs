@@ -1043,7 +1043,19 @@ fn run_git_raw(
     args: &[&str],
     timeout: Duration,
 ) -> Result<GitOutput, (bool, String)> {
-    let mut child = match Command::new("git")
+    let mut command = Command::new("git");
+    // Inherited variables such as `GIT_DIR` would point every check at one repository.
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
+        command.env_remove(name);
+    }
+    let mut child = match command
         .arg("--no-optional-locks")
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "core.untrackedCache=false"])
@@ -1081,7 +1093,10 @@ fn run_git_raw(
             .unwrap_or_else(|| (Vec::new(), false))
     });
 
-    let deadline = Instant::now() + timeout;
+    // The tests start many Git processes at once, and a busy machine must not
+    // turn a slow answer into a wrong one there.
+    let patience = if cfg!(test) { 20 } else { 1 };
+    let deadline = Instant::now() + timeout * patience;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
@@ -1267,18 +1282,49 @@ fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String,
     Ok(out)
 }
 
-/// Confirms that Git reads the repository at `root` itself. Git skips a `.git`
-/// it cannot use and answers for an enclosing repository instead, which would
-/// pass off that repository's clean status as this one's.
-fn ensure_repo_answers_for_itself(root: &Path, timeout: Duration) -> Result<(), (bool, String)> {
-    let (up, _) = run_git_bounded(root, &["rev-parse", "--show-cdup"], timeout)?;
-    if up.trim().is_empty() {
-        Ok(())
-    } else {
-        Err((
+/// Returns the folder that stores the history of the repository at `root`, once
+/// Git has confirmed that it reads that repository. Git skips a `.git` it cannot
+/// use and answers for an enclosing repository instead, which would pass off that
+/// repository's clean status as this one's.
+fn repo_storage(root: &Path, timeout: Duration) -> Result<PathBuf, (bool, String)> {
+    let args = ["rev-parse", "--show-cdup", "--git-common-dir"];
+    let (out, _) = run_git_bounded(root, &args, timeout)?;
+    let mut lines = out.lines();
+    match (lines.next(), lines.next()) {
+        (Some(""), Some(storage)) if !storage.is_empty() => Ok(root.join(storage)),
+        _ => Err((
             true,
             format!("{} has a .git that Git cannot use", root.display()),
-        ))
+        )),
+    }
+}
+
+/// True when removing `target` also removes the history kept in `storage`, or
+/// when that cannot be ruled out.
+fn removal_takes_storage(target: &Path, storage: &Path) -> bool {
+    let key =
+        |p: &Path| fs::canonicalize(p).map(|p| PathBuf::from(p.to_string_lossy().to_lowercase()));
+    match (key(target), key(storage)) {
+        (Ok(target), Ok(storage)) => storage.starts_with(&target) || target.starts_with(&storage),
+        _ => true,
+    }
+}
+
+/// True when a branch, stash or worktree holds commits that no remote-tracking
+/// branch has. Tags are left out, because fetched release tags often point at
+/// commits outside every branch.
+fn repo_has_local_only_commits(repo_root: &Path, timeout: Duration) -> bool {
+    let args = [
+        "rev-list",
+        "--max-count=1",
+        "--exclude=refs/tags/*",
+        "--all",
+        "--not",
+        "--remotes",
+    ];
+    match run_git_bounded(repo_root, &args, timeout) {
+        Ok((out, _)) => !out.trim().is_empty(),
+        Err(_) => true,
     }
 }
 
@@ -1561,14 +1607,21 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let mut untracked_files = 0usize;
     let mut ahead_commits = 0usize;
     let mut unpushed_no_upstream = false;
+    let mut local_only_commits = false;
     let mut primary_unreadable: Option<String> = None;
 
     for root in &repo_roots {
-        let own = ensure_repo_answers_for_itself(root, Duration::from_secs(3));
-        if let (Err((_, err)), true) = (&own, *root == primary_root) {
-            primary_unreadable = Some(err.clone());
+        let storage = repo_storage(root, Duration::from_secs(3));
+        match &storage {
+            Ok(storage) => {
+                local_only_commits = local_only_commits
+                    || (removal_takes_storage(&target, storage)
+                        && repo_has_local_only_commits(root, Duration::from_secs(5)));
+            }
+            Err((_, err)) if *root == primary_root => primary_unreadable = Some(err.clone()),
+            Err(_) => {}
         }
-        match own.and_then(|()| run_git_status_timeout(root, Duration::from_secs(5))) {
+        match storage.and_then(|_| run_git_status_timeout(root, Duration::from_secs(5))) {
             Ok(out) => {
                 let (b, d, u, a, has_upstream) = parse_porcelain_v1(&out);
                 if branch.is_none() {
@@ -1590,8 +1643,11 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         }
     }
 
-    let has_uncommitted_or_unpushed =
-        dirty_files > 0 || untracked_files > 0 || ahead_commits > 0 || unpushed_no_upstream;
+    let has_uncommitted_or_unpushed = dirty_files > 0
+        || untracked_files > 0
+        || ahead_commits > 0
+        || unpushed_no_upstream
+        || local_only_commits;
     let mut warnings = Vec::new();
     if nested_repos > 0 {
         warnings.push(format!(
@@ -1616,6 +1672,12 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     if unpushed_no_upstream {
         warnings.push(
             "Git branch has local commits with no upstream tracking remote (may be unpushed)"
+                .into(),
+        );
+    }
+    if local_only_commits && ahead_commits == 0 && !unpushed_no_upstream {
+        warnings.push(
+            "Git repository has commits on another branch or in a stash that are not on a remote"
                 .into(),
         );
     }
@@ -2789,6 +2851,48 @@ mod tests {
         fs::create_dir_all(&plain).unwrap();
         fixture_git(&plain, &["init", "-q", "--bare", "store.git"]);
         assert!(!repo_safety(&plain).safe_to_delete_target);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn commits_that_exist_only_in_the_removed_repo_are_reported() {
+        let Some((base, outer)) = pushed_outer_repo("local-only") else {
+            return;
+        };
+        // A clean checkout can still hold the only copy of another branch.
+        let branches = pushed_clone(&base, &base.join("branches"), "branches");
+        assert!(repo_safety(&branches).safe_to_delete_target);
+        fixture_git(&branches, &["checkout", "-q", "-b", "topic"]);
+        fixture_git(&branches, &["commit", "-q", "--allow-empty", "-m", "topic"]);
+        fixture_git(&branches, &["checkout", "-q", "branches"]);
+        // A folder inside it leaves the branch alone. The repository does not.
+        fs::create_dir_all(branches.join("folder")).unwrap();
+        assert!(repo_safety(&branches.join("folder")).safe_to_delete_target);
+        for path in [&branches, &branches.join(".git")] {
+            let rep = repo_safety(path);
+            assert_eq!((rep.dirty_files, rep.untracked_files), (0, 0));
+            assert!(rep.has_uncommitted_or_unpushed, "{}", path.display());
+            assert!(!rep.safe_to_delete_target, "{}", path.display());
+        }
+
+        let stash = pushed_clone(&base, &outer.join("work").join("stash"), "stash");
+        fs::write(stash.join("tracked.txt"), "changed\n").unwrap();
+        fixture_git(&stash, &["stash", "-q"]);
+        let rep = repo_safety(&outer.join("work"));
+        assert_eq!(rep.dirty_files, 0);
+        assert!(!rep.safe_to_delete_target);
+
+        // A linked worktree's branches stay behind in the repository it belongs to.
+        let linked = base.join("linked");
+        let linked_arg = linked.to_str().unwrap();
+        fixture_git(
+            &branches,
+            &["worktree", "add", "-q", linked_arg, "-b", "wt"],
+        );
+        fixture_git(&linked, &["push", "-q", "-u", "origin", "wt"]);
+        let rep = repo_safety(&linked);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
 
         let _ = fs::remove_dir_all(&base);
     }
