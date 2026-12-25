@@ -10,12 +10,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    FILE_NOTIFY_CHANGE_FILE_NAME,
+};
+use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 
 use crate::actions::{
     extended_path, measure_path_allocated, normalize_local_path, normalize_target_path,
@@ -1069,13 +1076,76 @@ pub fn write_open_trigger(plan_id: &str) -> Result<(), String> {
 }
 
 /// Consumes the pending open-plan wake trigger if one exists.
-pub fn take_open_trigger() -> Option<String> {
-    let dir = plans_dir()?;
-    let path = dir.join("trigger.txt");
-    let raw = fs::read_to_string(&path).ok()?;
-    let _ = fs::remove_file(&path);
+fn take_open_trigger(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let _ = fs::remove_file(path);
     let id = raw.trim().to_string();
     validate_plan_id(&id).then_some(id)
+}
+
+/// Calls `open` with the plan id each time a wake trigger is written, until `open` returns
+/// false. Blocks, and sleeps in Windows while nothing happens.
+pub fn watch_open_triggers(open: impl FnMut(String) -> bool) {
+    if let Some(dir) = plans_dir() {
+        watch_open_triggers_in(&dir, open);
+    }
+}
+
+fn watch_open_triggers_in(dir: &Path, mut open: impl FnMut(String) -> bool) {
+    // Pause between looks when the folder can't be watched or a trigger can't be read yet.
+    const RETRY: Duration = Duration::from_millis(1500);
+    let path = dir.join("trigger.txt");
+    // Without the folder there is nothing to watch, and most people never stage a plan.
+    let _ = fs::create_dir_all(dir);
+    loop {
+        // Watch first, then look, so a trigger written in between still wakes the wait.
+        let watch = FolderWatch::new(dir);
+        loop {
+            if let Some(id) = take_open_trigger(&path) {
+                if !open(id) {
+                    return;
+                }
+            }
+            let limit = path.exists().then_some(RETRY);
+            if !watch.as_ref().is_some_and(|w| w.wait(limit)) {
+                break;
+            }
+        }
+        std::thread::sleep(RETRY);
+    }
+}
+
+/// Tells when a file in a folder is added, renamed or removed.
+struct FolderWatch(HANDLE);
+
+impl FolderWatch {
+    fn new(dir: &Path) -> Option<Self> {
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` ends in a NUL and outlives the call.
+        let handle =
+            unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME) };
+        (handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
+    }
+
+    /// Waits for a change or until `limit` has passed. False means the folder can no longer
+    /// be watched, for example because it was removed.
+    fn wait(&self, limit: Option<Duration>) -> bool {
+        let ms = limit.map_or(INFINITE, |d| d.as_millis() as u32);
+        // SAFETY: the handle is open until `self` is dropped.
+        match unsafe { WaitForSingleObject(self.0, ms) } {
+            // SAFETY: as above.
+            WAIT_OBJECT_0 => unsafe { FindNextChangeNotification(self.0) != 0 },
+            WAIT_TIMEOUT => true,
+            _ => false,
+        }
+    }
+}
+
+impl Drop for FolderWatch {
+    fn drop(&mut self) {
+        // SAFETY: `new` opened the handle and nothing else closes it.
+        unsafe { FindCloseChangeNotification(self.0) };
+    }
 }
 
 #[cfg(test)]
@@ -1089,6 +1159,39 @@ mod tests {
         assert!(!validate_plan_id("../escape"));
         assert!(!validate_plan_id("plan/sub"));
         assert!(!validate_plan_id("PlanUpper"));
+    }
+
+    #[test]
+    fn a_staged_plan_wakes_the_watcher_at_once() {
+        let dir = std::env::temp_dir().join(format!("sift-watch-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let trigger = dir.join("trigger.txt");
+        // Written before the watch starts: must not be missed.
+        atomic_write(&trigger, "plan-1").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watched = dir.clone();
+        let watcher = std::thread::spawn(move || {
+            watch_open_triggers_in(&watched, |id| {
+                let more = id != "plan-3";
+                tx.send(id).unwrap();
+                more
+            });
+        });
+        let next = || rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(next(), "plan-1");
+        atomic_write(&trigger, "plan-2").unwrap();
+        assert_eq!(next(), "plan-2");
+        // Other files in the folder, and a trigger that isn't a plan id, open nothing.
+        atomic_write(&dir.join("plan-9.json"), "{}").unwrap();
+        atomic_write(&trigger, "../escape").unwrap();
+        while trigger.exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        atomic_write(&trigger, "plan-3").unwrap();
+        assert_eq!(next(), "plan-3");
+        watcher.join().unwrap();
+        assert!(!trigger.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

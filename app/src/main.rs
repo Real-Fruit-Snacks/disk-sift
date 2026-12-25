@@ -2349,18 +2349,20 @@ fn main() {
             if let Some(w) = app.get_webview_window("main") {
                 paint_caption(&w, false);
             }
-            // Watch for staged cleanup plan wake triggers written by `open_cleanup_plan`.
+            // Open a plan as soon as `open_cleanup_plan` asks for it.
             {
                 let watch_handle = app.handle().clone();
-                std::thread::spawn(move || loop {
+                std::thread::spawn(move || {
+                    // The page must be listening before a request left on disk is handed to it.
                     std::thread::sleep(Duration::from_millis(1500));
-                    if let Some(plan_id) = plans::take_open_trigger() {
+                    plans::watch_open_triggers(|plan_id| {
                         if let Some(w) = watch_handle.get_webview_window("main") {
                             let _ = w.unminimize();
                             let _ = w.set_focus();
                         }
                         let _ = watch_handle.emit("plan-staged", plan_id);
-                    }
+                        true
+                    });
                 });
             }
             if !skip_cache_autoload {
