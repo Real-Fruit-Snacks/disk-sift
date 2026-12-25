@@ -1,0 +1,4 @@
+* text=auto
+
+# Windows PowerShell 5.1 is happiest with CRLF; keep the script that way on every platform
+*.ps1 text eol=crlf
