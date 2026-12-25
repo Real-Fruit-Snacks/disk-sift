@@ -1,0 +1,25 @@
+Third-party licences for Disk Sift
+==================================
+
+Disk Sift itself is under the MIT licence (see LICENSE). disk-sift.exe and disk-sift-cli.exe
+also contain the open-source Rust crates below. Each licence text is printed once, followed by
+the crates it covers. The source of every crate is at its repository link and on crates.io.
+
+Summary
+-------
+{{#each overview}}
+{{{name}}}: {{count}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}}  {{{crate.repository}}}{{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

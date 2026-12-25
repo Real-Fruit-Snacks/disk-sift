@@ -49,7 +49,7 @@ The product drawing lives in `docs/icon.svg`. The public site and both covers re
 
 ## Release checks
 
-Keep the workspace, lockfile, Tauri configuration, page and README download links on the same version. The release workflow builds a portable ZIP and `SHA256SUMS.txt`. It leaves publication to the repository owner.
+Keep the workspace, lockfile, Tauri configuration, page and README download links on the same version. The release workflow builds a portable ZIP and `SHA256SUMS.txt`. It leaves publication to the repository owner. `tools/third-party-licences.ps1` adds `THIRD-PARTY-LICENSES.txt` to the ZIP and stops the build when a new dependency has a licence that `about.toml` doesn’t accept.
 
 Test the extracted archive on Windows. Compare `Get-FileHash` against the checksum and verify both programs show the expected version and icon. To generate local WinGet manifests for a published archive, supply the version and ZIP hash to `tools/make-winget.py`. The generated manifests stay outside the source tree.
 

@@ -41,12 +41,15 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked
 
+      - name: Collect third-party licences
+        run: ./tools/third-party-licences.ps1 -Out target/THIRD-PARTY-LICENSES.txt
+
       - name: Package release archive
         run: |
           $ver = $env:VERSION
           $stage = "release/disk-sift-$ver-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item -LiteralPath target/release/disk-sift.exe, target/release/disk-sift-cli.exe, LICENSE, docs/USAGE.md, docs/assets/fonts/OFL.txt -Destination $stage
+          Copy-Item -LiteralPath target/release/disk-sift.exe, target/release/disk-sift-cli.exe, LICENSE, target/THIRD-PARTY-LICENSES.txt, docs/USAGE.md, docs/assets/fonts/OFL.txt -Destination $stage
           $reported = & "$stage/disk-sift-cli.exe" --version
           if ($LASTEXITCODE -ne 0 -or $reported -notlike "* $($ver.TrimStart('v'))") {
             throw "The packaged CLI reported an unexpected version"
