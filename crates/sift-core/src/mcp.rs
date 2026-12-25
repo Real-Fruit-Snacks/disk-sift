@@ -824,822 +824,847 @@ fn validate_mcp_optional_root(
 fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
     match name {
         "list_drives" => ok_tool(json!({ "drives": drives::all_drives() })),
-        "scan_status" => {
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
-            let root = match validate_mcp_optional_root(
-                args.get("root").and_then(|v| v.as_str()),
-                active_root,
-            ) {
-                Ok(v) => v,
-                Err(e) => return err_tool(e),
-            };
-            let current = session.scan.as_ref().map(|(s, saved_at)| {
-                json!({
-                    "root": s.root,
-                    "saved_at": saved_at,
-                    "files": s.files,
-                    "dirs": s.dirs,
-                    "allocated": s.tree.nodes.first().map(|n| n.alloc).unwrap_or(0),
-                    "method": s.method,
-                    "elapsed_ms": s.elapsed_ms,
-                    "denied": s.denied,
-                })
-            });
-            let snapshots = cache::list_snapshots(root.as_deref());
-            ok_tool(json!({ "current": current, "snapshots": snapshots }))
-        }
-        "scan_path" => {
-            let Some(raw_root) = args.get("root").and_then(|v| v.as_str()) else {
-                return err_tool("missing required parameter: root");
-            };
-            let norm = match scan::validate_local_scan_root(raw_root) {
-                Ok(n) => n,
-                Err(e) => return err_tool(e),
-            };
-            let use_cache = args
-                .get("use_cache")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let save_cache = args
-                .get("save_cache")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if use_cache {
-                if let Some((cached, saved_at)) = cache::load_for_root(&norm) {
-                    let out = json!({
-                        "root": cached.root,
-                        "cached": true,
-                        "saved_at": saved_at,
-                        "files": cached.files,
-                        "dirs": cached.dirs,
-                        "allocated": cached.tree.nodes.first().map(|n| n.alloc).unwrap_or(0),
-                        "method": cached.method,
-                    });
-                    session.scan = Some((cached, saved_at));
-                    session.apps = None;
-                    return ok_tool(out);
-                }
-            }
-            let progress = Progress::default();
-            let result = scan::scan(&norm, &ScanOptions::default(), &progress);
-            if result.files == 0 && result.dirs == 0 {
-                return err_tool(format!(
-                    "could not scan {} - check the path exists and is a folder",
-                    result.root
-                ));
-            }
-            let saved_at = if save_cache && !result.cancelled && result.files > 0 {
-                cache::save_latest(&result).unwrap_or_else(|_| now_unix())
-            } else {
-                now_unix()
-            };
+        "scan_status" => scan_status(session, args),
+        "scan_path" => scan_path(session, args),
+        "list_folder" => list_folder(session, args),
+        "search_files" => search_files(session, args),
+        "file_breakdown" => file_breakdown(session, args),
+        "get_suggestions" => get_suggestions(session, args),
+        "find_duplicates" => find_duplicates(session, args),
+        "list_apps" => list_apps(session, args),
+        "app_leftovers" => app_leftovers(session, args),
+        "diff_snapshots" => diff_snapshots(session, args),
+        "check_path_safety" => check_path_safety(session, args),
+        "inspect_path_forensics" => inspect_path_forensics(session, args),
+        "inspect_repo_safety" => inspect_repo_safety(session, args),
+        "find_orphaned_appdata" => find_orphaned_appdata(session, args),
+        "estimate_compact_savings" => estimate_compact_savings(args),
+        "inspect_vhdx_bloat" => inspect_vhdx_bloat(session, args),
+        "detect_growth_anomalies" => detect_growth_anomalies(session, args),
+        "disk_health_report" => disk_health_report(session, args),
+        "list_cleanup_plans" => list_cleanup_plans(args),
+        "stage_cleanup_plan" => stage_cleanup_plan(session, args),
+        "open_cleanup_plan" => open_cleanup_plan(args),
+        other => err_tool(format!("unknown tool: {other}")),
+    }
+}
+
+fn scan_status(session: &mut Session, args: &Value) -> Value {
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+    let root =
+        match validate_mcp_optional_root(args.get("root").and_then(|v| v.as_str()), active_root) {
+            Ok(v) => v,
+            Err(e) => return err_tool(e),
+        };
+    let current = session.scan.as_ref().map(|(s, saved_at)| {
+        json!({
+            "root": s.root,
+            "saved_at": saved_at,
+            "files": s.files,
+            "dirs": s.dirs,
+            "allocated": s.tree.nodes.first().map(|n| n.alloc).unwrap_or(0),
+            "method": s.method,
+            "elapsed_ms": s.elapsed_ms,
+            "denied": s.denied,
+        })
+    });
+    let snapshots = cache::list_snapshots(root.as_deref());
+    ok_tool(json!({ "current": current, "snapshots": snapshots }))
+}
+
+fn scan_path(session: &mut Session, args: &Value) -> Value {
+    let Some(raw_root) = args.get("root").and_then(|v| v.as_str()) else {
+        return err_tool("missing required parameter: root");
+    };
+    let norm = match scan::validate_local_scan_root(raw_root) {
+        Ok(n) => n,
+        Err(e) => return err_tool(e),
+    };
+    let use_cache = args
+        .get("use_cache")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let save_cache = args
+        .get("save_cache")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if use_cache {
+        if let Some((cached, saved_at)) = cache::load_for_root(&norm) {
             let out = json!({
-                "root": result.root,
-                "cached": false,
+                "root": cached.root,
+                "cached": true,
                 "saved_at": saved_at,
-                "files": result.files,
-                "dirs": result.dirs,
-                "allocated": result.tree.nodes.first().map(|n| n.alloc).unwrap_or(0),
-                "method": result.method,
-                "elapsed_ms": result.elapsed_ms,
-                "denied": result.denied,
+                "files": cached.files,
+                "dirs": cached.dirs,
+                "allocated": cached.tree.nodes.first().map(|n| n.alloc).unwrap_or(0),
+                "method": cached.method,
             });
-            session.scan = Some((result, saved_at));
+            session.scan = Some((cached, saved_at));
             session.apps = None;
-            ok_tool(out)
+            return ok_tool(out);
         }
-        "list_folder" => {
-            let (scan_res, _) = match session.ensure_scan(None) {
-                Ok(v) => v,
-                Err(e) => return err_tool(e),
-            };
-            let tree = &scan_res.tree;
-            let idx = match args.get("path").and_then(|v| v.as_str()) {
-                Some(p) if !p.trim().is_empty() => match tree.find(p) {
-                    Some(i) => i,
-                    None => return err_tool(format!("path not found in current scan: {p}")),
-                },
-                _ => 0,
-            };
-            let q = args
-                .get("query")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let key = args
-                .get("sort_key")
-                .and_then(|v| v.as_str())
-                .unwrap_or("allocated");
-            let asc = args.get("sort_dir").and_then(|v| v.as_str()) == Some("asc");
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(100)
-                .clamp(1, 500) as usize;
+    }
+    let progress = Progress::default();
+    let result = scan::scan(&norm, &ScanOptions::default(), &progress);
+    if result.files == 0 && result.dirs == 0 {
+        return err_tool(format!(
+            "could not scan {} - check the path exists and is a folder",
+            result.root
+        ));
+    }
+    let saved_at = if save_cache && !result.cancelled && result.files > 0 {
+        cache::save_latest(&result).unwrap_or_else(|_| now_unix())
+    } else {
+        now_unix()
+    };
+    let out = json!({
+        "root": result.root,
+        "cached": false,
+        "saved_at": saved_at,
+        "files": result.files,
+        "dirs": result.dirs,
+        "allocated": result.tree.nodes.first().map(|n| n.alloc).unwrap_or(0),
+        "method": result.method,
+        "elapsed_ms": result.elapsed_ms,
+        "denied": result.denied,
+    });
+    session.scan = Some((result, saved_at));
+    session.apps = None;
+    ok_tool(out)
+}
 
-            let mut children: Vec<u32> = tree
-                .child_indices(idx)
-                .filter(|&i| {
-                    let n = tree.get(i);
-                    !n.is_deleted() && (q.is_empty() || n.name.to_ascii_lowercase().contains(&q))
-                })
-                .collect();
-            let total = children.len();
-            keep_first(&mut children, limit, |&a, &b| {
-                let (na, nb) = (tree.get(a), tree.get(b));
-                let ord = match key {
-                    "name" => cmp_ignore_ascii_case(&na.name, &nb.name),
-                    "files" => na.files.cmp(&nb.files),
-                    "modified" => na.modified.cmp(&nb.modified),
-                    _ => na.alloc.cmp(&nb.alloc),
-                };
-                if asc {
-                    ord
-                } else {
-                    ord.reverse()
-                }
-            });
-            let items: Vec<Value> = children
-                .into_iter()
-                .map(|i| {
-                    let n = tree.get(i);
-                    json!({
-                        "name": &*n.name,
-                        "path": tree.path(i),
-                        "allocated": n.alloc,
-                        "files": n.files,
-                        "is_dir": n.is_dir(),
-                        "modified": crate::ntdir::filetime_to_unix(n.modified),
-                    })
-                })
-                .collect();
-            ok_tool(json!({
-                "path": tree.path(idx),
-                "allocated": tree.get(idx).alloc,
-                "total_matching": total,
-                "items": items
-            }))
-        }
-        "search_files" => {
-            let (scan_res, _) = match session.ensure_scan(None) {
-                Ok(v) => v,
-                Err(e) => return err_tool(e),
-            };
-            let min_bytes = args
-                .get("min_mb")
-                .and_then(|v| v.as_f64())
-                .map(|mb| (mb.max(0.0) * 1024.0 * 1024.0) as u64);
-            let kind = match args.get("kind").and_then(|v| v.as_str()) {
-                Some("files") => SearchKind::Files,
-                Some("dirs") => SearchKind::Dirs,
-                _ => SearchKind::All,
-            };
-            let query = SearchQuery {
-                query: args
-                    .get("query")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                ext: args
-                    .get("ext")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                category: args
-                    .get("category")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string()),
-                min_bytes,
-                min_age_days: args.get("min_age_days").and_then(|v| v.as_i64()),
-                kind,
-                limit: args
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .map(|l| l.clamp(1, 500) as usize),
-            };
-            let report = search::search_tree(&scan_res.tree, &query, now_unix());
-            ok_tool(serde_json::to_value(report).unwrap_or(json!({})))
-        }
-        "file_breakdown" => {
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
-            let root = match validate_mcp_optional_root(
-                args.get("root").and_then(|v| v.as_str()),
-                active_root,
-            ) {
-                Ok(v) => v,
-                Err(e) => return err_tool(e),
-            };
-            let (scan_res, _) = match session.ensure_scan(root.as_deref()) {
-                Ok(v) => v,
-                Err(e) => return err_tool(e),
-            };
-            let rep = breakdown::compute(&scan_res.tree, now_unix());
-            ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
-        }
-        "get_suggestions" => {
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let apps = session.ensure_apps().to_vec();
-            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
-            let (bin, _) = actions::recycle_bin_size();
-            let ignored = cache::load_ignored();
-            let pol = policy::load();
-            let risk_filter = args.get("risk").and_then(|v| v.as_str()).unwrap_or("all");
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(100)
-                .clamp(1, 200) as usize;
-            let mut items = rules::suggest(tree, &apps, bin, &Env::from_process());
-            items.retain(|s| !ignored.contains(&s.id) && !pol.blocks_suggestion(s, tree, &apps));
-            if risk_filter != "all" {
-                items.retain(|s| {
-                    matches!(
-                        (risk_filter, s.risk),
-                        ("safe", rules::Risk::Safe)
-                            | ("review", rules::Risk::Review)
-                            | ("info", rules::Risk::Info)
-                    )
-                });
-            }
-            items.truncate(limit);
-            ok_tool(json!({ "count": items.len(), "suggestions": items }))
-        }
-        "find_duplicates" => {
-            let (scan_res, _) = match session.ensure_scan(None) {
-                Ok(v) => v,
-                Err(e) => return err_tool(e),
-            };
-            let min_mb = args
-                .get("min_mb")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(25)
-                .max(1);
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(50)
-                .clamp(1, 200) as usize;
-            let cancel = AtomicBool::new(false);
-            let mut report = dupes::find_duplicates(
-                &scan_res.tree,
-                min_mb.saturating_mul(1024 * 1024),
-                &Env::from_process(),
-                &cancel,
-            );
-            report.groups.truncate(limit);
-            ok_tool(serde_json::to_value(report).unwrap_or(json!({})))
-        }
-        "list_apps" => {
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let q = args
-                .get("query")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("all");
-            let sort = args.get("sort").and_then(|v| v.as_str()).unwrap_or("size");
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(100)
-                .clamp(1, 500) as usize;
+fn list_folder(session: &mut Session, args: &Value) -> Value {
+    let (scan_res, _) = match session.ensure_scan(None) {
+        Ok(v) => v,
+        Err(e) => return err_tool(e),
+    };
+    let tree = &scan_res.tree;
+    let idx = match args.get("path").and_then(|v| v.as_str()) {
+        Some(p) if !p.trim().is_empty() => match tree.find(p) {
+            Some(i) => i,
+            None => return err_tool(format!("path not found in current scan: {p}")),
+        },
+        _ => 0,
+    };
+    let q = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let key = args
+        .get("sort_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("allocated");
+    let asc = args.get("sort_dir").and_then(|v| v.as_str()) == Some("asc");
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
 
-            let mut list: Vec<App> = session
-                .ensure_apps()
+    let mut children: Vec<u32> = tree
+        .child_indices(idx)
+        .filter(|&i| {
+            let n = tree.get(i);
+            !n.is_deleted() && (q.is_empty() || n.name.to_ascii_lowercase().contains(&q))
+        })
+        .collect();
+    let total = children.len();
+    keep_first(&mut children, limit, |&a, &b| {
+        let (na, nb) = (tree.get(a), tree.get(b));
+        let ord = match key {
+            "name" => cmp_ignore_ascii_case(&na.name, &nb.name),
+            "files" => na.files.cmp(&nb.files),
+            "modified" => na.modified.cmp(&nb.modified),
+            _ => na.alloc.cmp(&nb.alloc),
+        };
+        if asc {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+    let items: Vec<Value> = children
+        .into_iter()
+        .map(|i| {
+            let n = tree.get(i);
+            json!({
+                "name": &*n.name,
+                "path": tree.path(i),
+                "allocated": n.alloc,
+                "files": n.files,
+                "is_dir": n.is_dir(),
+                "modified": crate::ntdir::filetime_to_unix(n.modified),
+            })
+        })
+        .collect();
+    ok_tool(json!({
+        "path": tree.path(idx),
+        "allocated": tree.get(idx).alloc,
+        "total_matching": total,
+        "items": items
+    }))
+}
+
+fn search_files(session: &mut Session, args: &Value) -> Value {
+    let (scan_res, _) = match session.ensure_scan(None) {
+        Ok(v) => v,
+        Err(e) => return err_tool(e),
+    };
+    let min_bytes = args
+        .get("min_mb")
+        .and_then(|v| v.as_f64())
+        .map(|mb| (mb.max(0.0) * 1024.0 * 1024.0) as u64);
+    let kind = match args.get("kind").and_then(|v| v.as_str()) {
+        Some("files") => SearchKind::Files,
+        Some("dirs") => SearchKind::Dirs,
+        _ => SearchKind::All,
+    };
+    let query = SearchQuery {
+        query: args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        ext: args
+            .get("ext")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        category: args
+            .get("category")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        min_bytes,
+        min_age_days: args.get("min_age_days").and_then(|v| v.as_i64()),
+        kind,
+        limit: args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|l| l.clamp(1, 500) as usize),
+    };
+    let report = search::search_tree(&scan_res.tree, &query, now_unix());
+    ok_tool(serde_json::to_value(report).unwrap_or(json!({})))
+}
+
+fn file_breakdown(session: &mut Session, args: &Value) -> Value {
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+    let root =
+        match validate_mcp_optional_root(args.get("root").and_then(|v| v.as_str()), active_root) {
+            Ok(v) => v,
+            Err(e) => return err_tool(e),
+        };
+    let (scan_res, _) = match session.ensure_scan(root.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return err_tool(e),
+    };
+    let rep = breakdown::compute(&scan_res.tree, now_unix());
+    ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+}
+
+fn get_suggestions(session: &mut Session, args: &Value) -> Value {
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let apps = session.ensure_apps().to_vec();
+    let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+    let (bin, _) = actions::recycle_bin_size();
+    let ignored = cache::load_ignored();
+    let pol = policy::load();
+    let risk_filter = args.get("risk").and_then(|v| v.as_str()).unwrap_or("all");
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100)
+        .clamp(1, 200) as usize;
+    let mut items = rules::suggest(tree, &apps, bin, &Env::from_process());
+    items.retain(|s| !ignored.contains(&s.id) && !pol.blocks_suggestion(s, tree, &apps));
+    if risk_filter != "all" {
+        items.retain(|s| {
+            matches!(
+                (risk_filter, s.risk),
+                ("safe", rules::Risk::Safe)
+                    | ("review", rules::Risk::Review)
+                    | ("info", rules::Risk::Info)
+            )
+        });
+    }
+    items.truncate(limit);
+    ok_tool(json!({ "count": items.len(), "suggestions": items }))
+}
+
+fn find_duplicates(session: &mut Session, args: &Value) -> Value {
+    let (scan_res, _) = match session.ensure_scan(None) {
+        Ok(v) => v,
+        Err(e) => return err_tool(e),
+    };
+    let min_mb = args
+        .get("min_mb")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(25)
+        .max(1);
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let cancel = AtomicBool::new(false);
+    let mut report = dupes::find_duplicates(
+        &scan_res.tree,
+        min_mb.saturating_mul(1024 * 1024),
+        &Env::from_process(),
+        &cancel,
+    );
+    report.groups.truncate(limit);
+    ok_tool(serde_json::to_value(report).unwrap_or(json!({})))
+}
+
+fn list_apps(session: &mut Session, args: &Value) -> Value {
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let q = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("all");
+    let sort = args.get("sort").and_then(|v| v.as_str()).unwrap_or("size");
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+
+    let mut list: Vec<App> = session
+        .ensure_apps()
+        .iter()
+        .filter(|a| {
+            match kind {
+                "desktop" if a.store || a.is_game => return false,
+                "store" if !a.store => return false,
+                "games" if !a.is_game => return false,
+                _ => {}
+            }
+            q.is_empty()
+                || a.name.to_ascii_lowercase().contains(&q)
+                || a.publisher.to_ascii_lowercase().contains(&q)
+        })
+        .cloned()
+        .collect();
+    match sort {
+        "unused" => list.sort_by(|a, b| {
+            a.last_used
+                .unwrap_or(0)
+                .cmp(&b.last_used.unwrap_or(0))
+                .then_with(|| b.size.cmp(&a.size))
+        }),
+        "name" => list.sort_by_key(|a| a.name.to_lowercase()),
+        _ => list.sort_by_key(|a| std::cmp::Reverse(a.size)),
+    }
+    let total = list.len();
+    list.truncate(limit);
+    ok_tool(json!({ "total": total, "apps": list }))
+}
+
+fn app_leftovers(session: &mut Session, args: &Value) -> Value {
+    let Some(name_q) = args.get("app_name").and_then(|v| v.as_str()) else {
+        return err_tool("missing required parameter: app_name");
+    };
+    let q_lower = name_q.trim().to_ascii_lowercase();
+    if q_lower.is_empty() {
+        return err_tool("app_name must not be empty");
+    }
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let apps_slice = session.ensure_apps();
+    let matched = apps_slice
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase() == q_lower)
+        .or_else(|| {
+            apps_slice
                 .iter()
-                .filter(|a| {
-                    match kind {
-                        "desktop" if a.store || a.is_game => return false,
-                        "store" if !a.store => return false,
-                        "games" if !a.is_game => return false,
-                        _ => {}
-                    }
-                    q.is_empty()
-                        || a.name.to_ascii_lowercase().contains(&q)
-                        || a.publisher.to_ascii_lowercase().contains(&q)
-                })
-                .cloned()
-                .collect();
-            match sort {
-                "unused" => list.sort_by(|a, b| {
-                    a.last_used
-                        .unwrap_or(0)
-                        .cmp(&b.last_used.unwrap_or(0))
-                        .then_with(|| b.size.cmp(&a.size))
-                }),
-                "name" => list.sort_by_key(|a| a.name.to_lowercase()),
-                _ => list.sort_by_key(|a| std::cmp::Reverse(a.size)),
-            }
-            let total = list.len();
-            list.truncate(limit);
-            ok_tool(json!({ "total": total, "apps": list }))
-        }
-        "app_leftovers" => {
-            let Some(name_q) = args.get("app_name").and_then(|v| v.as_str()) else {
-                return err_tool("missing required parameter: app_name");
-            };
-            let q_lower = name_q.trim().to_ascii_lowercase();
-            if q_lower.is_empty() {
-                return err_tool("app_name must not be empty");
-            }
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let apps_slice = session.ensure_apps();
-            let matched = apps_slice
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase() == q_lower)
-                .or_else(|| {
-                    apps_slice
-                        .iter()
-                        .find(|a| a.name.to_ascii_lowercase().contains(&q_lower))
-                })
-                .cloned();
-            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
-            let (app_name, loc, pfn) = match matched {
-                Some(a) => (a.name, a.install_location, a.package_full_name),
-                None => (name_q.trim().to_string(), None, None),
-            };
-            let leftovers =
-                apps::find_leftovers(&app_name, loc.as_deref(), pfn.as_deref(), tree, false);
-            ok_tool(json!({ "app": app_name, "leftovers": leftovers }))
-        }
-        "diff_snapshots" => {
-            let min_bytes = (args
-                .get("min_mb")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(10.0)
-                .max(0.0)
-                * 1024.0
-                * 1024.0) as u64;
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(50)
-                .clamp(1, 200) as usize;
+                .find(|a| a.name.to_ascii_lowercase().contains(&q_lower))
+        })
+        .cloned();
+    let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+    let (app_name, loc, pfn) = match matched {
+        Some(a) => (a.name, a.install_location, a.package_full_name),
+        None => (name_q.trim().to_string(), None, None),
+    };
+    let leftovers = apps::find_leftovers(&app_name, loc.as_deref(), pfn.as_deref(), tree, false);
+    ok_tool(json!({ "app": app_name, "leftovers": leftovers }))
+}
 
-            let loaded_to = if let Some(to_id) = args.get("to_id").and_then(|v| v.as_str()) {
-                match cache::load_snapshot(to_id) {
-                    Some(v) => Some(v),
-                    None => return err_tool(format!("snapshot not found: {to_id}")),
-                }
-            } else {
-                if let Err(e) = session.ensure_scan(None) {
-                    return err_tool(e);
-                }
-                None
-            };
-            let (after_res, after_ts) = match &loaded_to {
-                Some((s, ts)) => (s, *ts),
-                None => match session.scan.as_ref() {
-                    Some((s, ts)) => (s, *ts),
-                    None => return err_tool("no scan loaded"),
-                },
-            };
+fn diff_snapshots(session: &mut Session, args: &Value) -> Value {
+    let min_bytes = (args
+        .get("min_mb")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(10.0)
+        .max(0.0)
+        * 1024.0
+        * 1024.0) as u64;
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
 
-            let (before_res, before_ts) =
-                if let Some(from_id) = args.get("from_id").and_then(|v| v.as_str()) {
-                    match cache::load_snapshot(from_id) {
-                        Some(v) => v,
-                        None => return err_tool(format!("snapshot not found: {from_id}")),
-                    }
-                } else {
-                    let hist = cache::list_snapshots(Some(&after_res.root));
-                    let Some(prev) = hist.iter().find(|m| m.saved_at < after_ts) else {
-                        return err_tool(
-                            "need at least two saved snapshots for this root to compute a diff",
-                        );
-                    };
-                    match cache::load_snapshot(&prev.id) {
-                        Some(v) => v,
-                        None => return err_tool("failed to load previous snapshot"),
-                    }
-                };
+    let loaded_to = if let Some(to_id) = args.get("to_id").and_then(|v| v.as_str()) {
+        match cache::load_snapshot(to_id) {
+            Some(v) => Some(v),
+            None => return err_tool(format!("snapshot not found: {to_id}")),
+        }
+    } else {
+        if let Err(e) = session.ensure_scan(None) {
+            return err_tool(e);
+        }
+        None
+    };
+    let (after_res, after_ts) = match &loaded_to {
+        Some((s, ts)) => (s, *ts),
+        None => match session.scan.as_ref() {
+            Some((s, ts)) => (s, *ts),
+            None => return err_tool("no scan loaded"),
+        },
+    };
 
-            if !scan::normalize_root(&before_res.root)
-                .eq_ignore_ascii_case(&scan::normalize_root(&after_res.root))
-            {
-                return err_tool(format!(
-                    "cannot diff snapshots from different roots ({} vs {})",
-                    before_res.root, after_res.root
-                ));
-            }
-            let rep = diff::diff_trees(
-                &after_res.root,
-                &before_res.tree,
-                before_ts,
-                &after_res.tree,
-                after_ts,
-                min_bytes,
-                limit,
-            );
-            ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+    let (before_res, before_ts) = if let Some(from_id) =
+        args.get("from_id").and_then(|v| v.as_str())
+    {
+        match cache::load_snapshot(from_id) {
+            Some(v) => v,
+            None => return err_tool(format!("snapshot not found: {from_id}")),
         }
-        "check_path_safety" => {
-            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
-                return err_tool("missing required parameter: path");
-            };
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
-            if let Err(e) = mcp_path_allowed(raw_path, active_root) {
-                return err_tool(e);
-            }
-            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
-            let pol = policy::load();
-            let norm = actions::normalize_target_path(raw_path).ok();
-            let os_reason = actions::protected_reason(raw_path);
-            let pol_reason = pol.policy_reason(raw_path, tree, true);
-            let pol_reason_compress = pol.policy_reason(raw_path, tree, false);
-            let meta = norm
-                .as_deref()
-                .and_then(|lex| std::fs::symlink_metadata(actions::extended_path(lex)).ok());
-            let exists = meta.is_some();
-            let (is_link, is_cloud) = meta
-                .as_ref()
-                .map(|m| {
-                    let ft = m.file_type();
-                    let attrs = m.file_attributes();
-                    let link = ft.is_symlink_dir() || ft.is_symlink_file();
-                    let cloud = attrs
-                        & (crate::ntdir::ATTR_OFFLINE
-                            | crate::ntdir::ATTR_RECALL_ON_DATA_ACCESS
-                            | crate::ntdir::ATTR_RECALL_ON_OPEN)
-                        != 0;
-                    (link, cloud)
-                })
-                .unwrap_or((false, false));
-            let drive_kind = norm.as_deref().and_then(drives::drive_kind_for_path);
-            let has_bin = norm.as_deref().is_some_and(actions::supports_recycle_bin);
-            let is_ntfs = norm.as_deref().is_some_and(|lex| {
-                !lex.starts_with(r"\\") && {
-                    let drive_root = format!("{}\\", &lex[..2]);
-                    drives::fixed_drives().iter().any(|d| {
-                        d.root.eq_ignore_ascii_case(&drive_root)
-                            && d.filesystem.eq_ignore_ascii_case("NTFS")
-                    })
-                }
-            });
-            let git_repo_reason = if pol.protect_dirty_git_repos
-                && meta.as_ref().is_some_and(|m| m.is_dir())
-                && !is_link
-            {
-                norm.as_deref()
-                    .and_then(forensics::git_removal_risk)
-                    .map(|risk| format!("dirty/unverified Git repo: {}", risk.join("; ")))
-            } else {
-                None
-            };
-            let is_verified_clear = norm
-                .as_deref()
-                .and_then(|lex| rules::is_verified_clear_contents_path(lex, &Env::from_process()))
-                .is_some();
-            let is_real_dir = meta.as_ref().is_some_and(|m| m.is_dir()) && !is_link && !is_cloud;
-            let allowed_remove =
-                exists && os_reason.is_none() && pol_reason.is_none() && git_repo_reason.is_none();
-            let allowed_recycle = allowed_remove && has_bin;
-            let allowed_delete_permanent = allowed_remove && !has_bin;
-            let allowed_clear_contents = exists
-                && is_real_dir
-                && is_verified_clear
-                && os_reason.is_none()
-                && pol_reason.is_none();
-            let allowed_compress = exists
-                && is_ntfs
-                && !is_link
-                && !is_cloud
-                && os_reason.is_none()
-                && pol_reason_compress.is_none();
-            ok_tool(json!({
-                "path": raw_path,
-                "normalized_path": norm,
-                "exists": exists,
-                "drive_kind": drive_kind,
-                "supports_recycle_bin": has_bin,
-                "os_protected_reason": os_reason,
-                "policy_reason": pol_reason,
-                "git_repo_reason": git_repo_reason,
-                "allowed_recycle": allowed_recycle,
-                "allowed_delete_permanent": allowed_delete_permanent,
-                "allowed_clear_contents": allowed_clear_contents,
-                "allowed_compress_lzx": allowed_compress,
-                "policy": pol
-            }))
+    } else {
+        let hist = cache::list_snapshots(Some(&after_res.root));
+        let Some(prev) = hist.iter().find(|m| m.saved_at < after_ts) else {
+            return err_tool("need at least two saved snapshots for this root to compute a diff");
+        };
+        match cache::load_snapshot(&prev.id) {
+            Some(v) => v,
+            None => return err_tool("failed to load previous snapshot"),
         }
-        "inspect_path_forensics" => {
-            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
-                return err_tool("missing required parameter: path");
-            };
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
-            if let Err(e) = mcp_path_allowed(raw_path, active_root) {
-                return err_tool(e);
-            }
-            let apps = session.ensure_apps().to_vec();
-            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
-            let pol = policy::load();
-            match forensics::inspect_path_forensics(raw_path, tree, &apps, &pol) {
-                Ok(rep) => ok_tool(serde_json::to_value(rep).unwrap_or(json!({}))),
-                Err(e) => err_tool(e),
-            }
+    };
+
+    if !scan::normalize_root(&before_res.root)
+        .eq_ignore_ascii_case(&scan::normalize_root(&after_res.root))
+    {
+        return err_tool(format!(
+            "cannot diff snapshots from different roots ({} vs {})",
+            before_res.root, after_res.root
+        ));
+    }
+    let rep = diff::diff_trees(
+        &after_res.root,
+        &before_res.tree,
+        before_ts,
+        &after_res.tree,
+        after_ts,
+        min_bytes,
+        limit,
+    );
+    ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+}
+
+fn check_path_safety(session: &mut Session, args: &Value) -> Value {
+    let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+        return err_tool("missing required parameter: path");
+    };
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+    if let Err(e) = mcp_path_allowed(raw_path, active_root) {
+        return err_tool(e);
+    }
+    let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+    let pol = policy::load();
+    let norm = actions::normalize_target_path(raw_path).ok();
+    let os_reason = actions::protected_reason(raw_path);
+    let pol_reason = pol.policy_reason(raw_path, tree, true);
+    let pol_reason_compress = pol.policy_reason(raw_path, tree, false);
+    let meta = norm
+        .as_deref()
+        .and_then(|lex| std::fs::symlink_metadata(actions::extended_path(lex)).ok());
+    let exists = meta.is_some();
+    let (is_link, is_cloud) = meta
+        .as_ref()
+        .map(|m| {
+            let ft = m.file_type();
+            let attrs = m.file_attributes();
+            let link = ft.is_symlink_dir() || ft.is_symlink_file();
+            let cloud = attrs
+                & (crate::ntdir::ATTR_OFFLINE
+                    | crate::ntdir::ATTR_RECALL_ON_DATA_ACCESS
+                    | crate::ntdir::ATTR_RECALL_ON_OPEN)
+                != 0;
+            (link, cloud)
+        })
+        .unwrap_or((false, false));
+    let drive_kind = norm.as_deref().and_then(drives::drive_kind_for_path);
+    let has_bin = norm.as_deref().is_some_and(actions::supports_recycle_bin);
+    let is_ntfs = norm.as_deref().is_some_and(|lex| {
+        !lex.starts_with(r"\\") && {
+            let drive_root = format!("{}\\", &lex[..2]);
+            drives::fixed_drives().iter().any(|d| {
+                d.root.eq_ignore_ascii_case(&drive_root)
+                    && d.filesystem.eq_ignore_ascii_case("NTFS")
+            })
         }
-        "inspect_repo_safety" => {
-            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
-                return err_tool("missing required parameter: path");
-            };
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
-            if let Err(e) = mcp_path_allowed(raw_path, active_root) {
-                return err_tool(e);
-            }
-            match forensics::inspect_repo_safety(raw_path) {
-                Ok(rep) => ok_tool(serde_json::to_value(rep).unwrap_or(json!({}))),
-                Err(e) => err_tool(e),
-            }
+    });
+    let git_repo_reason =
+        if pol.protect_dirty_git_repos && meta.as_ref().is_some_and(|m| m.is_dir()) && !is_link {
+            norm.as_deref()
+                .and_then(forensics::git_removal_risk)
+                .map(|risk| format!("dirty/unverified Git repo: {}", risk.join("; ")))
+        } else {
+            None
+        };
+    let is_verified_clear = norm
+        .as_deref()
+        .and_then(|lex| rules::is_verified_clear_contents_path(lex, &Env::from_process()))
+        .is_some();
+    let is_real_dir = meta.as_ref().is_some_and(|m| m.is_dir()) && !is_link && !is_cloud;
+    let allowed_remove =
+        exists && os_reason.is_none() && pol_reason.is_none() && git_repo_reason.is_none();
+    let allowed_recycle = allowed_remove && has_bin;
+    let allowed_delete_permanent = allowed_remove && !has_bin;
+    let allowed_clear_contents =
+        exists && is_real_dir && is_verified_clear && os_reason.is_none() && pol_reason.is_none();
+    let allowed_compress = exists
+        && is_ntfs
+        && !is_link
+        && !is_cloud
+        && os_reason.is_none()
+        && pol_reason_compress.is_none();
+    ok_tool(json!({
+        "path": raw_path,
+        "normalized_path": norm,
+        "exists": exists,
+        "drive_kind": drive_kind,
+        "supports_recycle_bin": has_bin,
+        "os_protected_reason": os_reason,
+        "policy_reason": pol_reason,
+        "git_repo_reason": git_repo_reason,
+        "allowed_recycle": allowed_recycle,
+        "allowed_delete_permanent": allowed_delete_permanent,
+        "allowed_clear_contents": allowed_clear_contents,
+        "allowed_compress_lzx": allowed_compress,
+        "policy": pol
+    }))
+}
+
+fn inspect_path_forensics(session: &mut Session, args: &Value) -> Value {
+    let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+        return err_tool("missing required parameter: path");
+    };
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+    if let Err(e) = mcp_path_allowed(raw_path, active_root) {
+        return err_tool(e);
+    }
+    let apps = session.ensure_apps().to_vec();
+    let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+    let pol = policy::load();
+    match forensics::inspect_path_forensics(raw_path, tree, &apps, &pol) {
+        Ok(rep) => ok_tool(serde_json::to_value(rep).unwrap_or(json!({}))),
+        Err(e) => err_tool(e),
+    }
+}
+
+fn inspect_repo_safety(session: &mut Session, args: &Value) -> Value {
+    let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+        return err_tool("missing required parameter: path");
+    };
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+    if let Err(e) = mcp_path_allowed(raw_path, active_root) {
+        return err_tool(e);
+    }
+    match forensics::inspect_repo_safety(raw_path) {
+        Ok(rep) => ok_tool(serde_json::to_value(rep).unwrap_or(json!({}))),
+        Err(e) => err_tool(e),
+    }
+}
+
+fn find_orphaned_appdata(session: &mut Session, args: &Value) -> Value {
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let min_mb = args
+        .get("min_mb")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(25.0)
+        .max(1.0);
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(50)
+        .clamp(1, 200) as usize;
+    let apps = session.ensure_apps().to_vec();
+    let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
+    let pol = policy::load();
+    let rep = forensics::find_orphaned_appdata(
+        tree,
+        &apps,
+        &pol,
+        (min_mb * 1024.0 * 1024.0) as u64,
+        limit,
+    );
+    ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+}
+
+fn estimate_compact_savings(args: &Value) -> Value {
+    let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
+        return err_tool("missing required parameter: path");
+    };
+    match optimize::estimate_compact_savings(raw_path) {
+        Ok(est) => ok_tool(serde_json::to_value(est).unwrap_or(json!({}))),
+        Err(e) => err_tool(e),
+    }
+}
+
+fn inspect_vhdx_bloat(session: &mut Session, args: &Value) -> Value {
+    let (scan_res, _) = match session.ensure_scan(None) {
+        Ok(v) => v,
+        Err(e) => return err_tool(e),
+    };
+    let min_mb = args
+        .get("min_mb")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(256)
+        .max(1);
+    let rep = optimize::inspect_vhdx_bloat(&scan_res.tree, min_mb.saturating_mul(1024 * 1024));
+    ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+}
+
+fn detect_growth_anomalies(session: &mut Session, args: &Value) -> Value {
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let root = if let Some(r) = args.get("root").and_then(|v| v.as_str()) {
+        let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+        match mcp_path_allowed(r, active_root) {
+            Ok(norm) => norm,
+            Err(e) => return err_tool(e),
         }
-        "find_orphaned_appdata" => {
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let min_mb = args
-                .get("min_mb")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(25.0)
-                .max(1.0);
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(50)
-                .clamp(1, 200) as usize;
-            let apps = session.ensure_apps().to_vec();
-            let tree = session.scan.as_ref().map(|(s, _)| &s.tree);
-            let pol = policy::load();
-            let rep = forensics::find_orphaned_appdata(
-                tree,
-                &apps,
-                &pol,
-                (min_mb * 1024.0 * 1024.0) as u64,
-                limit,
-            );
-            ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+    } else {
+        match session.ensure_scan(None) {
+            Ok((s, _)) => s.root.clone(),
+            Err(e) => return err_tool(e),
         }
-        "estimate_compact_savings" => {
-            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
-                return err_tool("missing required parameter: path");
-            };
-            match optimize::estimate_compact_savings(raw_path) {
-                Ok(est) => ok_tool(serde_json::to_value(est).unwrap_or(json!({}))),
-                Err(e) => err_tool(e),
-            }
+    };
+    let min_mb = args
+        .get("min_mb")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(10.0)
+        .max(1.0);
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(30)
+        .clamp(1, 200) as usize;
+    match optimize::detect_growth_anomalies(&root, (min_mb * 1024.0 * 1024.0) as u64, limit) {
+        Ok(rep) => ok_tool(serde_json::to_value(rep).unwrap_or(json!({}))),
+        Err(e) => err_tool(e),
+    }
+}
+
+fn disk_health_report(session: &mut Session, args: &Value) -> Value {
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+    let root_arg =
+        match validate_mcp_optional_root(args.get("root").and_then(|v| v.as_str()), active_root) {
+            Ok(v) => v,
+            Err(e) => return err_tool(e),
+        };
+    let has_matching_scan = if let Some(ref r) = root_arg {
+        session.ensure_scan(Some(r)).is_ok()
+    } else {
+        session.scan.is_some()
+    };
+    let apps = session.ensure_apps().to_vec();
+    let tree = if has_matching_scan {
+        session.scan.as_ref().map(|(s, _)| &s.tree)
+    } else {
+        None
+    };
+    let root = root_arg.as_deref().or_else(|| {
+        if has_matching_scan {
+            session.scan.as_ref().map(|(s, _)| s.root.as_str())
+        } else {
+            None
         }
-        "inspect_vhdx_bloat" => {
-            let (scan_res, _) = match session.ensure_scan(None) {
-                Ok(v) => v,
-                Err(e) => return err_tool(e),
-            };
-            let min_mb = args
-                .get("min_mb")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(256)
-                .max(1);
-            let rep =
-                optimize::inspect_vhdx_bloat(&scan_res.tree, min_mb.saturating_mul(1024 * 1024));
-            ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+    });
+    let pol: Policy = policy::load();
+    let rep = optimize::disk_health_report(tree, root, &apps, &pol);
+    ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
+}
+
+fn list_cleanup_plans(args: &Value) -> Value {
+    if let Some(id) = args.get("plan_id").and_then(|v| v.as_str()) {
+        if !plans::validate_plan_id(id) {
+            return err_tool("invalid plan_id");
         }
-        "detect_growth_anomalies" => {
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let root = if let Some(r) = args.get("root").and_then(|v| v.as_str()) {
-                let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
-                match mcp_path_allowed(r, active_root) {
-                    Ok(norm) => norm,
-                    Err(e) => return err_tool(e),
-                }
-            } else {
-                match session.ensure_scan(None) {
-                    Ok((s, _)) => s.root.clone(),
-                    Err(e) => return err_tool(e),
-                }
-            };
-            let min_mb = args
-                .get("min_mb")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(10.0)
-                .max(1.0);
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(30)
-                .clamp(1, 200) as usize;
-            match optimize::detect_growth_anomalies(&root, (min_mb * 1024.0 * 1024.0) as u64, limit)
-            {
-                Ok(rep) => ok_tool(serde_json::to_value(rep).unwrap_or(json!({}))),
-                Err(e) => err_tool(e),
-            }
+        match plans::load_plan(id) {
+            Some(plan) => return ok_tool(serde_json::to_value(plan).unwrap_or(json!({}))),
+            None => return err_tool(format!("cleanup plan not found: {id}")),
         }
-        "disk_health_report" => {
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
-            let root_arg = match validate_mcp_optional_root(
-                args.get("root").and_then(|v| v.as_str()),
-                active_root,
-            ) {
-                Ok(v) => v,
-                Err(e) => return err_tool(e),
-            };
-            let has_matching_scan = if let Some(ref r) = root_arg {
-                session.ensure_scan(Some(r)).is_ok()
-            } else {
-                session.scan.is_some()
-            };
-            let apps = session.ensure_apps().to_vec();
-            let tree = if has_matching_scan {
-                session.scan.as_ref().map(|(s, _)| &s.tree)
-            } else {
-                None
-            };
-            let root = root_arg.as_deref().or_else(|| {
-                if has_matching_scan {
-                    session.scan.as_ref().map(|(s, _)| s.root.as_str())
-                } else {
-                    None
-                }
-            });
-            let pol: Policy = policy::load();
-            let rep = optimize::disk_health_report(tree, root, &apps, &pol);
-            ok_tool(serde_json::to_value(rep).unwrap_or(json!({})))
-        }
-        "list_cleanup_plans" => {
-            if let Some(id) = args.get("plan_id").and_then(|v| v.as_str()) {
-                if !plans::validate_plan_id(id) {
-                    return err_tool("invalid plan_id");
-                }
-                match plans::load_plan(id) {
-                    Some(plan) => return ok_tool(serde_json::to_value(plan).unwrap_or(json!({}))),
-                    None => return err_tool(format!("cleanup plan not found: {id}")),
-                }
-            }
-            let status_filter = args.get("status").and_then(|v| v.as_str()).unwrap_or("all");
-            let mut all = plans::list_plans();
-            if status_filter != "all" {
-                all.retain(|p| {
-                    matches!(
-                        (status_filter, p.status),
-                        ("pending", PlanStatus::Pending)
-                            | ("completed", PlanStatus::Completed)
-                            | ("partially_completed", PlanStatus::PartiallyCompleted)
-                            | ("dismissed", PlanStatus::Dismissed)
-                    )
-                });
-            }
-            ok_tool(json!({ "count": all.len(), "plans": all }))
-        }
-        "stage_cleanup_plan" => {
-            let Some(title) = args.get("title").and_then(|v| v.as_str()) else {
-                return err_tool("missing required parameter: title");
-            };
-            let Some(summary) = args.get("summary").and_then(|v| v.as_str()) else {
-                return err_tool("missing required parameter: summary");
-            };
-            let Some(items_val) = args.get("items") else {
-                return err_tool("missing required parameter: items");
-            };
-            let proposed: Vec<ProposedPlanItem> = match serde_json::from_value(items_val.clone()) {
-                Ok(v) => v,
-                Err(e) => return err_tool(format!("invalid items array: {e}")),
-            };
-            if session.scan.is_none() {
-                session.scan = cache::load_latest();
-            }
-            let current_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
-            let root = match validate_mcp_optional_root(
-                args.get("root").and_then(|v| v.as_str()),
-                current_root,
-            ) {
-                Ok(v) => v,
-                Err(e) => return err_tool(format!("refused root: {e}")),
-            };
-            let has_matching_scan = if let Some(ref r) = root {
-                session.ensure_scan(Some(r)).is_ok()
-            } else {
-                session.scan.is_some()
-            };
-            let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
-            for item in &proposed {
-                let maybe_path = match &item.action {
-                    plans::PlanAction::ClearContents { path }
-                    | plans::PlanAction::Recycle { path }
-                    | plans::PlanAction::DeletePermanent { path }
-                    | plans::PlanAction::CompressLzx { path } => Some(path.as_str()),
-                    _ => None,
-                };
-                if let Some(p) = maybe_path {
-                    if let Err(e) = mcp_path_allowed(p, active_root) {
-                        return err_tool(format!("refused target {p}: {e}"));
-                    }
-                }
-            }
-            let apps = session.ensure_apps().to_vec();
-            let tree = if has_matching_scan {
-                session.scan.as_ref().map(|(s, _)| &s.tree)
-            } else {
-                None
-            };
-            let pol = policy::load();
-            match plans::stage_plan(
-                title,
-                summary,
-                root.or_else(|| {
-                    has_matching_scan
-                        .then(|| session.scan.as_ref().map(|(s, _)| s.root.clone()))
-                        .flatten()
-                }),
-                proposed,
-                tree,
-                &apps,
-                &pol,
-                &Env::from_process(),
-            ) {
-                Ok(plan) => ok_tool(json!({
-                    "staged": true,
-                    "requires_human_approval": true,
-                    "plan": plan
-                })),
-                Err(e) => err_tool(e),
+    }
+    let status_filter = args.get("status").and_then(|v| v.as_str()).unwrap_or("all");
+    let mut all = plans::list_plans();
+    if status_filter != "all" {
+        all.retain(|p| {
+            matches!(
+                (status_filter, p.status),
+                ("pending", PlanStatus::Pending)
+                    | ("completed", PlanStatus::Completed)
+                    | ("partially_completed", PlanStatus::PartiallyCompleted)
+                    | ("dismissed", PlanStatus::Dismissed)
+            )
+        });
+    }
+    ok_tool(json!({ "count": all.len(), "plans": all }))
+}
+
+fn stage_cleanup_plan(session: &mut Session, args: &Value) -> Value {
+    let Some(title) = args.get("title").and_then(|v| v.as_str()) else {
+        return err_tool("missing required parameter: title");
+    };
+    let Some(summary) = args.get("summary").and_then(|v| v.as_str()) else {
+        return err_tool("missing required parameter: summary");
+    };
+    let Some(items_val) = args.get("items") else {
+        return err_tool("missing required parameter: items");
+    };
+    let proposed: Vec<ProposedPlanItem> = match serde_json::from_value(items_val.clone()) {
+        Ok(v) => v,
+        Err(e) => return err_tool(format!("invalid items array: {e}")),
+    };
+    if session.scan.is_none() {
+        session.scan = cache::load_latest();
+    }
+    let current_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+    let root =
+        match validate_mcp_optional_root(args.get("root").and_then(|v| v.as_str()), current_root) {
+            Ok(v) => v,
+            Err(e) => return err_tool(format!("refused root: {e}")),
+        };
+    let has_matching_scan = if let Some(ref r) = root {
+        session.ensure_scan(Some(r)).is_ok()
+    } else {
+        session.scan.is_some()
+    };
+    let active_root = session.scan.as_ref().map(|(s, _)| s.root.as_str());
+    for item in &proposed {
+        let maybe_path = match &item.action {
+            plans::PlanAction::ClearContents { path }
+            | plans::PlanAction::Recycle { path }
+            | plans::PlanAction::DeletePermanent { path }
+            | plans::PlanAction::CompressLzx { path } => Some(path.as_str()),
+            _ => None,
+        };
+        if let Some(p) = maybe_path {
+            if let Err(e) = mcp_path_allowed(p, active_root) {
+                return err_tool(format!("refused target {p}: {e}"));
             }
         }
-        "open_cleanup_plan" => {
-            let Some(plan_id) = args.get("plan_id").and_then(|v| v.as_str()) else {
-                return err_tool("missing required parameter: plan_id");
-            };
-            if !plans::validate_plan_id(plan_id) {
-                return err_tool("invalid plan_id");
-            }
-            let Some(plan) = plans::load_plan(plan_id) else {
-                return err_tool(format!("cleanup plan not found: {plan_id}"));
-            };
-            if plan.status != PlanStatus::Pending {
-                return err_tool(format!(
-                    "cleanup plan {plan_id} is no longer pending (status: {:?})",
-                    plan.status
-                ));
-            }
-            let opened_method = if is_desktop_app_running() {
-                if let Err(e) = plans::write_open_trigger(plan_id) {
-                    return err_tool(e);
-                }
-                let _ = focus_running_desktop_window();
-                "focused_running_app"
-            } else {
-                let sibling_gui = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("disk-sift.exe")))
-                    .filter(|p| p.is_file());
-                if let Some(gui) = sibling_gui {
-                    match spawn_detached_gui(&gui, plan_id) {
-                        Ok(()) => "launched_desktop_app",
-                        Err(_) => {
-                            if let Err(e) = plans::write_open_trigger(plan_id) {
-                                return err_tool(e);
-                            }
-                            "staged_trigger_only"
-                        }
-                    }
-                } else {
+    }
+    let apps = session.ensure_apps().to_vec();
+    let tree = if has_matching_scan {
+        session.scan.as_ref().map(|(s, _)| &s.tree)
+    } else {
+        None
+    };
+    let pol = policy::load();
+    match plans::stage_plan(
+        title,
+        summary,
+        root.or_else(|| {
+            has_matching_scan
+                .then(|| session.scan.as_ref().map(|(s, _)| s.root.clone()))
+                .flatten()
+        }),
+        proposed,
+        tree,
+        &apps,
+        &pol,
+        &Env::from_process(),
+    ) {
+        Ok(plan) => ok_tool(json!({
+            "staged": true,
+            "requires_human_approval": true,
+            "plan": plan
+        })),
+        Err(e) => err_tool(e),
+    }
+}
+
+fn open_cleanup_plan(args: &Value) -> Value {
+    let Some(plan_id) = args.get("plan_id").and_then(|v| v.as_str()) else {
+        return err_tool("missing required parameter: plan_id");
+    };
+    if !plans::validate_plan_id(plan_id) {
+        return err_tool("invalid plan_id");
+    }
+    let Some(plan) = plans::load_plan(plan_id) else {
+        return err_tool(format!("cleanup plan not found: {plan_id}"));
+    };
+    if plan.status != PlanStatus::Pending {
+        return err_tool(format!(
+            "cleanup plan {plan_id} is no longer pending (status: {:?})",
+            plan.status
+        ));
+    }
+    let opened_method = if is_desktop_app_running() {
+        if let Err(e) = plans::write_open_trigger(plan_id) {
+            return err_tool(e);
+        }
+        let _ = focus_running_desktop_window();
+        "focused_running_app"
+    } else {
+        let sibling_gui = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("disk-sift.exe")))
+            .filter(|p| p.is_file());
+        if let Some(gui) = sibling_gui {
+            match spawn_detached_gui(&gui, plan_id) {
+                Ok(()) => "launched_desktop_app",
+                Err(_) => {
                     if let Err(e) = plans::write_open_trigger(plan_id) {
                         return err_tool(e);
                     }
                     "staged_trigger_only"
                 }
-            };
-            ok_tool(json!({
-                "ok": true,
-                "plan_id": plan_id,
-                "opened_method": opened_method,
-                "message": "Cleanup plan queued for explicit human approval in disk-sift."
-            }))
+            }
+        } else {
+            if let Err(e) = plans::write_open_trigger(plan_id) {
+                return err_tool(e);
+            }
+            "staged_trigger_only"
         }
-        other => err_tool(format!("unknown tool: {other}")),
-    }
+    };
+    ok_tool(json!({
+        "ok": true,
+        "plan_id": plan_id,
+        "opened_method": opened_method,
+        "message": "Cleanup plan queued for explicit human approval in disk-sift."
+    }))
 }
 
 /// Processes a single JSON-RPC 2.0 request object and returns an optional
