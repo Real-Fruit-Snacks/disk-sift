@@ -524,24 +524,18 @@ pub fn stage_plan_in(
                     ));
                 }
                 if meta.is_dir() && !is_link {
-                    if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
-                        if (repo.is_git_repo || repo.scan_truncated)
-                            && !repo.is_rebuildable_artifact
-                            && !repo.safe_to_delete_target
-                        {
-                            if policy.protect_dirty_git_repos {
-                                push_reject(
-                                    lex,
-                                    format!(
-                                        "blocked by user policy (dirty/unverified Git repo: {})",
-                                        repo.warnings.join("; ")
-                                    ),
-                                );
-                                continue;
-                            } else {
-                                warnings.extend(repo.warnings);
-                            }
+                    if let Some(risk) = forensics::git_removal_risk(&lex) {
+                        if policy.protect_dirty_git_repos {
+                            push_reject(
+                                lex,
+                                format!(
+                                    "blocked by user policy (dirty/unverified Git repo: {})",
+                                    risk.join("; ")
+                                ),
+                            );
+                            continue;
                         }
+                        warnings.extend(risk);
                     }
                 }
                 if !is_link && !is_cloud {
@@ -915,18 +909,15 @@ pub fn reverify_plan_for_display(
                                 } else {
                                     estimate_path_bytes(&lex, tree)
                                 };
-                                if policy.protect_dirty_git_repos && meta.is_dir() && !is_link {
-                                    if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
-                                        if (repo.is_git_repo || repo.scan_truncated)
-                                            && !repo.is_rebuildable_artifact
-                                            && !repo.safe_to_delete_target
-                                        {
-                                            push_warn(
-                                                "Blocked by user policy: dirty or unverified Git repository"
-                                                    .into(),
-                                            );
-                                        }
-                                    }
+                                if policy.protect_dirty_git_repos
+                                    && meta.is_dir()
+                                    && !is_link
+                                    && forensics::git_removal_risk(&lex).is_some()
+                                {
+                                    push_warn(
+                                        "Blocked by user policy: dirty or unverified Git repository"
+                                            .into(),
+                                    );
                                 }
                             } else {
                                 item.estimated_bytes = 0;

@@ -902,9 +902,11 @@ fn find_git_root_upward(start: &Path) -> Option<PathBuf> {
         start.to_path_buf()
     };
     for _ in 0..64 {
-        let dot_git = cur.join(".git");
-        if dot_git.exists() {
-            return Some(cur);
+        // Only a definite "not there" moves on to the parent folder. A `.git`
+        // that cannot be read still marks a repository.
+        match fs::symlink_metadata(cur.join(".git")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Some(cur),
         }
         if !cur.pop() {
             break;
@@ -913,64 +915,91 @@ fn find_git_root_upward(start: &Path) -> Option<PathBuf> {
     None
 }
 
-fn find_nested_git_roots(dir: &Path) -> (Vec<PathBuf>, bool) {
-    let mut found = Vec::new();
-    let mut truncated = false;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
-    let mut visited_dirs = 0usize;
-    let mut visited_entries = 0usize;
-    const MAX_DEPTH: usize = 4;
-    const MAX_DIRS: usize = 2048;
-    const MAX_ENTRIES: usize = 32_768;
+/// How much of a tree the search for nested repositories may read.
+struct SearchBudget {
+    dirs: usize,
+    entries: usize,
+}
 
-    while let Some((cur, depth)) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&cur) else {
-            truncated = true;
+/// Finds the Git repositories at or below `dir`, including those inside build
+/// folders and other repositories. Links are not followed. The flag is true when
+/// part of the tree went unread, so an empty list proves nothing.
+///
+/// The top levels of an ordinary folder have a small budget. Dependency trees,
+/// deeper levels and folders inside a repository (`large`) are routinely much
+/// bigger, so they have their own.
+fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
+    const TOP_LEVELS: usize = 4;
+    const MAX_REPOS: usize = 16;
+    const MAX_TIME: Duration = Duration::from_secs(15);
+    let mut small_budget = SearchBudget {
+        dirs: 2048,
+        entries: 32_768,
+    };
+    let mut large_budget = SearchBudget {
+        dirs: 400_000,
+        entries: 4_000_000,
+    };
+    let deadline = Instant::now() + MAX_TIME;
+    let mut found = Vec::new();
+    let mut incomplete = false;
+    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(dir.to_path_buf(), 0, large)];
+
+    while let Some((cur, depth, large)) = stack.pop() {
+        if Instant::now() >= deadline {
+            return (found, true);
+        }
+        let Ok(entries) = fs::read_dir(&cur) else {
+            incomplete = true;
             continue;
         };
-        for entry_res in rd {
-            visited_entries += 1;
-            if visited_entries > MAX_ENTRIES {
-                truncated = true;
-                break;
+        let budget = if large {
+            &mut large_budget
+        } else {
+            &mut small_budget
+        };
+        let (mut dot_git, mut head, mut objects, mut refs) = (false, false, false, false);
+        for entry in entries {
+            if budget.entries == 0 {
+                return (found, true);
             }
-            let Ok(e) = entry_res else {
-                truncated = true;
+            budget.entries -= 1;
+            // Metadata comes with the listing, so no file is opened here.
+            let Some((name, meta)) = entry
+                .ok()
+                .and_then(|e| e.metadata().ok().map(|m| (e.file_name(), m)))
+            else {
+                incomplete = true;
                 continue;
             };
-            let p = e.path();
-            let Ok(m) = fs::symlink_metadata(&p) else {
-                truncated = true;
-                continue;
-            };
-            if !m.is_dir() || is_link_or_junction(&m) {
+            if name.eq_ignore_ascii_case(".git") {
+                dot_git = true;
                 continue;
             }
-            visited_dirs += 1;
-            if visited_dirs > MAX_DIRS {
-                truncated = true;
-                break;
+            head |= name.eq_ignore_ascii_case("HEAD");
+            objects |= name.eq_ignore_ascii_case("objects");
+            refs |= name.eq_ignore_ascii_case("refs");
+            if !meta.is_dir() || is_link_or_junction(&meta) {
+                continue;
             }
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if is_rebuildable_dir_name(name) || name.eq_ignore_ascii_case(".git") {
-                    continue;
-                }
+            if budget.dirs == 0 {
+                return (found, true);
             }
-            if p.join(".git").exists() {
-                found.push(p);
-                if found.len() >= 16 {
-                    truncated = true;
-                    break;
-                }
-            } else if depth + 1 < MAX_DEPTH {
-                stack.push((p, depth + 1));
-            }
+            budget.dirs -= 1;
+            let large = large
+                || depth + 1 >= TOP_LEVELS
+                || name.to_str().is_some_and(is_rebuildable_dir_name);
+            stack.push((cur.join(name), depth + 1, large));
         }
-        if truncated {
-            break;
+        // `HEAD`, `objects` and `refs` together are a bare repository.
+        if dot_git || (head && objects && refs) {
+            found.push(cur);
+            if found.len() >= MAX_REPOS {
+                return (found, true);
+            }
         }
     }
-    (found, truncated)
+    (found, incomplete)
 }
 
 fn read_capped(mut r: impl Read, cap: usize) -> (Vec<u8>, bool) {
@@ -1238,6 +1267,21 @@ fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String,
     Ok(out)
 }
 
+/// Confirms that Git reads the repository at `root` itself. Git skips a `.git`
+/// it cannot use and answers for an enclosing repository instead, which would
+/// pass off that repository's clean status as this one's.
+fn ensure_repo_answers_for_itself(root: &Path, timeout: Duration) -> Result<(), (bool, String)> {
+    let (up, _) = run_git_bounded(root, &["rev-parse", "--show-cdup"], timeout)?;
+    if up.trim().is_empty() {
+        Ok(())
+    } else {
+        Err((
+            true,
+            format!("{} has a .git that Git cannot use", root.display()),
+        ))
+    }
+}
+
 fn run_git_has_local_commits(repo_root: &Path, timeout: Duration) -> bool {
     match run_git_bounded(repo_root, &["rev-list", "--count", "HEAD"], timeout) {
         Ok((out, _)) => out.trim().parse::<usize>().is_ok_and(|n| n > 0),
@@ -1348,6 +1392,18 @@ fn resolve_network_repo_target(
     }
 }
 
+/// Why removing the folder at `path` could lose Git work, or `None` when the
+/// check cleared it. A check that could not run is a reason too.
+pub fn git_removal_risk(path: &str) -> Option<Vec<String>> {
+    match inspect_repo_safety(path) {
+        Ok(repo) => ((repo.is_git_repo || repo.scan_truncated)
+            && !repo.is_rebuildable_artifact
+            && !repo.safe_to_delete_target)
+            .then_some(repo.warnings),
+        Err(err) => Some(vec![format!("Could not check for Git work: {err}")]),
+    }
+}
+
 /// Checks whether a local folder or file is inside (or contains) a Git repository
 /// with uncommitted/unpushed work, and whether it is a rebuildable build artifact.
 pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
@@ -1398,22 +1454,29 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         (None, None)
     };
 
-    let mut repo_roots: Vec<PathBuf> = Vec::new();
-    let mut nested_truncated = false;
-    let mut has_ancestor_repo = false;
-    if let Some(up) = find_git_root_upward(&target) {
-        has_ancestor_repo = true;
-        repo_roots.push(up);
-    } else if is_dir && !is_link {
-        let (found, trunc) = find_nested_git_roots(&target);
-        repo_roots.extend(found);
-        nested_truncated = trunc;
-    }
+    // Always look below the target as well. The repository around it says nothing
+    // about repositories in folders it ignores.
+    let enclosing_root = find_git_root_upward(&target);
+    let (roots_below, mut nested_truncated) = if is_dir && !is_link {
+        find_git_roots_below(
+            &target,
+            enclosing_root.is_some() || is_rebuildable_dir_name(leaf_name),
+        )
+    } else {
+        (Vec::new(), false)
+    };
 
-    // A folder that contains nested Git repositories or hit nested scan truncation
+    // A folder that contains Git repositories, or could not be searched in full,
     // must never be treated as a safely rebuildable artifact.
-    if nested_truncated || (!has_ancestor_repo && !repo_roots.is_empty()) {
+    if nested_truncated || !roots_below.is_empty() {
         is_rebuildable_artifact = false;
+    }
+    let nested_repos = roots_below.iter().filter(|r| **r != target).count();
+    let mut repo_roots: Vec<PathBuf> = enclosing_root.into_iter().collect();
+    for root in roots_below {
+        if !repo_roots.contains(&root) {
+            repo_roots.push(root);
+        }
     }
 
     if repo_roots.is_empty() {
@@ -1498,9 +1561,14 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let mut untracked_files = 0usize;
     let mut ahead_commits = 0usize;
     let mut unpushed_no_upstream = false;
+    let mut primary_unreadable: Option<String> = None;
 
     for root in &repo_roots {
-        match run_git_status_timeout(root, Duration::from_secs(5)) {
+        let own = ensure_repo_answers_for_itself(root, Duration::from_secs(3));
+        if let (Err((_, err)), true) = (&own, *root == primary_root) {
+            primary_unreadable = Some(err.clone());
+        }
+        match own.and_then(|()| run_git_status_timeout(root, Duration::from_secs(5))) {
             Ok(out) => {
                 let (b, d, u, a, has_upstream) = parse_porcelain_v1(&out);
                 if branch.is_none() {
@@ -1525,10 +1593,14 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let has_uncommitted_or_unpushed =
         dirty_files > 0 || untracked_files > 0 || ahead_commits > 0 || unpushed_no_upstream;
     let mut warnings = Vec::new();
-    if repo_roots.len() > 1 {
+    if nested_repos > 0 {
         warnings.push(format!(
-            "Directory contains {} nested Git repositories",
-            repo_roots.len()
+            "Directory contains {nested_repos} nested Git {}",
+            if nested_repos == 1 {
+                "repository"
+            } else {
+                "repositories"
+            }
         ));
     }
     if nested_truncated {
@@ -1555,7 +1627,11 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     // zero Git-tracked files before treating it as safely rebuildable.
     let mut tracked_in_artifact = false;
     if is_rebuildable_artifact && target.starts_with(&primary_root) {
-        match repo_tracks_target(&primary_root, &target) {
+        let tracked = match primary_unreadable {
+            Some(err) => Err(err),
+            None => repo_tracks_target(&primary_root, &target),
+        };
+        match tracked {
             Ok(true) => {
                 tracked_in_artifact = true;
                 is_rebuildable_artifact = false;
@@ -2514,6 +2590,237 @@ mod tests {
         assert!(many_dirs_rep.scan_truncated);
         assert!(!many_dirs_rep.safe_to_delete_target);
         assert!(!many_dirs_rep.warnings.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Runs Git in a fixture with a fixed identity and no global configuration.
+    fn fixture_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "protocol.file.allow=always"])
+            .args(["-c", "core.autocrlf=false"])
+            .args(["-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "NUL")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A Rust project that is committed, pushed and clean, with `work/` and
+    /// `target/` ignored. `base/remote.git` is its remote. `None` without Git.
+    fn pushed_outer_repo(name: &str) -> Option<(PathBuf, PathBuf)> {
+        let base = std::env::temp_dir().join(format!("sift-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let has_git = Command::new("git")
+            .arg("--version")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_git {
+            return None;
+        }
+        fixture_git(&base, &["init", "-q", "--bare", "remote.git"]);
+        let outer = pushed_clone(&base, &base.join("outer"), "main");
+        fs::write(outer.join(".gitignore"), "work/\ntarget/\n").unwrap();
+        fs::write(outer.join("Cargo.toml"), "[package]\n").unwrap();
+        fixture_git(&outer, &["add", "."]);
+        fixture_git(&outer, &["commit", "-q", "-m", "project"]);
+        fixture_git(&outer, &["push", "-q"]);
+        fs::create_dir_all(outer.join("work")).unwrap();
+        fs::create_dir_all(outer.join("target")).unwrap();
+        Some((base, outer))
+    }
+
+    /// Creates a repository at `dir` whose only commit is pushed to `branch` of
+    /// `base/remote.git`.
+    fn pushed_clone(base: &Path, dir: &Path, branch: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let remote = base.join("remote.git");
+        fixture_git(dir, &["init", "-q"]);
+        fixture_git(dir, &["checkout", "-q", "-B", branch]);
+        fixture_git(dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        fs::write(dir.join("tracked.txt"), "one\n").unwrap();
+        fixture_git(dir, &["add", "."]);
+        fixture_git(dir, &["commit", "-q", "-m", branch]);
+        fixture_git(dir, &["push", "-q", "-u", "origin", branch]);
+        dir.to_path_buf()
+    }
+
+    fn repo_safety(path: &Path) -> RepoSafety {
+        inspect_repo_safety(path.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_outer_repo_does_not_hide_a_nested_repo_with_unsaved_work() {
+        let Some((base, outer)) = pushed_outer_repo("outer-nested") else {
+            return;
+        };
+        // Nothing nested yet: every folder is clear and `target` can be rebuilt.
+        fs::write(outer.join("work").join("notes.txt"), "scratch").unwrap();
+        assert!(repo_safety(&outer).safe_to_delete_target);
+        assert!(repo_safety(&outer.join("work")).safe_to_delete_target);
+        let target = repo_safety(&outer.join("target"));
+        assert!(target.is_rebuildable_artifact && target.safe_to_delete_target);
+        assert_eq!(
+            git_removal_risk(outer.join("target").to_str().unwrap()),
+            None
+        );
+        // A check that cannot run does not clear anything.
+        assert!(git_removal_risk(outer.join("missing").to_str().unwrap()).is_some());
+
+        // A clean, pushed repo below an ignored folder is still clear to remove.
+        // It is not something `cargo build` brings back.
+        pushed_clone(&base, &outer.join("work").join("clean"), "clean");
+        let work = repo_safety(&outer.join("work"));
+        assert!(work.safe_to_delete_target, "{:?}", work.warnings);
+        pushed_clone(&base, &outer.join("target").join("clean"), "clean-target");
+        assert!(!repo_safety(&outer.join("target")).is_rebuildable_artifact);
+
+        for (parent, branch) in [("work", "inner-work"), ("target", "inner-target")] {
+            let inner = pushed_clone(&base, &outer.join(parent).join("inner"), branch);
+            fs::write(inner.join("tracked.txt"), "changed\n").unwrap();
+            fs::write(inner.join("new.txt"), "new\n").unwrap();
+            let rep = repo_safety(&outer.join(parent));
+            assert_eq!((rep.dirty_files, rep.untracked_files), (1, 1), "{parent}");
+            assert!(rep.has_uncommitted_or_unpushed, "{parent}");
+            assert!(!rep.is_rebuildable_artifact, "{parent}");
+            assert!(!rep.safe_to_delete_target, "{parent}");
+            assert_eq!(rep.repo_root.as_deref(), outer.to_str(), "{parent}");
+            assert!(git_removal_risk(outer.join(parent).to_str().unwrap()).is_some());
+        }
+        // The outer repo itself takes both nested repos with it.
+        assert!(!repo_safety(&outer).safe_to_delete_target);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_outer_repo_does_not_answer_for_a_damaged_nested_repo() {
+        let Some((base, outer)) = pushed_outer_repo("outer-damaged") else {
+            return;
+        };
+        // Git skips an unusable `.git` folder and answers for the repo above it.
+        let inner = outer.join("work").join("inner");
+        fs::create_dir_all(inner.join(".git")).unwrap();
+        fs::write(inner.join("unsaved.rs"), "fn main() {}").unwrap();
+        for path in [&inner, &outer.join("work"), &outer] {
+            let rep = repo_safety(path);
+            assert!(rep.git_status_error.is_some(), "{}", path.display());
+            assert!(!rep.safe_to_delete_target, "{}", path.display());
+        }
+        // The same goes for a build folder that belongs to the damaged repo.
+        fs::write(inner.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::create_dir_all(inner.join("target")).unwrap();
+        let target = repo_safety(&inner.join("target"));
+        assert!(!target.is_rebuildable_artifact && !target.safe_to_delete_target);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_outer_repo_does_not_hide_a_worktree_with_unsaved_work() {
+        let Some((base, outer)) = pushed_outer_repo("outer-worktree") else {
+            return;
+        };
+        let work = outer.join("work");
+        // In a linked worktree `.git` is a file that points at another repository.
+        let main = pushed_clone(&base, &base.join("main"), "worktree-main");
+        let linked = work.join("linked");
+        let linked_arg = linked.to_str().unwrap();
+        fixture_git(&main, &["worktree", "add", "-q", linked_arg, "-b", "topic"]);
+        fixture_git(&linked, &["push", "-q", "-u", "origin", "topic"]);
+        let rep = repo_safety(&work);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+        fs::write(linked.join("tracked.txt"), "changed\n").unwrap();
+        for path in [&linked, &work] {
+            let rep = repo_safety(path);
+            assert_eq!(rep.dirty_files, 1, "{}", path.display());
+            assert!(!rep.safe_to_delete_target, "{}", path.display());
+        }
+        // Its repository has moved, so Git can no longer say what is in it.
+        fs::rename(&main, base.join("moved")).unwrap();
+        let rep = repo_safety(&work);
+        assert!(rep.git_status_error.is_some());
+        assert!(!rep.safe_to_delete_target);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_outer_repo_does_not_hide_a_submodule_or_a_bare_repo() {
+        let Some((base, outer)) = pushed_outer_repo("outer-submodule") else {
+            return;
+        };
+        let work = outer.join("work");
+        let library = pushed_clone(&base, &base.join("library"), "library");
+        let host = pushed_clone(&base, &work.join("host"), "host");
+        let library_arg = library.to_str().unwrap();
+        fixture_git(&host, &["submodule", "--quiet", "add", library_arg, "sub"]);
+        fixture_git(&host, &["commit", "-q", "-m", "submodule"]);
+        fixture_git(&host, &["push", "-q"]);
+        fs::write(host.join("sub").join("tracked.txt"), "changed\n").unwrap();
+        for path in [&work, &host, &host.join("sub")] {
+            let rep = repo_safety(path);
+            assert_eq!(rep.dirty_files, 1, "{}", path.display());
+            assert!(!rep.safe_to_delete_target, "{}", path.display());
+        }
+        fs::remove_dir_all(&host).unwrap();
+        assert!(repo_safety(&work).safe_to_delete_target);
+
+        // A bare repository has no `.git` entry and may be the only copy.
+        fixture_git(&work, &["init", "-q", "--bare", "store.git"]);
+        assert!(!repo_safety(&work).safe_to_delete_target);
+        assert!(!repo_safety(&work.join("store.git")).safe_to_delete_target);
+        let plain = base.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        fixture_git(&plain, &["init", "-q", "--bare", "store.git"]);
+        assert!(!repo_safety(&plain).safe_to_delete_target);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deep_and_dependency_folders_are_searched_for_repos() {
+        let base = std::env::temp_dir().join(format!("sift-deep-repo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for (name, below) in [
+            ("deep", r"a\b\c\d\e\f\repo"),
+            ("dependency", r"node_modules\pkg\repo"),
+            ("build", r"src\build\repo"),
+        ] {
+            let repo = base.join(name).join(below);
+            fs::create_dir_all(repo.join(".git")).unwrap();
+            fs::write(repo.join("unsaved.rs"), "fn main() {}").unwrap();
+            let rep = repo_safety(&base.join(name));
+            assert!(rep.is_git_repo, "{name}");
+            assert!(!rep.safe_to_delete_target, "{name}");
+        }
+
+        // A dependency tree of ordinary size stays rebuildable.
+        let project = base.join("project");
+        let modules = project.join("node_modules");
+        fs::create_dir_all(&modules).unwrap();
+        fs::write(project.join("package.json"), "{}").unwrap();
+        for i in 0..2100 {
+            fs::create_dir(modules.join(format!("pkg-{i:04}"))).unwrap();
+        }
+        let rep = repo_safety(&modules);
+        assert!(!rep.scan_truncated);
+        assert!(rep.is_rebuildable_artifact && rep.safe_to_delete_target);
 
         let _ = fs::remove_dir_all(&base);
     }

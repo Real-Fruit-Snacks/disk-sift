@@ -775,7 +775,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .ok();
                 }
                 if let Some(ref r) = repo {
-                    if r.is_git_repo || r.is_rebuildable_artifact {
+                    if r.is_git_repo || r.is_rebuildable_artifact || r.scan_truncated {
                         writeln!(
                             stdout,
                             "  git={} dirty={} untracked={} ahead={} rebuildable={} safe_to_delete={}",
@@ -790,6 +790,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         if let Some(ref cmd) = r.rebuild_command {
                             writeln!(stdout, "  rebuild_command={cmd}").ok();
                         }
+                    }
+                    for w in &r.warnings {
+                        writeln!(stdout, "  {} {w}", out.warn()).ok();
                     }
                 }
                 for w in &f.warnings {

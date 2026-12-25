@@ -1300,13 +1300,8 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                 && !is_link
             {
                 norm.as_deref()
-                    .and_then(|lex| forensics::inspect_repo_safety(lex).ok())
-                    .filter(|r| {
-                        (r.is_git_repo || r.scan_truncated)
-                            && !r.is_rebuildable_artifact
-                            && !r.safe_to_delete_target
-                    })
-                    .map(|r| format!("dirty/unverified Git repo: {}", r.warnings.join("; ")))
+                    .and_then(forensics::git_removal_risk)
+                    .map(|risk| format!("dirty/unverified Git repo: {}", risk.join("; ")))
             } else {
                 None
             };

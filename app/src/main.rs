@@ -1059,17 +1059,8 @@ fn validate_action_with_policy(
                     use std::os::windows::fs::FileTypeExt;
                     let is_link =
                         meta.file_type().is_symlink_dir() || meta.file_type().is_symlink_file();
-                    if meta.is_dir() && !is_link {
-                        if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
-                            if (repo.is_git_repo || repo.scan_truncated)
-                                && !repo.is_rebuildable_artifact
-                                && !repo.safe_to_delete_target
-                            {
-                                return Err(
-                                    "blocked by user policy: dirty or unverified Git repo".into()
-                                );
-                            }
-                        }
+                    if meta.is_dir() && !is_link && forensics::git_removal_risk(&lex).is_some() {
+                        return Err("blocked by user policy: dirty or unverified Git repo".into());
                     }
                 }
             }
@@ -1601,17 +1592,8 @@ fn validate_plan_item_execution(
                     use std::os::windows::fs::FileTypeExt;
                     let is_link =
                         meta.file_type().is_symlink_dir() || meta.file_type().is_symlink_file();
-                    if meta.is_dir() && !is_link {
-                        if let Ok(repo) = forensics::inspect_repo_safety(&lex) {
-                            if (repo.is_git_repo || repo.scan_truncated)
-                                && !repo.is_rebuildable_artifact
-                                && !repo.safe_to_delete_target
-                            {
-                                return Err(
-                                    "blocked by user policy: dirty or unverified Git repo".into()
-                                );
-                            }
-                        }
+                    if meta.is_dir() && !is_link && forensics::git_removal_risk(&lex).is_some() {
+                        return Err("blocked by user policy: dirty or unverified Git repo".into());
                     }
                 }
             }
