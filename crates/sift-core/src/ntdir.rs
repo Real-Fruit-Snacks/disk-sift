@@ -313,18 +313,12 @@ fn parse_dir_buffer(buf: &[u8], out: &mut Vec<RawEntry>) {
         if name_end > entry.len() {
             break;
         }
-        let units: Vec<u16> = entry[68..name_end]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        let dot = units.len() == 1 && units[0] == b'.' as u16;
-        let dotdot = units.len() == 2 && units[0] == b'.' as u16 && units[1] == b'.' as u16;
-        if !dot && !dotdot {
+        let name = &entry[68..name_end - name_bytes % 2];
+        if name != b".\0" && name != b".\0.\0" {
             let is_dir = attrs & ATTR_DIRECTORY != 0;
-            let name = String::from_utf16_lossy(&units);
             out.push(RawEntry {
-                name,
-                wide: is_dir.then_some(units),
+                name: decode_name(name),
+                wide: is_dir.then(|| utf16_units(name).collect()),
                 size,
                 alloc,
                 modified,
@@ -348,6 +342,22 @@ fn parse_dir_buffer(buf: &[u8], out: &mut Vec<RawEntry>) {
         }
         offset = next_off;
     }
+}
+
+fn utf16_units(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
+    bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+}
+
+/// Decodes a little-endian UTF-16 name where it lies, as `String::from_utf16_lossy` would. A
+/// name in plain ASCII, the usual case, takes one allocation of the exact size.
+pub(crate) fn decode_name(bytes: &[u8]) -> String {
+    let mut name = String::with_capacity(bytes.len() / 2);
+    for c in char::decode_utf16(utf16_units(bytes)) {
+        name.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+    name
 }
 
 /// Opens `dir` by path and lists it.
@@ -399,6 +409,47 @@ mod tests {
         parse_dir_buffer(&buf, &mut out);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].name, "ab");
+    }
+
+    #[test]
+    fn dir_buffer_keeps_the_exact_name_of_folders_only() {
+        let names: [&[u16]; 6] = [
+            &[b'.' as u16],
+            &[b'.' as u16, b'.' as u16],
+            &[b'.' as u16, b'a' as u16],
+            &[b'a' as u16, 0x00e9, 0x4e2d],
+            &[0xd83d, 0xde00],
+            // Half a surrogate pair, which NTFS allows.
+            &[b'x' as u16, 0xd800, b'y' as u16],
+        ];
+        let mut buf = Vec::new();
+        for (i, name) in names.iter().chain(&names).enumerate() {
+            let mut entry = vec![0u8; 80];
+            entry[0..4].copy_from_slice(&80u32.to_le_bytes());
+            let attrs = if i < names.len() { ATTR_DIRECTORY } else { 0 };
+            entry[56..60].copy_from_slice(&attrs.to_le_bytes());
+            entry[60..64].copy_from_slice(&(name.len() as u32 * 2).to_le_bytes());
+            for (k, unit) in name.iter().enumerate() {
+                entry[68 + k * 2..70 + k * 2].copy_from_slice(&unit.to_le_bytes());
+            }
+            buf.extend(entry);
+        }
+        let mut out = Vec::new();
+        parse_dir_buffer(&buf, &mut out);
+        let listed: Vec<_> = out.iter().map(|e| (&*e.name, e.wide.as_deref())).collect();
+        assert_eq!(
+            listed,
+            [
+                (".a", Some(names[2])),
+                ("a\u{e9}\u{4e2d}", Some(names[3])),
+                ("\u{1f600}", Some(names[4])),
+                ("x\u{fffd}y", Some(names[5])),
+                (".a", None),
+                ("a\u{e9}\u{4e2d}", None),
+                ("\u{1f600}", None),
+                ("x\u{fffd}y", None),
+            ]
+        );
     }
 
     #[test]

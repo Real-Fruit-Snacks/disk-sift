@@ -293,10 +293,8 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
                         if modified == 0 {
                             modified = u64_le(attr, c_off + 16);
                         }
-                        let units: Vec<u16> = (0..fn_len)
-                            .map(|k| u16_le(attr, c_off + 66 + k * 2))
-                            .collect();
-                        name = Some(String::from_utf16_lossy(&units));
+                        let at = c_off + 66;
+                        name = Some(ntdir::decode_name(&attr[at..at + fn_len * 2]));
                         name_is_dos = is_dos;
                     }
                 }
