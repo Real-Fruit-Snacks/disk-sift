@@ -193,3 +193,48 @@ pub fn names_equal(a: &str, b: &str) -> bool {
         a.to_lowercase() == b.to_lowercase()
     }
 }
+
+/// Orders `a` and `b` as their ASCII-lowercase copies would sort, without making
+/// the copies. A sort calls this millions of times on a large scan.
+pub fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|c| c.to_ascii_lowercase())
+        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn case_insensitive_order_matches_lowercase_copies() {
+        let names = [
+            "",
+            "a",
+            "A",
+            "ab",
+            "AB",
+            "b",
+            "Z",
+            "_",
+            "[x]",
+            "~",
+            "1",
+            "10",
+            "2",
+            "\u{c9}t\u{e9}",
+            "\u{e9}t\u{e9}",
+            "a.TXT",
+            "A.txt",
+            "a b",
+            "readme",
+            "README.md",
+        ];
+        for a in names {
+            for b in names {
+                let copies = a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase());
+                assert_eq!(cmp_ignore_ascii_case(a, b), copies, "{a:?} and {b:?}");
+            }
+        }
+    }
+}

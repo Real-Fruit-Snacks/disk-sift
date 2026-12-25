@@ -822,10 +822,12 @@ const RISKS = [
 ];
 const selectable = (s) => ["clear_contents", "recycle", "delete_permanent", "empty_recycle_bin"].includes(s.action.kind);
 
+let suggestReq = 0;
 async function loadSuggestions() {
   const gen = state.scanGen;
+  const req = ++suggestReq;
   const payload = await invoke("suggestions");
-  if (gen !== state.scanGen) return;
+  if (gen !== state.scanGen || req !== suggestReq) return;
   state.suggestions = payload.active || [];
   state.dismissed = payload.dismissed || [];
   const ids = new Set(state.suggestions.map((s) => s.id));
@@ -1112,7 +1114,9 @@ document.addEventListener("click", async (e) => {
   if (cp) { copyText(cp.dataset.copy); return; }
   const jp = e.target.closest("[data-jump]");
   if (jp) {
+    const req = ++folderReq;
     const id = await invoke("find_path", { path: jp.dataset.jump });
+    if (req !== folderReq) return;
     if (id === null || id === undefined) { toast("warn", "Path is not in the current scan."); return; }
     if ($("#search-dlg").open) $("#search-dlg").close();
     showTab("folders");

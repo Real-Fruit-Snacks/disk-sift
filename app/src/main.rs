@@ -26,7 +26,9 @@ use sift_core::plans::{
 use sift_core::policy::{self, Policy};
 use sift_core::rules::{self, Action, Env, Suggestion};
 use sift_core::search::{self, SearchQuery, SearchReport};
-use sift_core::tree::{Tree, FLAG_CLOUD, FLAG_DELETED, FLAG_DENIED, FLAG_LINK};
+use sift_core::tree::{
+    cmp_ignore_ascii_case, Tree, FLAG_CLOUD, FLAG_DELETED, FLAG_DENIED, FLAG_LINK,
+};
 use sift_core::{drives, elevate, ScanMethod, ScanOptions, ScanResult};
 use tauri::{Emitter, Manager, State};
 
@@ -482,18 +484,40 @@ fn cancel_scan(state: State<'_, AppState>, id: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs `work` away from the window's thread, which a large scan would freeze.
+async fn off_ui_thread<T: Send + 'static>(
+    app: tauri::AppHandle,
+    work: impl FnOnce(&AppState) -> T + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&app.state::<AppState>()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
-fn children(
-    state: State<'_, AppState>,
+async fn children(
+    app: tauri::AppHandle,
     id: Option<u32>,
     limit: Option<usize>,
     query: Option<String>,
     sort_key: Option<String>,
     sort_dir: Option<String>,
 ) -> Result<Listing, String> {
-    let scan = state.scan.read().unwrap();
-    let data = scan.as_ref().ok_or("no scan yet")?;
-    let tree = &data.result.tree;
+    off_ui_thread(app, move |state| {
+        let result = state.snapshot().ok_or("no scan yet")?;
+        list_folder(&result.tree, id, limit, query, sort_key, sort_dir)
+    })
+    .await?
+}
+
+fn list_folder(
+    tree: &Tree,
+    id: Option<u32>,
+    limit: Option<usize>,
+    query: Option<String>,
+    sort_key: Option<String>,
+    sort_dir: Option<String>,
+) -> Result<Listing, String> {
     let id = id.unwrap_or(0);
     if id as usize >= tree.nodes.len() {
         return Err("unknown folder".into());
@@ -514,10 +538,7 @@ fn children(
     matched.sort_unstable_by(|&a, &b| {
         let (na, nb) = (tree.get(a), tree.get(b));
         let ord = match key {
-            "name" => na
-                .name
-                .to_ascii_lowercase()
-                .cmp(&nb.name.to_ascii_lowercase()),
+            "name" => cmp_ignore_ascii_case(&na.name, &nb.name),
             "files" => na.files.cmp(&nb.files),
             "modified" => na.modified.cmp(&nb.modified),
             _ => na.alloc.cmp(&nb.alloc),
@@ -554,10 +575,13 @@ fn children(
 }
 
 #[tauri::command]
-fn find_path(state: State<'_, AppState>, path: String) -> Option<u32> {
-    let scan = state.scan.read().unwrap();
-    let tree = &scan.as_ref()?.result.tree;
-    let idx = tree.find(&path)?;
+async fn find_path(app: tauri::AppHandle, path: String) -> Result<Option<u32>, String> {
+    off_ui_thread(app, move |state| folder_of(&state.snapshot()?.tree, &path)).await
+}
+
+/// The folder to open for `path`: itself, or the parent of a file.
+fn folder_of(tree: &Tree, path: &str) -> Option<u32> {
+    let idx = tree.find(path)?;
     let n = tree.get(idx);
     if n.is_dir() {
         Some(idx)
@@ -595,10 +619,7 @@ async fn top_files(
             let cmp = |a: &u32, b: &u32| {
                 let (na, nb) = (tree.get(*a), tree.get(*b));
                 let ord = match key {
-                    "name" => na
-                        .name
-                        .to_ascii_lowercase()
-                        .cmp(&nb.name.to_ascii_lowercase()),
+                    "name" => cmp_ignore_ascii_case(&na.name, &nb.name),
                     "modified" => na.modified.cmp(&nb.modified),
                     _ => na.alloc.cmp(&nb.alloc),
                 };
@@ -642,11 +663,8 @@ async fn top_files(
         let cmp = |a: &(u32, String), b: &(u32, String)| {
             let (na, nb) = (tree.get(a.0), tree.get(b.0));
             let ord = match key {
-                "name" => na
-                    .name
-                    .to_ascii_lowercase()
-                    .cmp(&nb.name.to_ascii_lowercase()),
-                "path" => a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()),
+                "name" => cmp_ignore_ascii_case(&na.name, &nb.name),
+                "path" => cmp_ignore_ascii_case(&a.1, &b.1),
                 "modified" => na.modified.cmp(&nb.modified),
                 _ => na.alloc.cmp(&nb.alloc),
             };
@@ -678,7 +696,11 @@ async fn top_files(
 }
 
 #[tauri::command]
-fn suggestions(state: State<'_, AppState>) -> SuggestionsPayload {
+async fn suggestions(app: tauri::AppHandle) -> Result<SuggestionsPayload, String> {
+    off_ui_thread(app, split_suggestions).await
+}
+
+fn split_suggestions(state: &AppState) -> SuggestionsPayload {
     let scan = state.scan.read().unwrap();
     let ignored = state.ignored.read().unwrap();
     let mut active = Vec::new();
@@ -2584,6 +2606,45 @@ mod tests {
             drive_kind,
             supports_recycle_bin,
         )
+    }
+
+    #[test]
+    fn folder_listing_sorts_names_without_case_and_finds_the_folder_of_a_file() {
+        let mut nodes = sample_state().snapshot().unwrap().tree.nodes[..1].to_vec();
+        for (name, alloc) in [("beta", 5), ("Alpha", 1), ("gamma", 9), ("ALPHA", 7)] {
+            nodes.push(Node {
+                name: name.into(),
+                parent: 0,
+                first_child: 0,
+                child_count: 0,
+                alloc,
+                flags: 0,
+                ..nodes[0].clone()
+            });
+        }
+        nodes[0].child_count = 4;
+        let tree = Tree { nodes };
+        let names = |key: &str, dir: &str, query: &str, limit| {
+            let text = |s: &str| Some(s.to_string());
+            let list = list_folder(&tree, None, Some(limit), text(query), text(key), text(dir));
+            let list = list.unwrap();
+            let names: Vec<String> = list.items.into_iter().map(|i| i.name).collect();
+            (names.join(" "), list.more)
+        };
+        // Equal names fall back to size, largest first, in both directions.
+        assert_eq!(
+            names("name", "asc", "", 9),
+            ("ALPHA Alpha beta gamma".into(), 0)
+        );
+        assert_eq!(
+            names("name", "desc", "", 9),
+            ("gamma beta ALPHA Alpha".into(), 0)
+        );
+        assert_eq!(names("allocated", "desc", "", 2), ("gamma ALPHA".into(), 2));
+        assert_eq!(names("name", "asc", "alph", 9), ("ALPHA Alpha".into(), 0));
+        assert!(list_folder(&tree, Some(99), None, None, None, None).is_err());
+        assert_eq!(folder_of(&tree, r"c:\BETA"), Some(0));
+        assert_eq!(folder_of(&tree, r"c:\missing"), None);
     }
 
     #[test]
