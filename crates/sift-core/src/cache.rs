@@ -105,16 +105,21 @@ struct StagedFile {
     destination: PathBuf,
 }
 
+/// A temporary name of this process's own next to `path`, in a folder that exists.
+fn staging_path(path: &Path) -> std::io::Result<PathBuf> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(path.with_extension(format!("sift.{}.{seq}.tmp", std::process::id())))
+}
+
 impl StagedFile {
     fn create(
         path: &Path,
         write: impl FnOnce(&mut File) -> std::io::Result<()>,
     ) -> std::io::Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("sift.{}.{seq}.tmp", std::process::id()));
+        let tmp = staging_path(path)?;
         let mut file = File::create_new(&tmp)?;
         let staged = Self {
             tmp,
@@ -124,6 +129,19 @@ impl StagedFile {
         drop(file);
         result?;
         Ok(staged)
+    }
+
+    /// Stages the same finished file for a second path: a hard link, or a copy on a drive
+    /// without them. Saves replace files and never change one, so the two stay independent.
+    fn also_at(&self, path: &Path) -> std::io::Result<Self> {
+        let copy = Self {
+            tmp: staging_path(path)?,
+            destination: path.to_owned(),
+        };
+        if fs::hard_link(&self.tmp, &copy.tmp).is_err() {
+            fs::copy(&self.tmp, &copy.tmp)?;
+        }
+        Ok(copy)
     }
 
     fn commit(mut self) -> std::io::Result<()> {
@@ -401,8 +419,8 @@ pub struct SaveReceipt {
     pub history_saved: bool,
 }
 
-/// Callback arguments count completed and total records across the latest
-/// snapshot and history copy. Returning false discards both staged files.
+/// Callback arguments count completed and total records. The history entry is
+/// the same file, so it adds none. Returning false discards what was staged.
 /// The final (total, total) callback is the last chance to cancel.
 pub fn save_latest_with_progress(
     result: &ScanResult,
@@ -441,8 +459,7 @@ fn save_in(
         .unwrap_or(0);
     let key = scan_key(&result.root);
     let history = record_history && !result.cancelled && now > 0;
-    let count = result.tree.nodes.len() as u64;
-    let total = if history { count * 2 } else { count };
+    let total = result.tree.nodes.len() as u64;
     let mut checkpoint = |done| {
         if progress(done, total) {
             Ok(())
@@ -461,18 +478,10 @@ fn save_in(
     })?;
     let hdir = scans.join("history").join(&key);
     // History is best effort. Defer publishing *both* files so cancelling
-    // during the second pass also preserves the previous latest snapshot.
-    let snapshot = if history {
-        match stage_scan(&hdir.join(format!("{now}.sift")), result, now, |i| {
-            checkpoint(count + i as u64)
-        }) {
-            Ok(file) => Some(file),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Err(e),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
+    // also preserves the previous latest snapshot.
+    let snapshot = history
+        .then(|| latest.also_at(&hdir.join(format!("{now}.sift"))).ok())
+        .flatten();
     checkpoint(total)?;
     latest.commit()?;
     pointer.commit()?;
@@ -665,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn stopping_either_write_preserves_the_last_good_scan_and_history() {
+    fn stopping_a_save_preserves_the_last_good_scan_and_history() {
         let dir = snapshot_dir("cancel");
         let latest = dir.join("drive-c.sift");
         let pointer = dir.join("latest.txt");
@@ -680,10 +689,10 @@ mod tests {
         scan.tree.nodes.resize(8192, scan.tree.nodes[1].clone());
         scan.tree.nodes[0].child_count = 8191;
         let count = scan.tree.nodes.len() as u64;
-        for stop_at in [0, 2048, count, count + 2048, 2 * count] {
+        for stop_at in [0, 2048, 6144, count] {
             let mut last = 0;
             let attempt = save_in(&dir, &scan, true, |done, total| {
-                assert_eq!(total, count * 2);
+                assert_eq!(total, count);
                 assert!(done >= last);
                 last = done;
                 done < stop_at
@@ -706,6 +715,28 @@ mod tests {
         assert_eq!(stamp, saved.saved_at);
         assert_eq!(loaded.tree.nodes.len(), scan.tree.nodes.len());
         assert_eq!(fs::read(history.join("123.sift")).unwrap(), original);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn history_stays_as_it_was_when_the_latest_scan_changes() {
+        let dir = snapshot_dir("history-link");
+        let mut scan = sample_scan();
+        let first = save_in(&dir, &scan, true, |_, _| true).unwrap();
+        let latest = dir.join("drive-c.sift");
+        let entry = dir.join(format!("history/drive-c/{}.sift", first.saved_at));
+        let original = fs::read(&entry).unwrap();
+        assert_eq!(fs::read(&latest).unwrap(), original);
+
+        // A cleanup replaces the latest scan only.
+        scan.tree.nodes[1].size = 99;
+        save_in(&dir, &scan, false, |_, _| true).unwrap();
+        assert_eq!(read_scan(&latest).unwrap().0.tree.get(1).size, 99);
+        assert_eq!(fs::read(&entry).unwrap(), original);
+
+        // Deleting the latest scan leaves the entry readable.
+        fs::remove_file(&latest).unwrap();
+        assert_eq!(read_scan(&entry).unwrap().0.tree.get(1).size, 1234);
         fs::remove_dir_all(&dir).unwrap();
     }
 

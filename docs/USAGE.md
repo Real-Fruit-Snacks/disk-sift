@@ -13,7 +13,7 @@ Start `disk-sift.exe`. If a saved scan appears, its sizes reflect the last time 
 
 ### Saving a scan
 
-You can browse the results while Disk Sift saves them. The percentage covers both the latest scan and the copy for comparison history. Choose **Stop saving** to discard the unfinished save. The results stay open until you start another scan or close Disk Sift. Your previous saved scan and history stay in place.
+You can browse the results while Disk Sift saves them. The saved scan also becomes an entry in the comparison history. Choose **Stop saving** to discard the unfinished save. The results stay open until you start another scan or close Disk Sift. Your previous saved scan and history stay in place.
 
 Once **Finishing save** appears, Disk Sift is replacing the files and you can no longer stop the save. If saving fails, you can still use the results. Check free space and folder permissions before scanning again.
 

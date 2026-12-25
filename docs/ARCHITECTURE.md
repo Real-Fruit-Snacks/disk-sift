@@ -15,7 +15,7 @@ disk-sift/
 
 Each `start_scan` call returns an ID. The window polls `scan_update` for the current phase, counts and result summary. The job retains its final state, so the UI can catch up even if a small folder finishes before the first poll. Stop requests carry the same ID and cannot cancel a newer scan. The UI discards replies from older scans and redraws maps from their CSS dimensions at the current device scale. Tables expose the same file actions to keyboard users.
 
-The scanner publishes an immutable result before writing the cache. Readers keep a reference to that result instead of holding a lock during cleanup plan checks. A background writer stages the latest scan and its history separately and checks for cancellation every 2,048 records. A final checkpoint switches the job to commit mode before any file is replaced. A failed history write leaves the latest scan available. A cancelled save discards the temporary files.
+The scanner publishes an immutable result before writing the cache. Readers keep a reference to that result instead of holding a lock during cleanup plan checks. A background writer stages the latest scan, checks for cancellation every 2,048 records and links the same file into the history. Later saves replace files instead of changing them, so the history entry stays as it was. A drive without hard links gets a copy. A final checkpoint switches the job to commit mode before any file is replaced. A failed history write leaves the latest scan available. A cancelled save discards the temporary files.
 
 ## Scanner
 
