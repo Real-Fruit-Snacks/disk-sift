@@ -1251,6 +1251,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads the installed apps of this PC; CI runs it with --include-ignored"]
     fn reads_some_apps() {
         let apps = installed_apps();
         assert!(!apps.is_empty());

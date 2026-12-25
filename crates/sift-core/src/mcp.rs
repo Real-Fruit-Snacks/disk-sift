@@ -1930,9 +1930,58 @@ pub fn run_stdio() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Runs the calling test again in a process of its own whose profile folders are a small
+    /// fixture, so it reads nothing from the AppData, policy or saved scans of this PC.
+    /// Returns true in that process, and false once it has passed.
+    fn in_fixture_home(test: &str, policy: &str) -> bool {
+        const MARK: &str = "SIFT_TEST_FIXTURE_HOME";
+        if std::env::var_os(MARK).is_some() {
+            return true;
+        }
+        let home = std::env::temp_dir().join(format!("sift-mcp-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let local = home.join(r"AppData\Local");
+        for dir in [
+            r"AppData\Local\tools.rfs.disk-sift",
+            r"AppData\Roaming",
+            "Temp",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::write(local.join(r"tools.rfs.disk-sift\policy.json"), policy).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(MARK, "1")
+            .env("USERPROFILE", &home)
+            .env("LOCALAPPDATA", &local)
+            .env("APPDATA", home.join(r"AppData\Roaming"))
+            .env("ProgramData", home.join("ProgramData"))
+            .env("SystemDrive", &home)
+            .env("TEMP", home.join("Temp"))
+            .env("TMP", home.join("Temp"))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && log.contains("1 passed"),
+            "{log}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     #[test]
     fn exposes_only_non_destructive_tools_prompts_and_resources() {
+        if !in_fixture_home(
+            "mcp::tests::exposes_only_non_destructive_tools_prompts_and_resources",
+            r#"{ "protected_extensions": ["fixture"] }"#,
+        ) {
+            return;
+        }
         let mut session = Session::new();
+        // No installed apps, instead of this PC's.
+        session.apps = Some(Vec::new());
         let init = handle_message(
             &mut session,
             &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
@@ -1999,6 +2048,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pol_res["result"]["contents"][0]["uri"], "sift://policy");
+        assert!(pol_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fixture"));
 
         let bad_res = handle_message(
             &mut session,
@@ -2144,6 +2197,7 @@ mod tests {
 
         // disk_health_report with a non-matching root must NOT reuse an unrelated session scan tree.
         let mut isolated = Session::new();
+        isolated.apps = Some(Vec::new());
         isolated.scan = Some((
             ScanResult {
                 root: r"C:\FakeScanA".into(),
