@@ -5,7 +5,8 @@ version.workspace = true
 authors.workspace = true
 license.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# Newer than the workspace's, because Tauri's dependencies need it.
+rust-version = "1.92"
 repository.workspace = true
 
 [[bin]]
