@@ -27,7 +27,7 @@ use sift_core::policy::{self, Policy};
 use sift_core::rules::{self, Action, Env, Suggestion};
 use sift_core::search::{self, SearchQuery, SearchReport};
 use sift_core::tree::{
-    cmp_ignore_ascii_case, Tree, FLAG_CLOUD, FLAG_DELETED, FLAG_DENIED, FLAG_LINK,
+    cmp_ignore_ascii_case, keep_first, Tree, FLAG_CLOUD, FLAG_DELETED, FLAG_DENIED, FLAG_LINK,
 };
 use sift_core::{drives, elevate, ScanMethod, ScanOptions, ScanResult};
 use tauri::{Emitter, Manager, State};
@@ -535,7 +535,8 @@ fn list_folder(
         })
         .collect();
 
-    matched.sort_unstable_by(|&a, &b| {
+    let more = matched.len().saturating_sub(limit);
+    keep_first(&mut matched, limit, |&a, &b| {
         let (na, nb) = (tree.get(a), tree.get(b));
         let ord = match key {
             "name" => cmp_ignore_ascii_case(&na.name, &nb.name),
@@ -547,12 +548,7 @@ fn list_folder(
         ord.then_with(|| nb.alloc.cmp(&na.alloc))
     });
 
-    let more = matched.len().saturating_sub(limit);
-    let items = matched
-        .into_iter()
-        .take(limit)
-        .map(|i| item(tree, i))
-        .collect();
+    let items = matched.into_iter().map(|i| item(tree, i)).collect();
     let mut crumbs = Vec::new();
     let mut cur = id;
     let mut depth = 0usize;
@@ -604,7 +600,11 @@ async fn top_files(
         let state = app.state::<AppState>();
         let result = state.snapshot().ok_or("no scan yet")?;
         let tree = &result.tree;
-        let limit = limit.unwrap_or(500);
+        // 0 lists every file.
+        let limit = match limit.unwrap_or(500) {
+            0 => usize::MAX,
+            n => n,
+        };
         let q = query.unwrap_or_default().trim().to_ascii_lowercase();
         let key = sort_key.as_deref().unwrap_or("allocated");
         let asc = sort_dir.as_deref() == Some("asc");
@@ -616,8 +616,8 @@ async fn top_files(
                     !n.is_dir() && !n.is_deleted() && n.alloc > 0
                 })
                 .collect();
-            let cmp = |a: &u32, b: &u32| {
-                let (na, nb) = (tree.get(*a), tree.get(*b));
+            keep_first(&mut idx, limit, |&a, &b| {
+                let (na, nb) = (tree.get(a), tree.get(b));
                 let ord = match key {
                     "name" => cmp_ignore_ascii_case(&na.name, &nb.name),
                     "modified" => na.modified.cmp(&nb.modified),
@@ -625,12 +625,7 @@ async fn top_files(
                 };
                 let ord = if asc { ord } else { ord.reverse() };
                 ord.then_with(|| nb.alloc.cmp(&na.alloc))
-            };
-            if idx.len() > limit && limit > 0 {
-                idx.select_nth_unstable_by(limit, cmp);
-                idx.truncate(limit);
-            }
-            idx.sort_unstable_by(cmp);
+            });
             return Ok(idx
                 .into_iter()
                 .map(|i| {
@@ -660,7 +655,7 @@ async fn top_files(
                 Some((i, p))
             })
             .collect();
-        let cmp = |a: &(u32, String), b: &(u32, String)| {
+        keep_first(&mut rows, limit, |a, b| {
             let (na, nb) = (tree.get(a.0), tree.get(b.0));
             let ord = match key {
                 "name" => cmp_ignore_ascii_case(&na.name, &nb.name),
@@ -670,12 +665,7 @@ async fn top_files(
             };
             let ord = if asc { ord } else { ord.reverse() };
             ord.then_with(|| nb.alloc.cmp(&na.alloc))
-        };
-        if rows.len() > limit && limit > 0 {
-            rows.select_nth_unstable_by(limit, cmp);
-            rows.truncate(limit);
-        }
-        rows.sort_unstable_by(cmp);
+        });
         Ok(rows
             .into_iter()
             .map(|(i, path)| {

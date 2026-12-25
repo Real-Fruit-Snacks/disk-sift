@@ -197,14 +197,43 @@ pub fn names_equal(a: &str, b: &str) -> bool {
 /// Orders `a` and `b` as their ASCII-lowercase copies would sort, without making
 /// the copies. A sort calls this millions of times on a large scan.
 pub fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
-    a.bytes()
-        .map(|c| c.to_ascii_lowercase())
-        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            let ord = x.to_ascii_lowercase().cmp(&y.to_ascii_lowercase());
+            if ord.is_ne() {
+                return ord;
+            }
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Keeps the first `limit` items in the order of `cmp` and sorts them. A list shows a few hundred
+/// rows of a folder that can hold a million, so the rest are never sorted.
+pub fn keep_first<T>(items: &mut Vec<T>, limit: usize, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if items.len() > limit {
+        items.select_nth_unstable_by(limit, &cmp);
+        items.truncate(limit);
+    }
+    items.sort_unstable_by(cmp);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_the_first_items_in_order() {
+        let shuffled: Vec<u32> = (0..1000).map(|n| n * 617 % 1000).collect();
+        for limit in [0, 1, 7, 999, 1000, 1001, usize::MAX] {
+            let mut items = shuffled.clone();
+            keep_first(&mut items, limit, |a, b| b.cmp(a));
+            let expected: Vec<u32> = (0..1000).rev().take(limit).collect();
+            assert_eq!(items, expected, "limit {limit}");
+        }
+        keep_first(&mut Vec::<u32>::new(), 0, |a, b| a.cmp(b));
+    }
 
     #[test]
     fn case_insensitive_order_matches_lowercase_copies() {

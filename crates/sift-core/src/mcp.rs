@@ -30,6 +30,7 @@ use crate::policy::{self, Policy};
 use crate::rules::{self, Env};
 use crate::scan::{self, Progress, ScanOptions, ScanResult};
 use crate::search::{self, SearchKind, SearchQuery};
+use crate::tree::{cmp_ignore_ascii_case, keep_first};
 use crate::usage;
 
 const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -947,13 +948,11 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                     !n.is_deleted() && (q.is_empty() || n.name.to_ascii_lowercase().contains(&q))
                 })
                 .collect();
-            children.sort_unstable_by(|&a, &b| {
+            let total = children.len();
+            keep_first(&mut children, limit, |&a, &b| {
                 let (na, nb) = (tree.get(a), tree.get(b));
                 let ord = match key {
-                    "name" => na
-                        .name
-                        .to_ascii_lowercase()
-                        .cmp(&nb.name.to_ascii_lowercase()),
+                    "name" => cmp_ignore_ascii_case(&na.name, &nb.name),
                     "files" => na.files.cmp(&nb.files),
                     "modified" => na.modified.cmp(&nb.modified),
                     _ => na.alloc.cmp(&nb.alloc),
@@ -964,10 +963,8 @@ fn call_tool(session: &mut Session, name: &str, args: &Value) -> Value {
                     ord.reverse()
                 }
             });
-            let total = children.len();
             let items: Vec<Value> = children
                 .into_iter()
-                .take(limit)
                 .map(|i| {
                     let n = tree.get(i);
                     json!({
