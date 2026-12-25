@@ -165,14 +165,14 @@ fn draw_icon_rgba(hicon: HICON, size: i32) -> Option<Vec<u8>> {
         return None;
     }
 
-    let bgra = color.bytes();
-    let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
-    let mut rgba = vec![0u8; bgra.len()];
+    let (bgra, _) = color.bytes().as_chunks::<4>();
+    let has_alpha = bgra.iter().any(|p| p[3] != 0);
+    let mut rgba = vec![[0u8; 4]; bgra.len()];
 
     if has_alpha {
         // DrawIconEx blended a 32-bit alpha icon onto transparent black, so
         // channels are premultiplied. Undo premultiplication for PNG.
-        for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+        for (src, dst) in bgra.iter().zip(&mut rgba) {
             let a = src[3] as u32;
             if a == 0 {
                 continue;
@@ -206,11 +206,8 @@ fn draw_icon_rgba(hicon: HICON, size: i32) -> Option<Vec<u8>> {
         if mok == 0 {
             return None;
         }
-        for ((src, m), dst) in bgra
-            .chunks_exact(4)
-            .zip(mask.bytes().chunks_exact(4))
-            .zip(rgba.chunks_exact_mut(4))
-        {
+        let (mask, _) = mask.bytes().as_chunks::<4>();
+        for ((src, m), dst) in bgra.iter().zip(mask).zip(&mut rgba) {
             if m[0] == 0 && m[1] == 0 && m[2] == 0 {
                 dst[0] = src[2];
                 dst[1] = src[1];
@@ -221,10 +218,10 @@ fn draw_icon_rgba(hicon: HICON, size: i32) -> Option<Vec<u8>> {
     }
 
     // Reject completely invisible icons so the UI falls back to its package glyph.
-    if !rgba.chunks_exact(4).any(|p| p[3] != 0) {
+    if !rgba.iter().any(|p| p[3] != 0) {
         return None;
     }
-    Some(rgba)
+    Some(rgba.into_flattened())
 }
 
 fn encode_png_data_url(rgba: &[u8], size: u32) -> Option<String> {
