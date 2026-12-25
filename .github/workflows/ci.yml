@@ -10,22 +10,53 @@ on:
 permissions:
   contents: read
 
+# A newer push replaces the run before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  changes:
+    # The Rust jobs are skipped when a change touches only the guides or the public page. The
+    # rest of docs/ is built into the desktop app (app/build.rs).
+    name: What changed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.files.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Compare with the commit before
+        id: files
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          rust=true
+          # Build everything when there is nothing to compare with: a run by hand or a forced push.
+          if [ -n "$BEFORE" ] && base=$(git merge-base "$BEFORE" HEAD); then
+            files=$(git diff --name-only "$base" HEAD)
+            echo "$files"
+            docs='^([^/]+\.md|docs/[^/]+\.(md|html|css|webmanifest)|docs/site\.js|\.github/ISSUE_TEMPLATE/.*|\.github/[^/]+\.md)$'
+            if [ -n "$files" ] && ! grep -qvE "$docs" <<< "$files"; then rust=false; fi
+          fi
+          echo "rust=$rust" | tee -a "$GITHUB_OUTPUT"
+
   check:
     name: Windows desktop and CLI
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable, 2026-12-10
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Check scripts
-        run: |
-          node --check ui/app.js
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node --check docs/site.js
+      - name: Check the desktop script
+        run: node --check ui/app.js
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
@@ -46,6 +77,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Real-Fruit-Snacks/rfs-brand
+          ref: a33b4b7862eb52ff3a6c88f0c0e42a31d8debe6b # v3.3.2
           path: rfs-brand
+      - name: Check the page script
+        run: node --check disk-sift/docs/site.js
       - name: verify-brand
         run: python3 rfs-brand/tools/verify-brand.py --repo disk-sift
