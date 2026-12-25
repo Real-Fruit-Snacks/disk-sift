@@ -5,9 +5,9 @@
 //! record is counted once, so hard-linked files (such as `C:\Windows\WinSxS`)
 //! are not double-counted.
 
-use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
@@ -24,6 +24,8 @@ use crate::tree::{Node, Tree, FLAG_CLOUD, FLAG_DIR, FLAG_LINK, NO_PARENT};
 
 const NTFS_ROOT_REC: u64 = 5;
 const CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// Threads that parse while the volume is read. More gain nothing: reading takes longer.
+const PARSE_THREADS: usize = 4;
 /// NTFS Update Sequence Array stride is always 512 bytes, even on 4Kn drives.
 const USA_STRIDE: usize = 512;
 
@@ -149,6 +151,43 @@ struct ExtRec {
 enum Parsed {
     Entry(MftEntry),
     Ext(ExtRec),
+}
+
+/// The entries in record order, and where each record's entry is. Record numbers count up from 0
+/// and nearly all are in use, so a list finds an entry faster than a map and takes less memory.
+#[derive(Default)]
+struct Records {
+    entries: Vec<MftEntry>,
+    /// By record number: the position in `entries` plus 1, or 0 for none.
+    slots: Vec<u32>,
+}
+
+impl Records {
+    /// Record numbers have to arrive in rising order.
+    fn push(&mut self, id: u64, entry: MftEntry) -> Result<(), String> {
+        // NTFS numbers its records with 32 bits, so there are never more entries than that.
+        u32::try_from(id).map_err(|_| "file record number out of range")?;
+        let slot = self.entries.len() as u32 + 1;
+        self.slots.resize(id as usize, 0);
+        self.slots.push(slot);
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    fn position(&self, id: u64) -> Option<usize> {
+        let slot = *self.slots.get(usize::try_from(id).ok()?)?;
+        (slot as usize).checked_sub(1)
+    }
+
+    fn get(&self, id: u64) -> Option<&MftEntry> {
+        Some(&self.entries[self.position(id)?])
+    }
+
+    /// Every record number that has an entry, with the entry's position.
+    fn ids(&self) -> impl Iterator<Item = (u64, usize)> + '_ {
+        let slots = self.slots.iter().enumerate();
+        slots.filter_map(|(id, &slot)| Some((id as u64, (slot as usize).checked_sub(1)?)))
+    }
 }
 
 fn u16_le(b: &[u8], off: usize) -> u16 {
@@ -378,11 +417,12 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
     }))
 }
 
-fn merge_extensions(entries: &mut HashMap<u64, MftEntry>, ext_recs: Vec<ExtRec>) {
+fn merge_extensions(records: &mut Records, ext_recs: Vec<ExtRec>) {
     for ext in ext_recs {
-        let Some(e) = entries.get_mut(&ext.base) else {
+        let Some(at) = records.position(ext.base) else {
             continue;
         };
+        let e = &mut records.entries[at];
         if let Some(ext_name) = ext.name {
             if e.name.is_empty() || (e.name_is_dos && !ext.name_is_dos) {
                 e.name = ext_name;
@@ -407,7 +447,7 @@ fn merge_extensions(entries: &mut HashMap<u64, MftEntry>, ext_recs: Vec<ExtRec>)
             e.alloc = ext.alloc;
         }
     }
-    for e in entries.values_mut() {
+    for e in &mut records.entries {
         if e.flags & FLAG_DIR == 0 {
             if e.alloc == 0 && e.wof_alloc > 0 {
                 e.alloc = e.wof_alloc;
@@ -417,7 +457,210 @@ fn merge_extensions(entries: &mut HashMap<u64, MftEntry>, ext_recs: Vec<ExtRec>)
             }
         }
     }
-    entries.retain(|&id, e| id == NTFS_ROOT_REC || !e.name.is_empty());
+}
+
+/// Parses record number `id`, or None when it holds nothing to list: free, damaged, or one of
+/// NTFS's own ($MFT, $LogFile, $Bitmap, ...).
+fn parse_numbered(id: u64, rec: &mut [u8]) -> Option<Parsed> {
+    if (id < 16 && id != NTFS_ROOT_REC) || &rec[0..4] != b"FILE" || !apply_fixup(rec, USA_STRIDE) {
+        return None;
+    }
+    let parsed = parse_record(rec)?;
+    // Records 16 to 23 are reserved: only extension records there belong to a file.
+    if id < 24 && id != NTFS_ROOT_REC && matches!(parsed, Parsed::Entry(_)) {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// One read of `$MFT`: the number of its first record, and the part of `bytes` it filled.
+struct Chunk {
+    first: u64,
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+struct ParsedChunk {
+    first: u64,
+    entries: Vec<(u64, MftEntry)>,
+    extensions: Vec<ExtRec>,
+}
+
+fn parse_chunk(chunk: &mut Chunk, rec_size: usize, progress: &Progress) -> ParsedChunk {
+    let mut out = ParsedChunk {
+        first: chunk.first,
+        entries: Vec::with_capacity(chunk.len / rec_size),
+        extensions: Vec::new(),
+    };
+    let mut folders = 0u64;
+    let mut allocated = 0u64;
+    let records = chunk.bytes[..chunk.len].chunks_exact_mut(rec_size);
+    for (id, rec) in (chunk.first..).zip(records) {
+        match parse_numbered(id, rec) {
+            Some(Parsed::Entry(e)) => {
+                if e.flags & FLAG_DIR != 0 {
+                    folders += 1;
+                } else {
+                    allocated = allocated.saturating_add(e.alloc);
+                }
+                out.entries.push((id, e));
+            }
+            Some(Parsed::Ext(ext)) => out.extensions.push(ext),
+            None => {}
+        }
+    }
+    let files = out.entries.len() as u64 - folders;
+    progress.files.fetch_add(files, Ordering::Relaxed);
+    progress.dirs.fetch_add(folders, Ordering::Relaxed);
+    progress.bytes.fetch_add(allocated, Ordering::Relaxed);
+    out
+}
+
+/// Runs `read` on this thread and parses its chunks on `threads` others, so the next read never
+/// waits for parsing to finish. `read` passes on each chunk and gets a buffer for the next one.
+/// Returns the parsed chunks in record order.
+fn parse_while_reading(
+    threads: usize,
+    rec_size: usize,
+    progress: &Progress,
+    read: impl FnOnce(&mut dyn FnMut(Chunk) -> Vec<u8>) -> Result<(), String>,
+) -> Result<Vec<ParsedChunk>, String> {
+    let (work, queue) = mpsc::sync_channel::<Chunk>(threads);
+    let queue = Mutex::new(queue);
+    let (done, parsed) = mpsc::channel();
+    let (spare, spares) = mpsc::channel::<Vec<u8>>();
+    let mut chunks = Vec::new();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let (queue, done, spare) = (&queue, done.clone(), spare.clone());
+            scope.spawn(move || loop {
+                let next = queue.lock().unwrap().recv();
+                let Ok(mut chunk) = next else {
+                    break; // read everything
+                };
+                let _ = done.send(parse_chunk(&mut chunk, rec_size, progress));
+                let _ = spare.send(chunk.bytes);
+            });
+        }
+        let result = read(&mut |chunk| match work.try_send(chunk) {
+            Ok(()) => spares.try_recv().unwrap_or_default(),
+            // Every parser is busy, so help out instead of waiting.
+            Err(
+                mpsc::TrySendError::Full(mut chunk) | mpsc::TrySendError::Disconnected(mut chunk),
+            ) => {
+                chunks.push(parse_chunk(&mut chunk, rec_size, progress));
+                chunk.bytes
+            }
+        });
+        drop(work);
+        result
+    })?;
+    drop(done);
+    chunks.extend(parsed);
+    chunks.sort_unstable_by_key(|c| c.first);
+    Ok(chunks)
+}
+
+/// Lays out everything reachable from the root folder as a [`Tree`]'s nodes, and counts the files
+/// and folders.
+fn build_nodes(root: &str, mut records: Records) -> (Vec<Node>, u64, u64) {
+    // Children by parent record, as one list: those of record `p` are at `starts[p]..starts[p + 1]`.
+    // Leaves out the root's link to itself, NTFS's own files and records without a name.
+    let listed = |id: u64, e: &MftEntry| {
+        id != NTFS_ROOT_REC
+            && !e.name.is_empty()
+            && (e.parent as usize) < records.slots.len()
+            && !(e.parent == NTFS_ROOT_REC
+                && e.name.starts_with('$')
+                && !e.name.eq_ignore_ascii_case("$Recycle.Bin"))
+    };
+    let mut starts = vec![0u32; records.slots.len() + 2];
+    for (id, at) in records.ids() {
+        let e = &records.entries[at];
+        if listed(id, e) {
+            starts[e.parent as usize + 2] += 1;
+        }
+    }
+    for i in 2..starts.len() {
+        starts[i] += starts[i - 1];
+    }
+    // `starts[p + 1]` moves from the start to the end of p's children as they are filled in.
+    let mut children = vec![0u32; starts[starts.len() - 1] as usize];
+    for (id, at) in records.ids() {
+        let e = &records.entries[at];
+        if listed(id, e) {
+            let next = &mut starts[e.parent as usize + 1];
+            children[*next as usize] = id as u32;
+            *next += 1;
+        }
+    }
+    let kids_of = |id: u64| {
+        let id = id as usize;
+        starts[id] as usize..starts[id + 1] as usize
+    };
+
+    let mut nodes: Vec<Node> = Vec::with_capacity(records.entries.len() + 1);
+    nodes.push(Node {
+        name: root.into(),
+        parent: NO_PARENT,
+        first_child: 0,
+        child_count: 0,
+        size: 0,
+        alloc: 0,
+        modified: records.get(NTFS_ROOT_REC).map_or(0, |e| e.modified),
+        accessed: 0,
+        files: 0,
+        flags: FLAG_DIR,
+    });
+    let mut file_count = 0u64;
+    let mut dir_count = 1u64;
+    if records.slots.len() <= NTFS_ROOT_REC as usize {
+        return (nodes, file_count, dir_count);
+    }
+    // Each record is listed under one parent, so nothing is visited twice, even in a damaged
+    // $MFT whose folders form a loop.
+    let mut stack: Vec<(u32, u64)> = vec![(0, NTFS_ROOT_REC)];
+    while let Some((node_idx, id)) = stack.pop() {
+        let kids = kids_of(id);
+        let Ok(first) = u32::try_from(nodes.len()) else {
+            break;
+        };
+        let mut added = 0u32;
+        for &kid in &children[kids] {
+            let Some(idx) = first.checked_add(added) else {
+                break;
+            };
+            let Some(at) = records.position(kid as u64) else {
+                continue;
+            };
+            let e = &mut records.entries[at];
+            added += 1;
+            if e.flags & FLAG_DIR != 0 {
+                dir_count += 1;
+                if e.flags & FLAG_LINK == 0 && !kids_of(kid as u64).is_empty() {
+                    stack.push((idx, kid as u64));
+                }
+            } else {
+                file_count += 1;
+            }
+            nodes.push(Node {
+                name: std::mem::take(&mut e.name),
+                parent: node_idx,
+                first_child: 0,
+                child_count: 0,
+                size: e.size,
+                alloc: e.alloc,
+                modified: e.modified,
+                accessed: e.accessed,
+                files: 0,
+                flags: e.flags,
+            });
+        }
+        let p = &mut nodes[node_idx as usize];
+        p.first_child = first;
+        p.child_count = added;
+    }
+    (nodes, file_count, dir_count)
 }
 
 fn read_exact_at(h: HANDLE, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
@@ -617,173 +860,70 @@ pub fn scan_volume(
         }
     }
 
-    let est_records = (valid_len / rec_size as u64) as usize;
-    let mut entries: HashMap<u64, MftEntry> =
-        HashMap::with_capacity((est_records / 2).min(4_000_000));
-    let mut ext_recs: Vec<ExtRec> = Vec::new();
-
-    // Ensure chunk buffer is aligned to both sector size and record size.
-    let align = bps.max(rec_size);
-    let chunk_cap = (CHUNK_BYTES / align) * align;
-    let mut buf = vec![0u8; chunk_cap];
-    let mut rec_num: u64 = 0;
-    let mut bytes_processed: u64 = 0;
     if let Ok(mut cur) = progress.current.try_lock() {
         *cur = format!("Reading NTFS $MFT on {root}");
     }
-
-    for (maybe_lcn, clusters) in runs {
-        if progress.is_cancelled() || bytes_processed >= valid_len {
-            break;
-        }
-        let Some(run_total) = clusters.checked_mul(bpc) else {
-            return Err("corrupt $MFT run cluster count overflow".into());
-        };
-        let run_bytes = run_total.min(valid_len - bytes_processed);
-        let Some(lcn) = maybe_lcn else {
-            rec_num = rec_num.saturating_add(run_bytes / rec_size as u64);
-            bytes_processed = bytes_processed.saturating_add(run_bytes);
-            continue;
-        };
-        let Some(lcn_byte_off) = lcn.checked_mul(bpc) else {
-            return Err("corrupt $MFT run LCN offset overflow".into());
-        };
-        let mut run_off: u64 = 0;
-        while run_off < run_bytes && !progress.is_cancelled() {
-            let want = ((run_bytes - run_off) as usize).min(chunk_cap);
-            let aligned_want = want.div_ceil(bps) * bps;
-            let read_off = lcn_byte_off
-                .checked_add(run_off)
-                .ok_or("$MFT read offset overflow")?;
-            let got = read_at(read_off, &mut buf[..aligned_want])?;
-            let usable = got.min(want);
-            let mut chunk_files = 0u64;
-            let mut chunk_dirs = 0u64;
-            let mut chunk_bytes = 0u64;
-
-            for chunk in buf[..usable].chunks_exact_mut(rec_size) {
-                let id = rec_num;
-                rec_num += 1;
-                if id != NTFS_ROOT_REC && id < 16 {
-                    continue; // NTFS system metadata ($MFT, $LogFile, $Bitmap, ...)
-                }
-                if &chunk[0..4] != b"FILE" {
-                    continue;
-                }
-                if !apply_fixup(chunk, USA_STRIDE) {
-                    continue;
-                }
-                match parse_record(chunk) {
-                    Some(Parsed::Entry(e)) => {
-                        // Skip non-extension reserved metadata records 16..23.
-                        if id < 24 && id != NTFS_ROOT_REC {
-                            continue;
-                        }
-                        if e.flags & FLAG_DIR != 0 {
-                            chunk_dirs += 1;
-                        } else {
-                            chunk_files += 1;
-                            chunk_bytes = chunk_bytes.saturating_add(e.alloc);
-                        }
-                        entries.insert(id, e);
-                    }
-                    Some(Parsed::Ext(ext)) => {
-                        ext_recs.push(ext);
-                    }
-                    None => {}
-                }
-            }
-            progress.files.fetch_add(chunk_files, Ordering::Relaxed);
-            progress.dirs.fetch_add(chunk_dirs, Ordering::Relaxed);
-            progress.bytes.fetch_add(chunk_bytes, Ordering::Relaxed);
-            run_off = run_off.saturating_add(usable as u64);
-            bytes_processed = bytes_processed.saturating_add(usable as u64);
-            if usable == 0 {
+    // Ensure chunks are aligned to both sector size and record size.
+    let align = bps.max(rec_size);
+    let chunk_cap = (CHUNK_BYTES / align) * align;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(PARSE_THREADS));
+    let chunks = parse_while_reading(threads, rec_size, progress, |parse| {
+        let mut buf = Vec::new();
+        let mut rec_num: u64 = 0;
+        let mut bytes_processed: u64 = 0;
+        for (maybe_lcn, clusters) in runs {
+            if progress.is_cancelled() || bytes_processed >= valid_len {
                 break;
             }
+            let Some(run_total) = clusters.checked_mul(bpc) else {
+                return Err("corrupt $MFT run cluster count overflow".into());
+            };
+            let run_bytes = run_total.min(valid_len - bytes_processed);
+            let Some(lcn) = maybe_lcn else {
+                return Err("$MFT has a gap; falling back to folder walk".into());
+            };
+            let Some(lcn_byte_off) = lcn.checked_mul(bpc) else {
+                return Err("corrupt $MFT run LCN offset overflow".into());
+            };
+            let mut run_off: u64 = 0;
+            while run_off < run_bytes && !progress.is_cancelled() {
+                let want = ((run_bytes - run_off) as usize).min(chunk_cap);
+                let aligned_want = want.div_ceil(bps) * bps;
+                let read_off = lcn_byte_off
+                    .checked_add(run_off)
+                    .ok_or("$MFT read offset overflow")?;
+                buf.resize(chunk_cap, 0);
+                let got = read_at(read_off, &mut buf[..aligned_want])?;
+                let usable = got.min(want);
+                if usable == 0 {
+                    break;
+                }
+                buf = parse(Chunk {
+                    first: rec_num,
+                    bytes: buf,
+                    len: usable,
+                });
+                rec_num += (usable / rec_size) as u64;
+                run_off = run_off.saturating_add(usable as u64);
+                bytes_processed = bytes_processed.saturating_add(usable as u64);
+            }
+        }
+        Ok(())
+    })?;
+
+    let mut records = Records::default();
+    let entry_count = chunks.iter().map(|c| c.entries.len()).sum();
+    records.entries.reserve_exact(entry_count);
+    let mut ext_recs: Vec<ExtRec> = Vec::new();
+    for chunk in chunks {
+        ext_recs.extend(chunk.extensions);
+        for (id, entry) in chunk.entries {
+            records.push(id, entry)?;
         }
     }
-
     // Apply names, reparse tags, and sizes discovered in extension records.
-    merge_extensions(&mut entries, ext_recs);
-
-    // Group children by parent MFT record id (excluding root self-link and $Extend).
-    let mut by_parent: HashMap<u64, Vec<u64>> = HashMap::with_capacity(entries.len() / 8);
-    for (&id, e) in &entries {
-        if id == NTFS_ROOT_REC {
-            continue;
-        }
-        if e.parent == NTFS_ROOT_REC
-            && e.name.starts_with('$')
-            && !e.name.eq_ignore_ascii_case("$Recycle.Bin")
-        {
-            continue;
-        }
-        by_parent.entry(e.parent).or_default().push(id);
-    }
-
-    // Flatten reachable subtree from NTFS_ROOT_REC (5) into a flat Tree.
-    let mut nodes: Vec<Node> = Vec::with_capacity(entries.len() + 1);
-    let root_mod = entries.get(&NTFS_ROOT_REC).map(|e| e.modified).unwrap_or(0);
-    nodes.push(Node {
-        name: root.into(),
-        parent: NO_PARENT,
-        first_child: 0,
-        child_count: 0,
-        size: 0,
-        alloc: 0,
-        modified: root_mod,
-        accessed: 0,
-        files: 0,
-        flags: FLAG_DIR,
-    });
-
-    let mut stack: Vec<(u32, u64)> = vec![(0, NTFS_ROOT_REC)];
-    let mut file_count = 0u64;
-    let mut dir_count = 1u64;
-    while let Some((node_idx, mft_id)) = stack.pop() {
-        let Some(kids) = by_parent.remove(&mft_id) else {
-            continue;
-        };
-        let Ok(first) = u32::try_from(nodes.len()) else {
-            break;
-        };
-        let mut added = 0u32;
-        for kid_id in kids {
-            let Some(e) = entries.remove(&kid_id) else {
-                continue;
-            };
-            let Some(idx) = first.checked_add(added) else {
-                break;
-            };
-            let is_dir = e.flags & FLAG_DIR != 0;
-            let is_link = e.flags & FLAG_LINK != 0;
-            added += 1;
-            if is_dir {
-                dir_count += 1;
-                if !is_link && by_parent.contains_key(&kid_id) {
-                    stack.push((idx, kid_id));
-                }
-            } else {
-                file_count += 1;
-            }
-            nodes.push(Node {
-                name: e.name,
-                parent: node_idx,
-                first_child: 0,
-                child_count: 0,
-                size: e.size,
-                alloc: e.alloc,
-                modified: e.modified,
-                accessed: e.accessed,
-                files: 0,
-                flags: e.flags,
-            });
-        }
-        let p = &mut nodes[node_idx as usize];
-        p.first_child = first;
-        p.child_count = added;
-    }
+    merge_extensions(&mut records, ext_recs);
+    let (mut nodes, file_count, dir_count) = build_nodes(root, records);
 
     // Roll up sizes, counts, and newest modified timestamps with saturating math.
     for i in (1..nodes.len()).rev() {
@@ -809,7 +949,7 @@ pub fn scan_volume(
         dirs: dir_count,
         denied: 0,
         cancelled: progress.is_cancelled(),
-        threads: 1,
+        threads,
         method: ScanMethod::Mft,
     })
 }
@@ -1010,16 +1150,16 @@ mod tests {
     fn merges_long_name_from_extension_record() {
         let base_rec = build_record(true, 0, Some(0x30), Some(("DOWNLO~1", 2, 100)), None, None);
         let ext_rec = build_record(true, 42, None, Some(("Downloads", 1, 100)), None, None);
-        let mut entries = HashMap::new();
+        let mut records = Records::default();
         let Some(Parsed::Entry(base)) = parse_record(&base_rec) else {
             panic!("expected base entry");
         };
-        entries.insert(42, base);
+        records.push(42, base).unwrap();
         let Some(Parsed::Ext(ext)) = parse_record(&ext_rec) else {
             panic!("expected ext record");
         };
-        merge_extensions(&mut entries, vec![ext]);
-        let merged = entries.get(&42).unwrap();
+        merge_extensions(&mut records, vec![ext]);
+        let merged = records.get(42).unwrap();
         assert_eq!(&*merged.name, "Downloads");
         assert!(!merged.name_is_dos);
     }
@@ -1177,8 +1317,8 @@ mod tests {
 
     #[test]
     fn reads_every_record_of_a_large_volume_once() {
-        // More than one 2 MiB read and many parsing batches, ending partway through both.
-        let count = 5_000u64;
+        // More 2 MiB reads than the parsers can hold, and a last one that is only partly full.
+        let count = 25_000u64;
         let mut records = vec![(5, folder(".", 5))];
         for id in 24..count {
             let parent = if id % 100 == 24 {
@@ -1208,6 +1348,18 @@ mod tests {
             .collect();
         expected.sort();
         assert_eq!(listing(&r), expected);
+    }
+
+    #[test]
+    fn a_gap_in_the_file_table_is_refused() {
+        let (volume, mut image) = volume(&[(5, folder(".", 5))], 300);
+        assert!(scan_image(&volume, &image).is_ok());
+        // Turn the only run into one without a location.
+        let run = 4096 + 56 + 104 + 64;
+        assert_eq!(image[run], 0x14);
+        image[run] = 0x04;
+        let error = scan_image(&volume, &image).unwrap_err();
+        assert!(error.contains("gap"), "{error}");
     }
 
     #[test]
