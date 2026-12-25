@@ -42,3 +42,11 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# For local work: `cargo build --profile fast` skips the release build's slow final pass and
+# rebuilds only what changed. Downloads use the release profile.
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true

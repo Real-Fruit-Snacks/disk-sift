@@ -12,6 +12,8 @@ cargo build --release --locked
 
 Keep both executables in the same folder. Use `cargo run -p disk-sift` for a debug build. The workspace links the MSVC runtime statically. A plain Cargo build stages and embeds the frontend without a Node.js toolchain.
 
+For repeated optimized builds, use `cargo build --profile fast` and run the programs from `target\fast\`. It rebuilds in seconds where the release build takes minutes, because it skips the slow final optimization. Release downloads and speed measurements use the release profile.
+
 The UI lives in `ui/`. The shared icon, styles, fonts, sprite and landscape come from `docs/`. When adding a desktop asset, include it in `app/build.rs`. The build checks `app/gen/desktop/` for unexpected files. That directory is generated locally and stays out of Git.
 
 ## Test the change
