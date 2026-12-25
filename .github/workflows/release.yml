@@ -14,6 +14,10 @@ jobs:
     name: Build (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     defaults:
       run:
         shell: pwsh
@@ -58,6 +62,15 @@ jobs:
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           "$hash  disk-sift-$ver-x86_64-pc-windows-msvc.zip" | Set-Content release/SHA256SUMS.txt -Encoding ascii
+
+      # A signed record of which commit and workflow built the ZIP. Check a download with:
+      # gh attestation verify <file> --repo Real-Fruit-Snacks/disk-sift
+      - name: Attest the release archive
+        if: github.ref_type == 'tag'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/*.zip
+          create-storage-record: false
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
