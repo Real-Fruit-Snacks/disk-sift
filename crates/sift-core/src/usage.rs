@@ -73,21 +73,26 @@ impl Signals {
 /// Full lower-case executable paths for processes we are allowed to query.
 pub fn running_exes() -> HashSet<String> {
     let mut out = HashSet::new();
+    // SAFETY: takes no pointers.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE || snap.is_null() {
         return out;
     }
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: `snap` is open and `entry` has its size set.
     let mut ok = unsafe { Process32FirstW(snap, &mut entry) } != 0;
     let mut buf = vec![0u16; 1024];
     while ok {
         let pid = entry.th32ProcessID;
         if pid > 4 {
+            // SAFETY: takes no pointers.
             let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if !h.is_null() {
                 loop {
                     let mut len = buf.len() as u32;
+                    // SAFETY: `h` is open and `len` is the size of `buf`.
                     let q = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
                     if q != 0 && len > 0 {
                         let path = String::from_utf16_lossy(&buf[..len as usize]);
@@ -102,11 +107,14 @@ pub fn running_exes() -> HashSet<String> {
                     }
                     break;
                 }
+                // SAFETY: `h` was opened above and is closed once.
                 unsafe { CloseHandle(h) };
             }
         }
+        // SAFETY: as for the first process above.
         ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
     }
+    // SAFETY: `snap` was opened above and is closed once.
     unsafe { CloseHandle(snap) };
     out
 }

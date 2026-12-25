@@ -39,6 +39,7 @@ const ATTR_END: u32 = 0xFFFF_FFFF;
 struct Handle(HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
+        // SAFETY: this value owns the handle and closes it once.
         unsafe { CloseHandle(self.0) };
     }
 }
@@ -664,6 +665,7 @@ fn build_nodes(root: &str, mut records: Records) -> (Vec<Node>, u64, u64) {
 fn read_exact_at(h: HANDLE, offset: u64, buf: &mut [u8]) -> Result<usize, String> {
     let off_i64 = i64::try_from(offset).map_err(|_| format!("volume offset overflow: {offset}"))?;
     let mut new_pos = 0i64;
+    // SAFETY: the caller keeps `h` open and `new_pos` is live.
     let ok = unsafe { SetFilePointerEx(h, off_i64, &mut new_pos, FILE_BEGIN) };
     if ok == 0 {
         return Err(format!(
@@ -674,6 +676,8 @@ fn read_exact_at(h: HANDLE, offset: u64, buf: &mut [u8]) -> Result<usize, String
     let mut total = 0usize;
     while total < buf.len() {
         let mut read = 0u32;
+        // SAFETY: the rest of `buf` has the length passed, `read` is live and the read is
+        // synchronous.
         let r = unsafe {
             ReadFile(
                 h,
@@ -736,6 +740,7 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
     }
     let vol_path = format!(r"\\.\{}:", &root[..1]);
     let w: Vec<u16> = vol_path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `w` is NUL-terminated, and null is allowed for the rest.
     let h = unsafe {
         CreateFileW(
             w.as_ptr(),
@@ -755,8 +760,10 @@ pub fn scan_ntfs_mft(root: &str, progress: &Progress) -> Result<ScanResult, Stri
     }
     let handle = Handle(h);
 
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut vol_data: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
     let mut returned = 0u32;
+    // SAFETY: `handle` is open and `vol_data` has the size passed.
     let ok = unsafe {
         DeviceIoControl(
             handle.0,

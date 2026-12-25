@@ -26,6 +26,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn token(access: u32) -> Option<HANDLE> {
     let mut h: HANDLE = std::ptr::null_mut();
+    // SAFETY: the handle of the current process needs no closing, and `h` is live.
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut h) };
     (ok != 0).then_some(h)
 }
@@ -37,6 +38,7 @@ pub fn is_elevated() -> bool {
     };
     let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut len = 0u32;
+    // SAFETY: `h` is an open token and `e` has the size passed.
     let ok = unsafe {
         GetTokenInformation(
             h,
@@ -46,6 +48,7 @@ pub fn is_elevated() -> bool {
             &mut len,
         )
     };
+    // SAFETY: `h` was opened above and is closed once.
     unsafe { CloseHandle(h) };
     ok != 0 && e.TokenIsElevated != 0
 }
@@ -61,6 +64,7 @@ pub fn enable_backup_privilege() -> bool {
         LowPart: 0,
         HighPart: 0,
     };
+    // SAFETY: `name` is NUL-terminated and `luid` is live.
     let mut ok = unsafe { LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) } != 0;
     if ok {
         let tp = TOKEN_PRIVILEGES {
@@ -70,11 +74,14 @@ pub fn enable_backup_privilege() -> bool {
                 Attributes: SE_PRIVILEGE_ENABLED,
             }],
         };
+        // SAFETY: `h` is an open token, `tp` holds the one privilege it counts, and the old state
+        // is not asked for.
         ok = unsafe {
             AdjustTokenPrivileges(h, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut())
         } != 0
             && std::io::Error::last_os_error().raw_os_error() != Some(1300); // ERROR_NOT_ALL_ASSIGNED
     }
+    // SAFETY: `h` was opened above and is closed once.
     unsafe { CloseHandle(h) };
     ok
 }
@@ -90,6 +97,7 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
         .collect();
     let params = wide(args);
     let verb = wide("runas");
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOASYNC;
@@ -97,6 +105,8 @@ pub fn relaunch_elevated(args: &str) -> Result<(), String> {
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ptr();
     info.nShow = SW_SHOWNORMAL;
+    // SAFETY: `info` has its size set, and the strings it points to are NUL-terminated and outlive
+    // the call.
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(1223) {

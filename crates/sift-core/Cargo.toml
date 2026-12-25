@@ -27,3 +27,6 @@ bench = false
 [[bench]]
 name = "scan"
 harness = false
+
+[lints]
+workspace = true

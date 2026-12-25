@@ -52,11 +52,13 @@ fn expand_env(raw: &str) -> String {
         return raw.to_string();
     }
     let src = wide(raw);
+    // SAFETY: `src` is NUL-terminated, and with no buffer the call only returns the size it needs.
     let need = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), ptr::null_mut(), 0) };
     if need == 0 || need > 4096 {
         return raw.to_string();
     }
     let mut dst = vec![0u16; need as usize];
+    // SAFETY: `src` is NUL-terminated and `dst` holds `need` units.
     let written = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), dst.as_mut_ptr(), need) };
     if written == 0 || written > need {
         return raw.to_string();
@@ -69,6 +71,7 @@ struct IconGuard(HICON);
 impl Drop for IconGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: the guard owns this icon and destroys it once.
             unsafe { DestroyIcon(self.0) };
         }
     }
@@ -78,6 +81,7 @@ struct DcGuard(HDC);
 impl Drop for DcGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: the guard owns this device context and deletes it once.
             unsafe { DeleteDC(self.0) };
         }
     }
@@ -91,6 +95,7 @@ struct Dib {
 
 impl Dib {
     fn new(size: i32) -> Option<Self> {
+        // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
         let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = size;
@@ -99,6 +104,8 @@ impl Dib {
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
         let mut bits: *mut std::ffi::c_void = ptr::null_mut();
+        // SAFETY: `bmi` is filled in above, and `bits` is live for Windows to write the pixel
+        // address to.
         let bmp = unsafe {
             CreateDIBSection(
                 ptr::null_mut(),
@@ -113,6 +120,7 @@ impl Dib {
             return None;
         }
         let len = (size as usize) * (size as usize) * 4;
+        // SAFETY: a 32-bit bitmap of `size` by `size` pixels has exactly `len` bytes at `bits`.
         unsafe { ptr::write_bytes(bits as *mut u8, 0, len) };
         Some(Self {
             bmp,
@@ -122,6 +130,8 @@ impl Dib {
     }
 
     fn bytes(&self) -> &[u8] {
+        // SAFETY: `bits` points at `len` bytes that live as long as the bitmap `self` owns. Callers
+        // flush GDI before they read them.
         unsafe { std::slice::from_raw_parts(self.bits, self.len) }
     }
 }
@@ -129,19 +139,24 @@ impl Dib {
 impl Drop for Dib {
     fn drop(&mut self) {
         if !self.bmp.is_null() {
+            // SAFETY: `self` owns the bitmap, and it is no longer selected into a device context.
             unsafe { DeleteObject(self.bmp) };
         }
     }
 }
 
 fn draw_icon_rgba(hicon: HICON, size: i32) -> Option<Vec<u8>> {
+    // SAFETY: null asks for a device context like the screen's.
     let dc = DcGuard(unsafe { CreateCompatibleDC(ptr::null_mut()) });
     if dc.0.is_null() {
         return None;
     }
     let color = Dib::new(size)?;
+    // SAFETY: both handles were just created and checked.
     let prev = unsafe { SelectObject(dc.0, color.bmp) };
+    // SAFETY: the device context and the caller's icon are live, and no brush is used.
     let ok = unsafe { DrawIconEx(dc.0, 0, 0, hicon, size, size, 0, ptr::null_mut(), DI_NORMAL) };
+    // SAFETY: puts back the bitmap that was selected before, so `color` can be read and freed.
     unsafe {
         GdiFlush();
         SelectObject(dc.0, prev);
@@ -177,9 +192,13 @@ fn draw_icon_rgba(hicon: HICON, size: i32) -> Option<Vec<u8>> {
     } else {
         // Legacy RGB + 1-bit mask icon: draw the mask (0 = opaque, 255 = transparent).
         let mask = Dib::new(size)?;
+        // SAFETY: `mask` owns `len` writable bytes at `bits`.
         unsafe { ptr::write_bytes(mask.bits, 0xFF, mask.len) };
+        // SAFETY: both handles were created and checked above.
         let prev = unsafe { SelectObject(dc.0, mask.bmp) };
+        // SAFETY: as for the colour bitmap above.
         let mok = unsafe { DrawIconEx(dc.0, 0, 0, hicon, size, size, 0, ptr::null_mut(), DI_MASK) };
+        // SAFETY: puts back the bitmap that was selected before, so `mask` can be read and freed.
         unsafe {
             GdiFlush();
             SelectObject(dc.0, prev);
@@ -233,6 +252,7 @@ fn normalize_fixed_local_path(raw: &str) -> Option<String> {
     }
     let root = format!("{}:\\", (b[0] as char).to_ascii_uppercase());
     let root_w = wide(&root);
+    // SAFETY: `root_w` is NUL-terminated.
     if unsafe { GetDriveTypeW(root_w.as_ptr()) } != DRIVE_FIXED {
         return None;
     }
@@ -288,6 +308,7 @@ pub fn extract_from_path(raw_path: &str, index: i32) -> Option<String> {
     let w = wide(&expanded);
     let mut hicon: HICON = ptr::null_mut();
     let mut id = 0u32;
+    // SAFETY: `w` is NUL-terminated, and `hicon` and `id` have room for the one icon asked for.
     let n = unsafe {
         PrivateExtractIconsW(
             w.as_ptr(),

@@ -33,6 +33,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
 ] }
 
+# Say why every unsafe block is sound, in a SAFETY comment above it. CI fails without one.
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
 # Dependencies stay optimized in dev builds so a debug scan is still usable.
 [profile.dev.package."*"]
 opt-level = 2

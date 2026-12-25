@@ -112,6 +112,7 @@ struct RmSession(u32);
 
 impl Drop for RmSession {
     fn drop(&mut self) {
+        // SAFETY: this value owns the session and ends it once.
         unsafe {
             RmEndSession(self.0);
         }
@@ -337,6 +338,7 @@ pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
 
     let mut handle = 0u32;
     let mut key = [0u16; CCH_RM_SESSION_KEY + 1];
+    // SAFETY: `key` has the room for a session key and its NUL that the call asks for.
     let rc = unsafe { RmStartSession(&mut handle, 0, key.as_mut_ptr()) };
     if rc != 0 {
         return Vec::new();
@@ -345,6 +347,8 @@ pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
 
     let wide_files: Vec<Vec<u16>> = files.iter().map(|f| wide(f)).collect();
     let ptrs: Vec<*const u16> = wide_files.iter().map(|w| w.as_ptr()).collect();
+    // SAFETY: `ptrs` points at `ptrs.len()` NUL-terminated paths in `wide_files`, which outlives
+    // the call.
     let rc = unsafe {
         RmRegisterResources(
             handle,
@@ -372,6 +376,7 @@ pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
             buf.as_mut_ptr()
         };
         count = buf.len() as u32;
+        // SAFETY: `ptr` is null or points at `count` entries, and the other numbers are live.
         let rc = unsafe { RmGetList(handle, &mut needed, &mut count, ptr, &mut reboot) };
         if rc == 0 {
             got_ok = true;
@@ -379,6 +384,8 @@ pub fn find_locking_processes(target: &str) -> Vec<LockingProcess> {
         }
         if rc == ERROR_MORE_DATA && needed > 0 {
             let cap = (needed as usize).min(256);
+            // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid
+            // value.
             buf.resize(cap, unsafe { std::mem::zeroed() });
             continue;
         }
@@ -439,11 +446,13 @@ fn read_pe_version_info(path: &str) -> (Option<String>, Option<String>, Option<S
     }
     let wpath = wide(path);
     let mut dummy = 0u32;
+    // SAFETY: `wpath` is NUL-terminated and `dummy` is live.
     let sz = unsafe { GetFileVersionInfoSizeW(wpath.as_ptr(), &mut dummy) };
     if sz == 0 || sz > MAX_VERSION_INFO_BYTES {
         return (None, None, None);
     }
     let mut buf = vec![0u8; sz as usize];
+    // SAFETY: `wpath` is NUL-terminated and `buf` holds `sz` bytes.
     let ok = unsafe { GetFileVersionInfoW(wpath.as_ptr(), 0, sz, buf.as_mut_ptr() as *mut _) };
     if ok == 0 {
         return (None, None, None);
@@ -453,6 +462,8 @@ fn read_pe_version_info(path: &str) -> (Option<String>, Option<String>, Option<S
     let trans_q = wide(r"\VarFileInfo\Translation");
     let mut trans_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut trans_len = 0u32;
+    // SAFETY: `buf` is a version block Windows filled in, the query is NUL-terminated, and the
+    // result is only read through `slice_within_buf`.
     if unsafe {
         VerQueryValueW(
             buf.as_ptr() as *const _,
@@ -481,6 +492,7 @@ fn read_pe_version_info(path: &str) -> (Option<String>, Option<String>, Option<S
             let sub = wide(&format!(r"\StringFileInfo\{lang:04X}{cp:04X}\{field}"));
             let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
             let mut len = 0u32;
+            // SAFETY: as for the language list above.
             if unsafe { VerQueryValueW(buf.as_ptr() as *const _, sub.as_ptr(), &mut ptr, &mut len) }
                 != 0
                 && !ptr.is_null()
@@ -538,6 +550,7 @@ fn find_sample_pe_in_dir(dir: &str) -> Option<String> {
 
 fn file_handle_info(lex: &str) -> Option<(u32, u32)> {
     let w = crate::ntdir::wide_path(lex);
+    // SAFETY: `w` is NUL-terminated, and null is allowed for the rest.
     let h = unsafe {
         CreateFileW(
             w.as_ptr(),
@@ -552,8 +565,11 @@ fn file_handle_info(lex: &str) -> Option<(u32, u32)> {
     if h == INVALID_HANDLE_VALUE || h.is_null() {
         return None;
     }
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `h` is open and `info` is live.
     let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+    // SAFETY: `h` was opened above and is closed once.
     unsafe { CloseHandle(h) };
     if ok == 0 {
         return None;
@@ -2063,12 +2079,15 @@ fn running_process_stems() -> Vec<String> {
         TH32CS_SNAPPROCESS,
     };
     let mut out = Vec::new();
+    // SAFETY: takes no pointers.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE || snap.is_null() {
         return out;
     }
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    // SAFETY: `snap` is open and `entry` has its size set.
     let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
     while ok != 0 {
         let name = utf16_z(&entry.szExeFile);
@@ -2076,8 +2095,10 @@ fn running_process_stems() -> Vec<String> {
         if !n.is_empty() {
             out.push(n);
         }
+        // SAFETY: as above.
         ok = unsafe { Process32NextW(snap, &mut entry) };
     }
+    // SAFETY: `snap` was opened above and is closed once.
     unsafe { CloseHandle(snap) };
     out
 }

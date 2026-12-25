@@ -201,6 +201,8 @@ impl Drop for Out {
             use windows_sys::Win32::System::Console::{
                 GetStdHandle, SetConsoleMode, STD_OUTPUT_HANDLE,
             };
+            // SAFETY: console calls on this process's own output handle. A handle that is no
+            // console only makes them fail.
             unsafe {
                 let h = GetStdHandle(STD_OUTPUT_HANDLE);
                 SetConsoleMode(h, prev);
@@ -214,6 +216,7 @@ fn enable_vt() -> Option<u32> {
         GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
         STD_OUTPUT_HANDLE,
     };
+    // SAFETY: as in `drop`, and `mode` is live for the call.
     unsafe {
         let h = GetStdHandle(STD_OUTPUT_HANDLE);
         let mut mode = 0u32;

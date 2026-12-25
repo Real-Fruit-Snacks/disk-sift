@@ -683,13 +683,16 @@ fn is_desktop_app_running() -> bool {
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
+    // SAFETY: takes no pointers.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE || snap.is_null() {
         return false;
     }
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
     let mut found = false;
+    // SAFETY: `snap` is open and `entry` has its size set.
     let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
     while ok != 0 {
         let end = entry
@@ -702,8 +705,10 @@ fn is_desktop_app_running() -> bool {
             found = true;
             break;
         }
+        // SAFETY: as above.
         ok = unsafe { Process32NextW(snap, &mut entry) };
     }
+    // SAFETY: `snap` was opened above and is closed once.
     unsafe { CloseHandle(snap) };
     found
 }
@@ -714,8 +719,10 @@ fn focus_running_desktop_window() -> bool {
     };
     for title in ["disk-sift", "disk-sift — Real-Fruit-Snacks"] {
         let wt = wide_z(title);
+        // SAFETY: the title is NUL-terminated, and null matches any window class.
         let hwnd = unsafe { FindWindowW(std::ptr::null(), wt.as_ptr()) };
         if !hwnd.is_null() {
+            // SAFETY: takes no pointers. A window that is already gone only makes the calls fail.
             unsafe {
                 ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
@@ -738,9 +745,13 @@ fn spawn_detached_gui(exe: &std::path::Path, plan_id: &str) -> Result<(), String
 
     let app = wide_z(&exe.to_string_lossy());
     let mut cmdline = wide_z(&format!("\"{}\" --plan {plan_id}", exe.display()));
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `app` and `cmdline` are NUL-terminated, `cmdline` is writable as the call requires,
+    // and `si` has its size set.
     let ok = unsafe {
         CreateProcessW(
             app.as_ptr(),
@@ -761,6 +772,7 @@ fn spawn_detached_gui(exe: &std::path::Path, plan_id: &str) -> Result<(), String
             std::io::Error::last_os_error()
         ));
     }
+    // SAFETY: the two handles belong to this function and are closed once.
     unsafe {
         if !pi.hThread.is_null() {
             CloseHandle(pi.hThread);

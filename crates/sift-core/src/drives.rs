@@ -94,9 +94,11 @@ pub fn remote_connection_for_drive(letter: char) -> Option<String> {
     let local = wide(&format!("{}:", letter.to_ascii_uppercase()));
     let mut len: u32 = 512;
     let mut buf = vec![0u16; len as usize];
+    // SAFETY: `local` is NUL-terminated and `len` is the size of `buf`.
     let mut rc = unsafe { WNetGetConnectionW(local.as_ptr(), buf.as_mut_ptr(), &mut len) };
     if rc == ERROR_MORE_DATA && len > 0 && len <= 32_768 {
         buf.resize(len as usize, 0);
+        // SAFETY: as above, with `buf` grown to the new `len`.
         rc = unsafe { WNetGetConnectionW(local.as_ptr(), buf.as_mut_ptr(), &mut len) };
     }
     if rc != NO_ERROR && rc != ERROR_CONNECTION_UNAVAIL {
@@ -141,6 +143,7 @@ pub fn drive_kind_for_path(path: &str) -> Option<DriveKind> {
     }
     let root = format!("{}:\\", (b[0] as char).to_ascii_uppercase());
     let w = wide(&root);
+    // SAFETY: `w` is NUL-terminated.
     match unsafe { GetDriveTypeW(w.as_ptr()) } {
         DRIVE_FIXED => Some(DriveKind::Fixed),
         DRIVE_REMOTE => Some(DriveKind::Network),
@@ -179,11 +182,13 @@ pub fn volume_kind_for_path(path: &str) -> Option<DriveKind> {
     let w_path = wide(stripped);
     let mut vol_buf = vec![0u16; w_path.len().max(260) + 16];
     let ok =
+        // SAFETY: `w_path` is NUL-terminated and `vol_buf` holds the length passed.
         unsafe { GetVolumePathNameW(w_path.as_ptr(), vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
     if ok != 0 {
         let vol = from_wide(&vol_buf);
         if !vol.is_empty() {
             let w_vol = wide(&vol);
+            // SAFETY: `w_vol` is NUL-terminated.
             return match unsafe { GetDriveTypeW(w_vol.as_ptr()) } {
                 DRIVE_FIXED => Some(DriveKind::Fixed),
                 DRIVE_REMOTE => Some(DriveKind::Network),
@@ -227,6 +232,7 @@ fn probe_drive_letter(letter: char, kind: DriveKind) -> Option<Drive> {
     let mut free_caller = 0u64;
     let mut total = 0u64;
     let mut free = 0u64;
+    // SAFETY: `w` is NUL-terminated and the three numbers are live.
     let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut free_caller, &mut total, &mut free) };
     if ok == 0 {
         // Keep disconnected/offline mapped network drives visible so VDI users
@@ -239,6 +245,7 @@ fn probe_drive_letter(letter: char, kind: DriveKind) -> Option<Drive> {
 
     let mut label_buf = [0u16; 261];
     let mut fs_buf = [0u16; 261];
+    // SAFETY: `w` is NUL-terminated, both buffers hold the lengths passed, and null skips the rest.
     unsafe {
         GetVolumeInformationW(
             w.as_ptr(),
@@ -349,6 +356,7 @@ pub fn space_for_path(path: &str) -> (u64, u64) {
         let mut total = 0u64;
         let mut free = 0u64;
         let ok =
+            // SAFETY: `w` is NUL-terminated and the three numbers are live.
             unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut free_caller, &mut total, &mut free) };
         if ok != 0 {
             return (total, free_caller.min(total));
@@ -393,6 +401,7 @@ pub fn space_for_path_bounded(path: &str) -> (u64, u64) {
 /// Lists fixed (internal) drives only. Used for local-only operations like
 /// NTFS LZX compression and local volume checks.
 pub fn fixed_drives() -> Vec<Drive> {
+    // SAFETY: takes no arguments.
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
     for i in 0..26u32 {
@@ -402,6 +411,7 @@ pub fn fixed_drives() -> Vec<Drive> {
         let letter = (b'A' + i as u8) as char;
         let root = format!("{letter}:\\");
         let w = wide(&root);
+        // SAFETY: `w` is NUL-terminated.
         if unsafe { GetDriveTypeW(w.as_ptr()) } != DRIVE_FIXED {
             continue;
         }
@@ -416,6 +426,7 @@ pub fn fixed_drives() -> Vec<Drive> {
 /// omitted. Mapped network drives are probed concurrently with a bounded
 /// timeout so slow or offline VPN/VDI shares never stall startup.
 pub fn all_drives() -> Vec<Drive> {
+    // SAFETY: takes no arguments.
     let mask = unsafe { GetLogicalDrives() };
     let mut fixed = Vec::new();
     let mut async_targets: Vec<(char, DriveKind)> = Vec::new();
@@ -427,6 +438,7 @@ pub fn all_drives() -> Vec<Drive> {
         let letter = (b'A' + i as u8) as char;
         let root = format!("{letter}:\\");
         let w = wide(&root);
+        // SAFETY: `w` is NUL-terminated.
         match unsafe { GetDriveTypeW(w.as_ptr()) } {
             DRIVE_FIXED => {
                 if let Some(d) = probe_drive_letter(letter, DriveKind::Fixed) {

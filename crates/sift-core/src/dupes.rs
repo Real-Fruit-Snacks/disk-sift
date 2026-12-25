@@ -107,7 +107,9 @@ fn open_no_recall(path: &str) -> Option<File> {
 }
 
 fn file_identity(f: &File) -> Option<FileId> {
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `f` keeps the handle open and `info` is live.
     let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) };
     if ok == 0 {
         return None;

@@ -111,11 +111,15 @@ pub enum ListError {
 /// An open directory handle. Safe to share: relative opens and queries on
 /// distinct handles do not interfere.
 pub struct DirHandle(HANDLE);
+// SAFETY: Windows lets any thread use and close a file handle.
 unsafe impl Send for DirHandle {}
+// SAFETY: the handle is only used to open names below it and to list it, which Windows allows from
+// several threads at once.
 unsafe impl Sync for DirHandle {}
 
 impl Drop for DirHandle {
     fn drop(&mut self) {
+        // SAFETY: this value owns the handle and closes it once.
         unsafe { CloseHandle(self.0) };
     }
 }
@@ -150,6 +154,7 @@ pub fn wide_path(path: &str) -> Vec<u16> {
 /// Opens a directory by absolute path.
 pub fn open_path(dir: &str) -> Result<DirHandle, ListError> {
     let wide = wide_path(dir);
+    // SAFETY: `wide` is NUL-terminated, and null is allowed for the rest.
     let h = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -162,6 +167,7 @@ pub fn open_path(dir: &str) -> Result<DirHandle, ListError> {
         )
     };
     if h == INVALID_HANDLE_VALUE {
+        // SAFETY: takes nothing. It reads this thread's last error, straight after the call above.
         let code = unsafe { GetLastError() };
         return Err(if code == 5 {
             ListError::Denied
@@ -213,6 +219,7 @@ pub fn open_child(parent: &DirHandle, name: &[u16]) -> Result<DirHandle, ListErr
         information: 0,
     };
     let mut h: HANDLE = ptr::null_mut();
+    // SAFETY: `parent` is open. `oa`, the name it points to, `h` and `iosb` outlive the call.
     let status = unsafe {
         NtOpenFile(
             &mut h,
@@ -256,6 +263,9 @@ pub(crate) fn list_until(
                 status: 0,
                 information: 0,
             };
+            // SAFETY: `base` is this thread's buffer of BUFFER_BYTES bytes, borrowed for the whole
+            // loop. The handle was opened for synchronous use, so nothing is written after the call
+            // returns.
             let status = unsafe {
                 NtQueryDirectoryFile(
                     handle.0,
@@ -286,6 +296,8 @@ pub(crate) fn list_until(
             if filled == 0 {
                 return Ok(());
             }
+            // SAFETY: `filled` is at most BUFFER_BYTES, the size of the buffer at `base`, which
+            // starts out zeroed and isn't written while `bytes` is in use.
             let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, filled) };
             parse_dir_buffer(bytes, out);
         }

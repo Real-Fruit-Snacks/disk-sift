@@ -298,6 +298,7 @@ fn final_handle_path(path: &str, open_reparse_point: bool, vol_flags: u32) -> Op
     if open_reparse_point {
         flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     }
+    // SAFETY: `w` is NUL-terminated, and null is allowed for the rest.
     let h = unsafe {
         CreateFileW(
             w.as_ptr(),
@@ -315,6 +316,7 @@ fn final_handle_path(path: &str, open_reparse_point: bool, vol_flags: u32) -> Op
     let mut buf = vec![0u16; 512];
     let out = loop {
         let n =
+            // SAFETY: `h` is open and `buf` holds `buf.len()` units.
             unsafe { GetFinalPathNameByHandleW(h, buf.as_mut_ptr(), buf.len() as u32, vol_flags) }
                 as usize;
         if n == 0 {
@@ -325,6 +327,7 @@ fn final_handle_path(path: &str, open_reparse_point: bool, vol_flags: u32) -> Op
         }
         buf.resize(n + 1, 0);
     };
+    // SAFETY: `h` was opened above and is closed once.
     unsafe { CloseHandle(h) };
     out
 }
@@ -909,6 +912,7 @@ fn allocated_file_size(
 ) -> u64 {
     let w = wide_os_extended(path.as_os_str());
     let mut high = 0u32;
+    // SAFETY: `w` is NUL-terminated and `high` is live.
     let low = unsafe { GetCompressedFileSizeW(w.as_ptr(), &mut high) };
     if low == INVALID_FILE_SIZE && std::io::Error::last_os_error().raw_os_error() != Some(0) {
         return fallback;
@@ -955,6 +959,8 @@ struct ComObj(*mut std::ffi::c_void);
 impl Drop for ComObj {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: a non-null pointer here is a COM object this value owns one reference to.
+            // Slot 2 of every COM vtable is Release, with this signature.
             unsafe {
                 let vtbl = *(self.0 as *const *const *const std::ffi::c_void);
                 let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
@@ -969,6 +975,10 @@ impl Drop for ComObj {
 /// paths longer than 260 characters work without 8.3 names and without
 /// cross-process foreground window parenting.
 fn recycle_via_file_operation(lex: &str) -> Result<(), i32> {
+    // SAFETY: the COM calls get NUL-terminated paths and live out pointers. Slots 5, 18, 21 and 22
+    // of the IFileOperation vtable are SetOperationFlags, DeleteItem, PerformOperations and
+    // GetAnyOperationsAborted, with the signatures given. Both objects are released before
+    // CoUninitialize.
     unsafe {
         let hr_init = CoInitializeEx(
             std::ptr::null(),
@@ -1400,8 +1410,10 @@ fn remove_dir_best_effort(p: &Path, skipped: &mut u64) -> bool {
 
 /// Bytes and item count in the Recycle Bin across all drives.
 pub fn recycle_bin_size() -> (u64, u64) {
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut info: SHQUERYRBINFO = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHQUERYRBINFO>() as u32;
+    // SAFETY: null asks for all drives, and `info` is live with its size set.
     let rc = unsafe { SHQueryRecycleBinW(std::ptr::null(), &mut info) };
     if rc != 0 {
         return (0, 0);
@@ -1411,6 +1423,7 @@ pub fn recycle_bin_size() -> (u64, u64) {
 
 pub fn empty_recycle_bin() -> Outcome {
     let (bytes, _) = recycle_bin_size();
+    // SAFETY: null stands for no window and for all drives.
     let rc = unsafe {
         SHEmptyRecycleBinW(
             std::ptr::null_mut(),
@@ -1515,6 +1528,7 @@ pub struct UninstallerProcess {
     pub program: String,
 }
 
+// SAFETY: a process handle can be used and closed from any thread.
 unsafe impl Send for UninstallerProcess {}
 
 impl UninstallerProcess {
@@ -1522,6 +1536,7 @@ impl UninstallerProcess {
     pub fn wait_timeout(self, timeout: Duration) {
         if !self.handle.is_null() {
             let ms = timeout.as_millis().min((INFINITE - 1) as u128) as u32;
+            // SAFETY: the handle is open until `self` is dropped.
             unsafe { WaitForSingleObject(self.handle, ms) };
         }
     }
@@ -1534,6 +1549,7 @@ impl UninstallerProcess {
 impl Drop for UninstallerProcess {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            // SAFETY: `self` owns the handle and closes it once.
             unsafe { CloseHandle(self.handle) };
         }
     }
@@ -1551,6 +1567,7 @@ pub fn launch_uninstaller(command: &str) -> Result<UninstallerProcess, String> {
     let wprog = wide(&program);
     let wargs = wide(&args);
     let verb = wide("open");
+    // SAFETY: a plain C struct of numbers and pointers, for which all zeroes is a valid value.
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
@@ -1562,6 +1579,8 @@ pub fn launch_uninstaller(command: &str) -> Result<UninstallerProcess, String> {
         wargs.as_ptr()
     };
     info.nShow = SW_SHOWNORMAL;
+    // SAFETY: `info` has its size set, and the strings it points to are NUL-terminated and outlive
+    // the call.
     let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok == 0 {
         let err = std::io::Error::last_os_error();
@@ -1654,6 +1673,7 @@ pub fn reveal(path: &str) -> Outcome {
         };
     }
     let w = wide(&lex);
+    // SAFETY: `w` is NUL-terminated, and `pidl` is checked, used and freed once.
     unsafe {
         let hr_init = CoInitializeEx(
             std::ptr::null(),

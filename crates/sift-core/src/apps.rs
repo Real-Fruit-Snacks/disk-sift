@@ -521,6 +521,7 @@ fn load_indirect_string(raw: &str) -> Option<String> {
         .chain(std::iter::once(0))
         .collect();
     let mut buf = vec![0u16; 512];
+    // SAFETY: `w` is NUL-terminated and `buf` holds `buf.len()` units.
     let hr = unsafe {
         SHLoadIndirectString(
             w.as_ptr(),

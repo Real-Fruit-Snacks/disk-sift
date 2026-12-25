@@ -2298,6 +2298,7 @@ fn paint_caption(window: &tauri::WebviewWindow, light: bool) {
     let hwnd = hwnd.0 as _;
     let dark: i32 = if light { 0 } else { 1 };
     let color: u32 = if light { 0x00F9_F7F5 } else { 0x0007_0505 };
+    // SAFETY: the window is live, and each value is a live 4-byte integer, the size passed with it.
     unsafe {
         DwmSetWindowAttribute(
             hwnd,

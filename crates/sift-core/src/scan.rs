@@ -234,6 +234,7 @@ pub fn validate_scan_root(raw: &str, allow_unc: bool) -> Result<String, String> 
         .chain(std::iter::once(0))
         .collect();
     let dtype =
+        // SAFETY: `drive_root` is NUL-terminated.
         unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(drive_root.as_ptr()) };
     // Reject DRIVE_UNKNOWN (0) and DRIVE_NO_ROOT_DIR (1). Allow fixed (3),
     // mapped network (4), removable (2), optical (5), and RAM (6) drives.
