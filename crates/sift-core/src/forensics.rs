@@ -1059,8 +1059,6 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
         let git_dir = head && ((objects && refs) || common_dir);
         stack.extend(below.into_iter().map(|(name, large)| {
             let below = match area {
-                // The files of a checkout are ordinary files again, wherever it is.
-                _ if dot_git => Area::Files,
                 Area::Files => Area::Files,
                 _ if git_dir && name.eq_ignore_ascii_case("modules") => Area::Submodules,
                 _ if git_dir && name.eq_ignore_ascii_case("objects") => Area::Objects,
@@ -1351,6 +1349,8 @@ struct RemoteSettings {
     rewrites: Vec<(String, String, bool)>,
     /// Linked worktrees have settings of their own.
     worktree_config: bool,
+    /// Where Git starts from when an address is a path.
+    dir: PathBuf,
 }
 
 fn read_remote_settings(
@@ -1370,7 +1370,10 @@ fn read_remote_settings(
         );
         return Err((true, err.trim_end().into()));
     }
-    Ok(parse_remote_settings(&out.stdout))
+    Ok(RemoteSettings {
+        dir: dir.to_path_buf(),
+        ..parse_remote_settings(&out.stdout)
+    })
 }
 
 /// Reads `git config -z`: each key ends in a line feed and each value in a zero byte.
@@ -1399,6 +1402,8 @@ fn parse_remote_settings(text: &str) -> RemoteSettings {
             let remote = &mut settings.remotes[index];
             match key {
                 "vcs" => remote.has_helper = true,
+                // An empty line takes back the ones before it.
+                "fetch" if value.is_empty() => remote.targets.clear(),
                 "fetch" => remote.targets.extend(fetch_target(value)),
                 "pushurl" => remote.push_addresses.push(value.into()),
                 _ => remote.addresses.push(value.into()),
@@ -1412,12 +1417,15 @@ fn parse_remote_settings(text: &str) -> RemoteSettings {
     settings
 }
 
-/// True for the words people set as a push address to keep themselves from pushing.
-fn is_placeholder(address: &str) -> bool {
+/// True for the words people set as a push address to keep themselves from pushing, unless there
+/// is something of that name in `dir`.
+fn is_placeholder(address: &str, dir: &Path) -> bool {
     let words = [
         "disable", "disabled", "no_push", "no-push", "nopush", "none",
     ];
     words.contains(&address.to_ascii_lowercase().as_str())
+        && is_missing(&dir.join(address))
+        && is_missing(&dir.join(format!("{address}.git")))
 }
 
 /// The refs that a line such as `+refs/heads/*:refs/remotes/origin/*` writes.
@@ -1446,7 +1454,7 @@ fn is_on_another_machine(address: &str) -> bool {
             let known = [
                 "https", "http", "ssh", "git", "git+ssh", "ssh+git", "ftps", "ftp",
             ];
-            if !known.contains(&scheme) {
+            if !known.contains(&scheme.to_ascii_lowercase().as_str()) {
                 return false;
             }
             let host = rest.split('/').next().unwrap_or("");
@@ -1526,7 +1534,7 @@ fn saved_refs(mut settings: RemoteSettings, storage: &Path) -> SavedRefs {
     let mut doubtful = Vec::new();
     let mut counted = Vec::new();
     for remote in &settings.remotes {
-        match why_not_counted(remote, &settings.rewrites) {
+        match why_not_counted(remote, &settings) {
             Some(why) => {
                 saved.not_counted.get_or_insert(why);
                 doubtful.extend(remote.targets.iter().map(place));
@@ -1551,12 +1559,8 @@ fn saved_refs(mut settings: RemoteSettings, storage: &Path) -> SavedRefs {
                 }
                 continue;
             }
-            // Git adds `/*` to a pattern without special characters. `mai[n]` is just `main`.
-            let mut pattern = target.clone();
-            if !pattern.contains('*') {
-                let end = pattern.pop().unwrap_or_default();
-                pattern.push_str(&format!("[{end}]"));
-            }
+            // Git adds `/*` to a pattern without special characters. `[r]` is just an `r`.
+            let pattern = target.replacen("refs/r", "refs/[r]", 1);
             saved.patterns.push(pattern);
         }
     }
@@ -1568,7 +1572,7 @@ fn saved_refs(mut settings: RemoteSettings, storage: &Path) -> SavedRefs {
 
 /// Why what was pushed to `remote` may be on this PC only, or `None` when it is on another
 /// machine.
-fn why_not_counted(remote: &Remote, rewrites: &[(String, String, bool)]) -> Option<String> {
+fn why_not_counted(remote: &Remote, settings: &RemoteSettings) -> Option<String> {
     let name = &remote.name;
     if remote.has_helper || remote.addresses.is_empty() {
         return Some(format!(
@@ -1579,7 +1583,8 @@ fn why_not_counted(remote: &Remote, rewrites: &[(String, String, bool)]) -> Opti
     let push = remote.push_addresses.iter().map(|address| (address, true));
     for (address, only_push) in fetch.chain(push) {
         let replaced = |for_push: bool| {
-            rewrites
+            settings
+                .rewrites
                 .iter()
                 .filter(move |(start, _, push_only)| {
                     *push_only == for_push && address.starts_with(start.as_str())
@@ -1592,7 +1597,7 @@ fn why_not_counted(remote: &Remote, rewrites: &[(String, String, bool)]) -> Opti
         }
         used.extend(replaced(true));
         let counts = |address: &String| {
-            is_on_another_machine(address) || (only_push && is_placeholder(address))
+            is_on_another_machine(address) || (only_push && is_placeholder(address, &settings.dir))
         };
         if let Some(here) = used.iter().find(|address| !counts(address)) {
             // It can have a password in it.
@@ -2267,13 +2272,16 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
         }
         let config = ensure_repo_config_safe(&root, Duration::from_secs(2));
         let place = repo_storage(&root, Duration::from_secs(3));
+        let taken = place
+            .as_ref()
+            .is_ok_and(|(storage, _)| removal_takes_storage(target, storage));
         match &place {
             Ok((storage, state)) => {
                 if is_unfinished(state) {
                     git.unfinished.get_or_insert_with(|| state.clone());
                 }
                 let new = storage_key(storage).is_none_or(|key| checked.insert(key));
-                if removal_takes_storage(target, storage) {
+                if taken {
                     let settings = config.clone().unwrap_or_default();
                     let saved = saved_refs(settings, storage);
                     // Every checkout is asked, also after a linked one of the same repository:
@@ -2314,7 +2322,10 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
                 git.dirty_files += dirty;
                 git.untracked_files += untracked;
                 git.ahead_commits += ahead;
-                if !has_upstream && run_git_has_local_commits(&root, Duration::from_secs(3)) {
+                if !has_upstream
+                    && !taken
+                    && run_git_has_local_commits(&root, Duration::from_secs(3))
+                {
                     git.unpushed_no_upstream = true;
                 }
             }
@@ -4461,6 +4472,20 @@ mod tests {
                     ],
                 ),
                 (
+                    "odd-branch-name",
+                    "",
+                    &[
+                        "clone -q {r} o",
+                        "o: push -q origin HEAD:refs/heads/rel!",
+                        "clone -q --single-branch -b rel! {r} k",
+                    ],
+                ),
+                (
+                    "sub-left-out",
+                    "",
+                    &["clone -q -b host {r} k", "k: update-index --skip-worktree sub"],
+                ),
+                (
                     "no-push",
                     "",
                     &[clone, "k: remote set-url --push origin none"],
@@ -4570,6 +4595,29 @@ mod tests {
                     "encoded",
                     here,
                     &[clone, "k: remote set-url origin file:///{d}/a%20b"],
+                ),
+                (
+                    "word-is-folder",
+                    here,
+                    &[
+                        clone,
+                        "k: config remote.origin.pushurl nopush",
+                        "mkdir k/nopush",
+                    ],
+                ),
+                (
+                    "word-is-repo",
+                    here,
+                    &[
+                        clone,
+                        "k: config remote.origin.pushurl none",
+                        "mkdir k/none.git",
+                    ],
+                ),
+                (
+                    "fetch-reset",
+                    other,
+                    &[clone, "k: config --add remote.origin.fetch "],
                 ),
                 (
                     "no-address",
@@ -4954,6 +5002,7 @@ mod tests {
         for address in [
             "https://example.com/a/b.git",
             "http://user:word@example.com:8080/a",
+            "HTTPS://example.com/a",
             "ssh://git@example.com:22/a",
             "git@example.com:a/b.git",
             "work:a/b",
@@ -5020,8 +5069,10 @@ mod tests {
         }
         assert!(["DISABLED", "no_push", "none"]
             .into_iter()
-            .all(is_placeholder));
-        assert!(!["", "backup", "../none"].into_iter().any(is_placeholder));
+            .all(|a| is_placeholder(a, Path::new("."))));
+        assert!(!["", "backup", "../none"]
+            .into_iter()
+            .any(|a| is_placeholder(a, Path::new("."))));
     }
 
     #[test]
