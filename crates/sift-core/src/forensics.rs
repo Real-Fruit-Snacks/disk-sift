@@ -2756,7 +2756,12 @@ mod tests {
     /// A Rust project that is committed, pushed and clean, with `work/` and
     /// `target/` ignored. `base/remote.git` is its remote. `None` without Git.
     fn pushed_outer_repo(name: &str) -> Option<(PathBuf, PathBuf)> {
-        let base = std::env::temp_dir().join(format!("sift-{name}-{}", std::process::id()));
+        // The check reports full paths, and the temp folder can be a short one, such as
+        // `C:\Users\RUNNER~1\AppData\Local\Temp` on GitHub.
+        let temp = std::env::temp_dir();
+        let temp = resolve_final_dos_path(temp.to_str().unwrap(), false).unwrap();
+        let temp = PathBuf::from(normalize_target_path(&temp).unwrap());
+        let base = temp.join(format!("sift-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let has_git = Command::new("git")
