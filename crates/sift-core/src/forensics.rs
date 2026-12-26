@@ -1233,7 +1233,7 @@ fn ensure_repo_config_safe(
     timeout: Duration,
 ) -> Result<Vec<Remote>, (bool, String)> {
     check_git_config_scope(repo_root, &["--local"], timeout)?;
-    let (remotes, worktree_config) = read_remotes(repo_root, timeout)?;
+    let (remotes, worktree_config) = read_remotes(repo_root, &[], timeout)?;
     if worktree_config {
         check_git_config_scope(repo_root, &["--worktree"], timeout)?;
     }
@@ -1242,20 +1242,19 @@ fn ensure_repo_config_safe(
 
 /// A remote in a repository's own settings.
 struct Remote {
+    name: String,
     url: String,
 }
 
 /// Reads the remotes, and whether linked worktrees have settings of their own.
-fn read_remotes(dir: &Path, timeout: Duration) -> Result<(Vec<Remote>, bool), (bool, String)> {
-    let keys = r"^(remote\..*\.url|extensions\.worktreeconfig)$";
-    let args = [
-        "config",
-        "--local",
-        "--includes",
-        "-z",
-        "--get-regexp",
-        keys,
-    ];
+fn read_remotes(
+    dir: &Path,
+    git_options: &[&str],
+    timeout: Duration,
+) -> Result<(Vec<Remote>, bool), (bool, String)> {
+    let mut args = git_options.to_vec();
+    args.extend(["config", "--local", "--includes", "-z", "--get-regexp"]);
+    args.push(r"^(remote\..*\.url|extensions\.worktreeconfig)$");
     let out = run_git_raw(dir, &args, timeout)?;
     // It exits with code 1 when there are none.
     if out.stdout_truncated
@@ -1274,14 +1273,55 @@ fn read_remotes(dir: &Path, timeout: Duration) -> Result<(Vec<Remote>, bool), (b
     for entry in out.stdout.split('\0').filter(|entry| !entry.is_empty()) {
         // A key without a value is a switch that is on.
         let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
-        if key != "extensions.worktreeconfig" {
-            remotes.push(Remote { url: value.into() });
+        if let Some(name) = key
+            .strip_prefix("remote.")
+            .and_then(|key| key.strip_suffix(".url"))
+        {
+            remotes.push(Remote {
+                name: name.into(),
+                url: value.into(),
+            });
         } else {
             let value = value.to_ascii_lowercase();
             worktree_config |= !matches!(value.as_str(), "" | "false" | "no" | "off" | "0");
         }
     }
     Ok((remotes, worktree_config))
+}
+
+/// The folder or file on this PC that the remote of the repository in `base` names. `None`
+/// for an address on the network, and for a drive that can be unplugged.
+fn local_remote_path(base: &Path, url: &str) -> Option<PathBuf> {
+    let url = match url.strip_prefix("file://") {
+        Some(path) if path.contains('%') => return None,
+        Some(path) => path.trim_start_matches('/'),
+        None => url,
+    };
+    let has_drive = url.as_bytes().get(1) == Some(&b':');
+    if url.starts_with("//") || url.starts_with(r"\\") || (url.contains(':') && !has_drive) {
+        return None;
+    }
+    let path = base.join(url.replace('/', "\\"));
+    let kind = crate::drives::drive_kind_for_path(path.to_str()?);
+    (kind == Some(crate::drives::DriveKind::Fixed)).then_some(path)
+}
+
+/// True when the remote is a folder on this PC that is gone, or one that removing `target`
+/// takes as well. What was pushed there is not saved anywhere else then.
+fn is_lost_remote(target: &Path, base: &Path, remote: &Remote) -> bool {
+    let Some(path) = local_remote_path(base, &remote.url) else {
+        return false;
+    };
+    // Git also finds `library.git` under the name `library`.
+    let mut with_git = path.clone().into_os_string();
+    with_git.push(".git");
+    let found = [path, with_git.into()]
+        .into_iter()
+        .find(|path| path.is_file() || path.join("HEAD").exists() || path.join(".git").exists());
+    match (storage_key(target), found.as_deref().and_then(storage_key)) {
+        (Some(target), Some(remote)) => remote.starts_with(target),
+        _ => true,
+    }
 }
 
 /// Enumerates populated gitlink (`160000`) submodule worktrees directly from the
@@ -1474,8 +1514,8 @@ fn read_worktrees(repo: &Path, found: &mut StorageFindings) -> Vec<PathBuf> {
 ///
 /// A tag, a date or the list of commits where a shallow history ends proves nothing, because
 /// all of them can be made here. The log of checkouts does as long as the clone is its only
-/// entry: a clone checks out nothing but what the remote sent.
-fn cloned_tag(storage: &Path, remotes: &[Remote], timeout: Duration) -> Option<String> {
+/// entry: a clone checks out nothing but what the remote sent. `remotes` are those that count.
+fn cloned_tag(storage: &Path, remotes: &[&Remote], timeout: Duration) -> Option<String> {
     let head = fs::read_to_string(storage.join("HEAD")).ok()?;
     let head = head.trim();
     // On a branch, `HEAD` holds the branch's name.
@@ -1510,13 +1550,18 @@ fn clone_source<'a>(log: &'a str, head: &str) -> Option<&'a str> {
 /// True when a branch, stash or worktree holds commits that no remote-tracking
 /// branch has. Tags are left out, because fetched release tags often point at
 /// commits outside every branch. So is what `git maintenance` fetched ahead of time,
-/// and the commit that `cloned_tag` found.
+/// and the commit that `cloned_tag` found. The branches of `lost` remotes don't count.
 fn repo_has_local_only_commits(
     dir: &Path,
     git_options: &[&str],
     cloned: Option<&str>,
+    lost: &[&Remote],
     timeout: Duration,
 ) -> bool {
+    let lost: Vec<String> = lost
+        .iter()
+        .map(|remote| format!("--exclude={}/*", remote.name))
+        .collect();
     let mut args = git_options.to_vec();
     args.extend([
         "rev-list",
@@ -1525,8 +1570,9 @@ fn repo_has_local_only_commits(
         "--exclude=refs/prefetch/*",
         "--all",
         "--not",
-        "--remotes",
     ]);
+    args.extend(lost.iter().map(String::as_str));
+    args.push("--remotes");
     args.extend(cloned);
     match run_git_bounded(dir, &args, timeout) {
         Ok((out, _)) => !out.trim().is_empty(),
@@ -1697,6 +1743,8 @@ struct GitFindings {
     unpushed_no_upstream: bool,
     /// Another branch, a stash or a worktree has some.
     local_only_commits: bool,
+    /// A remote that kept them, if it is a folder that is gone or goes as well.
+    lost_remote: Option<String>,
     /// The history of a removed submodule that may have some.
     submodule_at_risk: Option<PathBuf>,
     /// A place in a repository's storage where histories can be that could not be read.
@@ -1743,6 +1791,11 @@ impl GitFindings {
                     .into(),
             );
         }
+        if let Some(url) = &self.lost_remote {
+            warnings.push(format!(
+                "Git repository's remote is a folder that is gone or would be removed as well: {url}"
+            ));
+        }
         if let Some(store) = &self.submodule_at_risk {
             warnings.push(format!(
                 "Git repository keeps the history of a submodule whose commits may not be on a remote: {}",
@@ -1772,20 +1825,32 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
     while let Some(root) = repo_roots.get(next).cloned() {
         next += 1;
         let config = ensure_repo_config_safe(&root, Duration::from_secs(2));
-        let remotes = config.as_deref().unwrap_or_default();
+        let (lost, kept): (Vec<&Remote>, Vec<&Remote>) = config
+            .iter()
+            .flatten()
+            .partition(|remote| is_lost_remote(target, &root, remote));
         let place = repo_storage(&root, Duration::from_secs(3));
         let cloned = place
             .as_ref()
             .ok()
-            .and_then(|storage| cloned_tag(storage, remotes, Duration::from_secs(3)));
+            .and_then(|storage| cloned_tag(storage, &kept, Duration::from_secs(3)));
         let cloned = cloned.as_deref();
         match &place {
             Ok(storage) => {
                 let new = storage_key(storage).is_none_or(|key| checked.insert(key));
                 if removal_takes_storage(target, storage) {
                     // Each checkout has its own refs, so ask for every one of them.
-                    if repo_has_local_only_commits(&root, &[], cloned, Duration::from_secs(5)) {
+                    if repo_has_local_only_commits(
+                        &root,
+                        &[],
+                        cloned,
+                        &lost,
+                        Duration::from_secs(5),
+                    ) {
                         git.local_only_commits = true;
+                        if let Some(remote) = lost.first() {
+                            git.lost_remote.get_or_insert_with(|| remote.url.clone());
+                        }
                     }
                     if new {
                         let found = search_storage(storage);
@@ -1822,7 +1887,7 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
             git.first_at_risk = Some(root);
         }
     }
-    check_removed_submodules(&submodules, checked, &mut git);
+    check_removed_submodules(target, &submodules, checked, &mut git);
     git
 }
 
@@ -1867,6 +1932,7 @@ fn add_submodules(repo_roots: &mut Vec<PathBuf>, git: &mut GitFindings) {
 /// `submodules` holds the repositories and the histories in their storage, `checked` the
 /// histories that were looked at already.
 fn check_removed_submodules(
+    target: &Path,
     submodules: &[(PathBuf, PathBuf)],
     mut checked: HashSet<PathBuf>,
     git: &mut GitFindings,
@@ -1880,9 +1946,27 @@ fn check_removed_submodules(
             git.incomplete = true;
             return;
         }
-        if repo_has_local_only_commits(store, IN_SUBMODULE_STORE, None, Duration::from_secs(5)) {
+        let remotes = read_remotes(store, IN_SUBMODULE_STORE, Duration::from_secs(2));
+        let lost: Vec<&Remote> = remotes
+            .iter()
+            .flat_map(|(remotes, _)| remotes)
+            .filter(|remote| is_lost_remote(target, store, remote))
+            .collect();
+        if remotes.is_err()
+            || repo_has_local_only_commits(
+                store,
+                IN_SUBMODULE_STORE,
+                None,
+                &lost,
+                Duration::from_secs(5),
+            )
+        {
             git.first_at_risk.get_or_insert_with(|| root.clone());
             git.submodule_at_risk = Some(store.clone());
+            git.lost_remote = git
+                .lost_remote
+                .take()
+                .or(lost.first().map(|remote| remote.url.clone()));
             return;
         }
     }
@@ -3610,6 +3694,11 @@ mod tests {
             fixture_git(&repo, &["checkout", "-q", "FETCH_HEAD"]);
             blocked(&repo);
         }
+        // Cloned at the tag, from a copy that was deleted since.
+        fixture_git(&base, &["clone", "-q", "--branch=wip", &old_url, "d"]);
+        is_clear(&base.join("d"));
+        fs::rename(&old, base.join("moved")).unwrap();
+        is_blocked(&base.join("d"), "gone or would be removed as well");
 
         // Made in a linked worktree that is gone, so this checkout's log never saw it.
         let repo = clone("e");
@@ -3660,6 +3749,76 @@ mod tests {
             String::new(),
         ] {
             assert_eq!(clone_source(&log, head), None, "{log:?}");
+        }
+    }
+
+    #[test]
+    fn a_remote_that_is_gone_or_goes_too_keeps_nothing() {
+        let Some((base, _)) = pushed_outer_repo("lost-remote") else {
+            return;
+        };
+        let lost = "gone or would be removed as well";
+        let repo = pushed_clone(&base, &base.join("p").join("k"), "k");
+        is_clear(&repo);
+        // Two clones that have each other's commits, and nobody else has them.
+        fixture_git(&repo, &["clone", "-q", ".", "../j"]);
+        let other = base.join("p").join("j");
+        commit(&repo, "only in these two");
+        fixture_git(&other, &["pull", "-q"]);
+        fixture_git(&repo, &["remote", "add", "j", "../j"]);
+        fixture_git(&repo, &["fetch", "-q", "j"]);
+        fixture_git(&repo, &["branch", "-q", "-u", "j/k"]);
+        is_clear(&repo);
+        is_blocked(&base.join("p"), lost);
+
+        // The folder a clone came from was deleted. Git finds it with and without `.git`.
+        let remote = base.join("remote.git");
+        let short = base.join("remote");
+        for address in [remote.to_str().unwrap(), short.to_str().unwrap()] {
+            fixture_git(
+                &base,
+                &["clone", "-q", "--single-branch", "--branch=k", address, "c"],
+            );
+            let clone = base.join("c");
+            is_clear(&clone);
+            fs::rename(&remote, base.join("moved")).unwrap();
+            is_blocked(&clone, lost);
+            // A second remote that has everything is enough.
+            let url = "https://example.com/r.git";
+            fixture_git(&clone, &["remote", "add", "web", url]);
+            fixture_git(&clone, &["update-ref", "refs/remotes/web/k", "HEAD"]);
+            is_clear(&clone);
+            fs::rename(base.join("moved"), &remote).unwrap();
+            fs::remove_dir_all(&clone).unwrap();
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tells_folders_on_this_pc_from_other_remotes() {
+        let base = std::env::temp_dir();
+        let drive = &base.to_str().unwrap()[..2];
+        let local = |url: &str| local_remote_path(&base, url);
+        let expected = PathBuf::from(format!(r"{drive}\a\b"));
+        for url in [
+            format!("{drive}/a/b"),
+            format!(r"{drive}\a\b"),
+            format!("file:///{drive}/a/b"),
+            "/a/b".into(),
+        ] {
+            assert_eq!(local(&url), Some(expected.clone()), "{url}");
+        }
+        assert_eq!(local("../b"), Some(base.join(r"..\b")));
+        for url in [
+            "https://example.com/a/b",
+            "git@example.com:a/b.git",
+            "ssh://example.com/a",
+            "//server/share/a",
+            r"\\server\share\a",
+            "ext::sh -c x",
+        ] {
+            assert_eq!(local(url), None, "{url}");
         }
     }
 
