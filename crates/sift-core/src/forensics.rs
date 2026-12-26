@@ -1477,6 +1477,8 @@ fn is_unfinished(dir: &Path) -> bool {
 struct StorageFindings {
     /// The history of the submodules it has or had, at any depth.
     submodules: Vec<PathBuf>,
+    /// The linked worktrees that still exist.
+    checkouts: Vec<PathBuf>,
     /// The state of a linked worktree that has work of its own.
     unfinished: Option<PathBuf>,
     /// A place where submodules or linked worktrees belong that is a link, is damaged or could
@@ -1566,6 +1568,13 @@ fn read_worktrees(repo: &Path, found: &mut StorageFindings) -> Vec<PathBuf> {
         });
         if own_refs || is_unfinished(state) {
             found.unfinished.get_or_insert_with(|| state.clone());
+        }
+        // It names the worktree's `.git` file.
+        if let Ok(link) = fs::read_to_string(state.join("gitdir")) {
+            let link = state.join(link.trim_end().replace('/', "\\"));
+            if let Some(checkout) = link.parent().filter(|_| !is_missing(&link)) {
+                found.checkouts.push(checkout.to_path_buf());
+            }
         }
     }
     states
@@ -1905,10 +1914,11 @@ impl GitFindings {
     }
 }
 
-/// Asks Git about each of `repo_roots`, and about their submodules, which it adds to them.
+/// Asks Git about each of `repo_roots`, and about their submodules and those linked worktrees
+/// in `target` that the search did not come across, which it adds to them.
 fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
     let mut git = GitFindings::default();
-    add_submodules(repo_roots, &mut git);
+    add_submodules(repo_roots, 0, &mut git);
     let mut checked: HashSet<PathBuf> = HashSet::new();
     let mut submodules: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut next = 0;
@@ -1954,6 +1964,7 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
                         git.unreadable_storage = git.unreadable_storage.take().or(found.unreadable);
                         git.unfinished = git.unfinished.take().or(found.unfinished);
                         submodules.extend(found.submodules.into_iter().map(|s| (root.clone(), s)));
+                        add_checkouts(target, repo_roots, found.checkouts, &mut git);
                     }
                 }
             }
@@ -1985,16 +1996,44 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
     git
 }
 
-/// Expands populated gitlink submodules in BFS order (bounded to 16
+/// Adds the `checkouts` in `target` that are not in `repo_roots` yet. Some tools keep linked
+/// worktrees inside `.git`, where the search for repositories does not look.
+fn add_checkouts(
+    target: &Path,
+    repo_roots: &mut Vec<PathBuf>,
+    checkouts: Vec<PathBuf>,
+    git: &mut GitFindings,
+) {
+    if checkouts.is_empty() {
+        return;
+    }
+    let Some(target) = storage_key(target) else {
+        git.incomplete = true;
+        return;
+    };
+    let known: HashSet<PathBuf> = repo_roots.iter().filter_map(|r| storage_key(r)).collect();
+    let from = repo_roots.len();
+    for checkout in checkouts {
+        match storage_key(&checkout) {
+            Some(key) if !key.starts_with(&target) || known.contains(&key) => {}
+            Some(_) if repo_roots.len() < 16 => repo_roots.push(checkout),
+            _ => git.incomplete = true,
+        }
+    }
+    add_submodules(repo_roots, from, git);
+}
+
+/// Expands populated gitlink submodules of `repo_roots[from..]` in BFS order (bounded to 16
 /// total repos and depth 3) so each submodule is vetted in its own worktree via
 /// `ensure_repo_config_safe` rather than letting parent `git status` recurse. Also notes what
 /// the index says about work that `git status` leaves out.
-fn add_submodules(repo_roots: &mut Vec<PathBuf>, git: &mut GitFindings) {
+fn add_submodules(repo_roots: &mut Vec<PathBuf>, from: usize, git: &mut GitFindings) {
     let mut seen_roots: HashSet<String> = repo_roots
         .iter()
         .map(|r| r.to_string_lossy().to_lowercase())
         .collect();
-    let mut queue: Vec<(PathBuf, usize)> = repo_roots.iter().cloned().map(|r| (r, 0)).collect();
+    let mut queue: Vec<(PathBuf, usize)> =
+        repo_roots[from..].iter().cloned().map(|r| (r, 0)).collect();
     let mut idx = 0usize;
     while idx < queue.len() {
         let (cur_root, depth) = queue[idx].clone();
@@ -4042,6 +4081,24 @@ mod tests {
         ] {
             assert_eq!(local(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn a_worktree_inside_the_git_folder_is_checked() {
+        let Some((base, _)) = pushed_outer_repo("wt-in-git") else {
+            return;
+        };
+        let repo = pushed_clone(&base, &base.join("k"), "k");
+        let add = ["worktree", "add", "-q", "--detach", ".git/wt/a"];
+        fixture_git(&repo, &add);
+        is_clear(&repo);
+        let linked = repo.join(".git").join("wt").join("a");
+        fs::write(linked.join("tracked.txt"), "changed\n").unwrap();
+        for path in [&repo, &repo.join(".git")] {
+            assert_eq!(repo_safety(path).dirty_files, 1, "{}", path.display());
+            is_blocked(path, "1 modified");
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
