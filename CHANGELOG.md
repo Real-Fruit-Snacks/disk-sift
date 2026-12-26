@@ -2,6 +2,13 @@
 
 Disk Sift releases use `vX.Y.Z` tags.
 
+## Unreleased
+
+- Keep a project from being called safe to delete when commits are left only in a removed submodule.
+- Stop holding back a build folder because a dependency in it is checked out at a release tag.
+- Count files that Windows or Disk Sift compressed in duplicates and savings estimates again after a scan as administrator. The scan took them for links.
+- Building the core and the CLI from source needs Rust 1.88. The desktop app needs 1.92 as before.
+
 ## 0.5.2
 
 - Check every Git repository inside a folder before removing it, even when another repository encloses it. Unpushed branches, stashes, worktrees, submodules, bare repositories and projects that no repository tracks are now protected too.
