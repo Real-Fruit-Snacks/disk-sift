@@ -969,6 +969,8 @@ enum Area {
     Submodules,
     /// The folder with its objects.
     Objects,
+    /// The folder of Git LFS, which keeps its objects the same way.
+    Lfs,
 }
 
 /// Finds the Git repositories at or below `dir`, including those inside build
@@ -1062,6 +1064,8 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
                 Area::Files => Area::Files,
                 _ if git_dir && name.eq_ignore_ascii_case("modules") => Area::Submodules,
                 _ if git_dir && name.eq_ignore_ascii_case("objects") => Area::Objects,
+                _ if git_dir && name.eq_ignore_ascii_case("lfs") => Area::Lfs,
+                Area::Lfs if name.eq_ignore_ascii_case("objects") => Area::Objects,
                 Area::Submodules if !git_dir => Area::Submodules,
                 _ => Area::GitFolder,
             };
@@ -1070,7 +1074,7 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
         // `HEAD`, `objects` and `refs` together are a bare repository, a `.git` folder or the
         // history of a submodule.
         let bare = match area {
-            Area::Files | Area::Objects => true,
+            Area::Files | Area::Objects | Area::Lfs => true,
             Area::GitFolder => !is_dot_git(&cur),
             Area::Submodules => false,
         };
@@ -5125,6 +5129,30 @@ mod tests {
         fixture_git(&repo, &["replace", "HEAD^{tree}", &staged]);
         assert_eq!(fixture_git(&repo, &["status", "--porcelain"]), "");
         is_blocked(&repo, "1 modified");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_objects_of_git_lfs_are_not_searched() {
+        let base = std::env::temp_dir().join(format!("sift-lfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let git_dir = base.join(".git");
+        for repo in [git_dir.clone(), git_dir.join("modules").join("m")] {
+            for name in ["objects", "refs", r"lfs\objects\ab\cd\.git"] {
+                fs::create_dir_all(repo.join(name)).unwrap();
+            }
+            fs::write(repo.join("HEAD"), "").unwrap();
+        }
+        let expected = |found: &[PathBuf]| {
+            let (repos, incomplete) = find_git_roots_below(&base, false);
+            assert!(!incomplete && repos == found, "{repos:?}");
+        };
+        expected(std::slice::from_ref(&base));
+        // Nothing but its own folders is left out.
+        let other = git_dir.join(r"lfs\objects\work");
+        fs::create_dir_all(other.join(".git")).unwrap();
+        expected(&[base.clone(), other]);
 
         let _ = fs::remove_dir_all(&base);
     }
