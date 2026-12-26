@@ -10,7 +10,9 @@ appearance(themeButton, name => {
 const loadLightSky = () => { $('.sky .only-light').loading = 'eager'; };
 themeButton.addEventListener('pointerenter', loadLightSky, { once: true });
 themeButton.addEventListener('focus', loadLightSky, { once: true });
-window.addEventListener('storage', loadLightSky, { once: true });
+window.addEventListener('storage', e => {
+  if (['rfs-theme', 'color-scheme'].includes(e.key) && e.newValue === 'light') loadLightSky();
+});
 
 function group(attribute, select) {
   const buttons = Array.from(document.querySelectorAll(`[data-${attribute}]`));
