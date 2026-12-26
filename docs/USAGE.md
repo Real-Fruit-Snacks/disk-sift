@@ -34,11 +34,12 @@ The optional MCP connection lets a compatible client read scan results and propo
 
 **Cleanup exclusions** limit the proposals an assistant can make. Add protected paths and extensions, set a minimum age or keep folders with unsaved Git changes off limits. A pending plan opens with no items selected. Pick the changes to review, select **Review selected**, then check the actions and paths. Choose **Cancel** to keep everything unchanged or **Apply changes** to proceed.
 
-The Git check looks for changed and untracked files, including those Git was told not to report, an unfinished rebase or merge, commits and stashes that are on no remote, including those of a submodule you removed, and projects that no repository tracks. A remote that is a folder on this PC counts only while it exists outside the folder you remove. When it blocks a folder, the message gives the reason and the repository to look at. It can't see everything. Check for these yourself before you remove a folder:
+The Git check looks for changed and untracked files, including those Git was told not to report, an unfinished rebase or merge, commits and stashes that are on no remote, including those of a submodule you removed, and projects that no repository tracks. A commit counts as saved when a remote on another machine has it, as of the last fetch or push. A remote that is a folder, a mapped drive or an address on this PC doesn't count, and neither do branches from `git svn`. A share such as `\\server\share` does. When it blocks a folder, the message gives the reason and the repository to look at. It can't see everything. Check for these yourself before you remove a folder:
 
 - Files that Git ignores, such as `.env`, data or a work folder with projects further down.
 - Commits that only a tag or the reflog still holds.
 - Repositories and worktrees elsewhere that use this one, such as a clone made with `git clone --shared`.
+- Loose files that somebody keeps inside a `.git` folder, such as a worktree there whose own `.git` file is gone, and changes that are only staged in a worktree elsewhere.
 
 When you approve both emptying the Recycle Bin and moving files to it, the review lists the bin first. Disk Sift empties it on all drives before recycling the selected files. This applies to both Suggestions and staged plans. Leave the bin unchecked to keep its existing contents.
 

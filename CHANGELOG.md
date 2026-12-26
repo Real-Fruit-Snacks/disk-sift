@@ -5,9 +5,9 @@ Disk Sift releases use `vX.Y.Z` tags.
 ## Unreleased
 
 - Keep a project from being called safe to delete when commits are left only in a removed submodule.
-- Find more work that `git status` doesn't show, and hold the folder back for it: files in the place of a submodule that isn't checked out, files marked `skip-worktree` or `assume-unchanged`, an unfinished rebase or merge, worktrees inside `.git`, files below very long paths and folders inside a bare repository.
-- Don't count commits as saved when their remote is a folder on this PC that is gone or would be removed as well.
-- Stop holding back a build folder because of a dependency in it that was cloned at a release tag with `git clone --branch <tag>`. A tag that was checked out later is still held back when no branch on the remote has it.
+- Find more work that `git status` doesn't show, and hold the folder back for it: files in the place of a submodule that isn't checked out, files and submodules marked `skip-worktree` or `assume-unchanged`, an unfinished rebase or merge, worktrees inside `.git`, files below very long paths and folders inside a bare repository.
+- Count commits as saved only when a remote on another machine has them. A remote that is a folder, a mapped drive or an address on this PC no longer counts, and the message names it. A share such as `\\server\share` still does.
+- Stop holding back a clone, or a submodule, because it is at a release tag that no branch on the remote has. The tag counts while Git still has it as the clone wrote it. After `git gc`, a fetch of new tags or a tag of your own, such a clone is held back again.
 - Count files that Windows or Disk Sift compressed in duplicates and savings estimates again after a scan as administrator. The scan took them for links.
 - Building the core and the CLI from source needs Rust 1.88. The desktop app needs 1.92 as before.
 

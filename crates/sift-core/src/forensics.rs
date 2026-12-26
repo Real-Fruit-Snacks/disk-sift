@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::os::windows::process::CommandExt;
@@ -911,6 +912,11 @@ fn is_rebuildable_dir_name(name: &str) -> bool {
     )
 }
 
+fn is_dot_git(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+}
+
 fn find_git_root_upward(start: &Path) -> Option<PathBuf> {
     let mut cur = if start.is_file() {
         start.parent()?.to_path_buf()
@@ -926,10 +932,7 @@ fn find_git_root_upward(start: &Path) -> Option<PathBuf> {
         }
         // A bare repository has no `.git`. A `.git` folder looks the same, but it belongs to
         // the folder around it.
-        let is_dot_git = cur
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case(".git"));
-        if !is_dot_git
+        if !is_dot_git(&cur)
             && ["HEAD", "objects", "refs"]
                 .iter()
                 .all(|name| !is_missing(&cur.join(name)))
@@ -953,16 +956,28 @@ struct SearchBudget {
 /// slow answer into a wrong one there. They multiply the time limits by this.
 const PATIENCE: u32 = if cfg!(test) { 20 } else { 1 };
 
+/// How many repositories one check looks at.
+const MAX_REPOS: usize = if cfg!(test) { 6 } else { 16 };
+
+/// What kind of folder the search for repositories is in.
+#[derive(Clone, Copy, PartialEq)]
+enum Area {
+    Files,
+    /// A repository's `.git` folder. Some tools keep linked worktrees in there.
+    GitFolder,
+    /// The histories of its submodules, which `search_storage` looks for.
+    Submodules,
+}
+
 /// Finds the Git repositories at or below `dir`, including those inside build
-/// folders and other repositories. Links are not followed. The flag is true when
-/// part of the tree went unread, so an empty list proves nothing.
+/// folders, other repositories and their `.git` folders. Links are not followed. The flag is
+/// true when part of the tree went unread, so an empty list proves nothing.
 ///
 /// The top levels of an ordinary folder have a small budget. Dependency trees,
 /// deeper levels and folders inside a repository (`large`) are routinely much
 /// bigger, so they have their own.
 fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
     const TOP_LEVELS: usize = 4;
-    const MAX_REPOS: usize = 16;
     const MAX_TIME: Duration = Duration::from_secs(15);
     let mut small_budget = SearchBudget {
         dirs: 2048,
@@ -975,9 +990,14 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
     let deadline = Instant::now() + MAX_TIME * PATIENCE;
     let mut found = Vec::new();
     let mut incomplete = false;
-    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(dir.to_path_buf(), 0, large)];
+    let area = if is_dot_git(dir) {
+        Area::GitFolder
+    } else {
+        Area::Files
+    };
+    let mut stack = vec![(dir.to_path_buf(), 0, large, area)];
 
-    while let Some((cur, depth, large)) = stack.pop() {
+    while let Some((cur, depth, large, area)) = stack.pop() {
         if Instant::now() >= deadline {
             return (found, true);
         }
@@ -991,6 +1011,7 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
             &mut small_budget
         };
         let (mut dot_git, mut head, mut objects, mut refs) = (false, false, false, false);
+        let mut below = Vec::new();
         for entry in entries {
             if budget.entries == 0 {
                 return (found, true);
@@ -1006,6 +1027,9 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
             };
             if name.eq_ignore_ascii_case(".git") {
                 dot_git = true;
+                if meta.is_dir() && !is_link_or_junction(&meta) {
+                    stack.push((cur.join(name), depth + 1, true, Area::GitFolder));
+                }
                 continue;
             }
             head |= name.eq_ignore_ascii_case("HEAD");
@@ -1021,10 +1045,28 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
             let large = large
                 || depth + 1 >= TOP_LEVELS
                 || name.to_str().is_some_and(is_rebuildable_dir_name);
-            stack.push((cur.join(name), depth + 1, large));
+            let area = match area {
+                Area::GitFolder if name.eq_ignore_ascii_case("modules") => Area::Submodules,
+                _ => area,
+            };
+            // Nobody works among the objects, and there are many folders.
+            if area == Area::Files || !name.eq_ignore_ascii_case("objects") {
+                below.push((cur.join(name), depth + 1, large, area));
+            }
         }
-        // `HEAD`, `objects` and `refs` together are a bare repository.
-        if dot_git || (head && objects && refs) {
+        // The files of a checkout are ordinary files again, wherever it is.
+        stack.extend(below.into_iter().map(|(path, depth, large, area)| {
+            let area = if dot_git { Area::Files } else { area };
+            (path, depth, large, area)
+        }));
+        // `HEAD`, `objects` and `refs` together are a bare repository, a `.git` folder or the
+        // history of a submodule.
+        let bare = match area {
+            Area::Files => true,
+            Area::GitFolder => !is_dot_git(&cur),
+            Area::Submodules => false,
+        };
+        if dot_git || (bare && head && objects && refs) {
             found.push(cur);
             if found.len() >= MAX_REPOS {
                 return (found, true);
@@ -1257,40 +1299,52 @@ fn check_git_config_scope(
 /// (including via `[include]` / `[includeIf]`). (`core.fsmonitor` is neutralized
 /// unconditionally via `-c core.fsmonitor=false` on every `git` command.)
 ///
-/// Returns the repository's remotes, which are read along the way.
+/// Returns what the settings say about remotes, which is read along the way.
 fn ensure_repo_config_safe(
     repo_root: &Path,
     timeout: Duration,
-) -> Result<Vec<Remote>, (bool, String)> {
+) -> Result<RemoteSettings, (bool, String)> {
     check_git_config_scope(repo_root, &["--local"], timeout)?;
-    let (remotes, worktree_config) = read_remotes(repo_root, &[], timeout)?;
-    if worktree_config {
+    let settings = read_remote_settings(repo_root, &[], timeout)?;
+    if settings.worktree_config {
         check_git_config_scope(repo_root, &["--worktree"], timeout)?;
     }
-    Ok(remotes)
+    Ok(settings)
 }
 
-/// A remote in a repository's own settings.
+/// A remote as Git's settings describe it.
+#[derive(Default)]
 struct Remote {
     name: String,
-    url: String,
+    /// Where Git fetches from and pushes to.
+    addresses: Vec<String>,
+    /// The refs that a fetch from there or a push to there writes. A `*` stands for any name.
+    targets: Vec<String>,
+    /// Git leaves the transfer to another program.
+    has_helper: bool,
 }
 
-/// Reads the remotes, and whether linked worktrees have settings of their own.
-fn read_remotes(
+/// What Git's settings say about remotes, wherever they are kept.
+#[derive(Default)]
+struct RemoteSettings {
+    remotes: Vec<Remote>,
+    /// `url.<base>.insteadOf` and `url.<base>.pushInsteadOf`: the start of an address, what
+    /// Git puts in its place, and whether it does that for pushes only.
+    rewrites: Vec<(String, String, bool)>,
+    /// Linked worktrees have settings of their own.
+    worktree_config: bool,
+}
+
+fn read_remote_settings(
     dir: &Path,
     git_options: &[&str],
     timeout: Duration,
-) -> Result<(Vec<Remote>, bool), (bool, String)> {
-    let mut args = git_options.to_vec();
-    args.extend(["config", "--local", "--includes", "-z", "--get-regexp"]);
-    args.push(r"^(remote\..*\.url|extensions\.worktreeconfig)$");
-    let out = run_git_raw(dir, &args, timeout)?;
+) -> Result<RemoteSettings, (bool, String)> {
+    let keys = r"^(remote\..*\.(url|pushurl|fetch|vcs)|url\..*\.(insteadof|pushinsteadof)|extensions\.worktreeconfig)$";
+    let args = ["config", "-z", "--get-regexp", keys];
+    let out = run_git_raw(dir, &[git_options, &args].concat(), timeout)?;
     // It exits with code 1 when there are none.
-    if out.stdout_truncated
-        || !(out.success || out.status_code == Some(1))
-        || !out.stderr.is_empty()
-    {
+    if out.stdout_truncated || !(out.success || out.status_code == Some(1)) {
         let status = out.status_code;
         let err = format!(
             "could not read the repository's remotes (exit {status:?}) {}",
@@ -1298,60 +1352,227 @@ fn read_remotes(
         );
         return Err((true, err.trim_end().into()));
     }
-    let mut remotes = Vec::new();
-    let mut worktree_config = false;
-    for entry in out.stdout.split('\0').filter(|entry| !entry.is_empty()) {
+    Ok(parse_remote_settings(&out.stdout))
+}
+
+/// Reads `git config -z`: each key ends in a line feed and each value in a zero byte.
+fn parse_remote_settings(text: &str) -> RemoteSettings {
+    let mut settings = RemoteSettings::default();
+    for entry in text.split('\0').filter(|entry| !entry.is_empty()) {
         // A key without a value is a switch that is on.
         let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
-        if let Some(name) = key
-            .strip_prefix("remote.")
-            .and_then(|key| key.strip_suffix(".url"))
-        {
-            remotes.push(Remote {
-                name: name.into(),
-                url: value.into(),
+        let Some((section, key)) = key.rsplit_once('.') else {
+            continue;
+        };
+        if let Some(base) = section.strip_prefix("url.") {
+            let push_only = key == "pushinsteadof";
+            settings
+                .rewrites
+                .push((value.into(), base.into(), push_only));
+        } else if let Some(name) = section.strip_prefix("remote.") {
+            let known = settings.remotes.iter().position(|r| r.name == name);
+            let index = known.unwrap_or_else(|| {
+                settings.remotes.push(Remote {
+                    name: name.into(),
+                    ..Default::default()
+                });
+                settings.remotes.len() - 1
             });
+            let remote = &mut settings.remotes[index];
+            match key {
+                "vcs" => remote.has_helper = true,
+                "fetch" => remote.targets.extend(fetch_target(value)),
+                // People keep themselves from pushing with a word such as `DISABLED`.
+                "pushurl" if is_no_address(value) => {}
+                _ => remote.addresses.push(value.into()),
+            }
         } else {
             let value = value.to_ascii_lowercase();
-            worktree_config |= !matches!(value.as_str(), "" | "false" | "no" | "off" | "0");
+            settings.worktree_config |=
+                !matches!(value.as_str(), "" | "false" | "no" | "off" | "0");
         }
     }
-    Ok((remotes, worktree_config))
+    settings
 }
 
-/// The folder or file on this PC that the remote of the repository in `base` names. `None`
-/// for an address on the network, and for a drive that can be unplugged.
-fn local_remote_path(base: &Path, url: &str) -> Option<PathBuf> {
-    let url = match url.strip_prefix("file://") {
-        Some(path) if path.contains('%') => return None,
-        Some(path) => path.trim_start_matches('/'),
-        None => url,
-    };
-    let has_drive = url.as_bytes().get(1) == Some(&b':');
-    if url.starts_with("//") || url.starts_with(r"\\") || (url.contains(':') && !has_drive) {
-        return None;
+/// True for a word that says not to push, and that can't be an address or a path.
+fn is_no_address(value: &str) -> bool {
+    let word = value.to_ascii_lowercase();
+    !word.contains(['/', '\\', ':', '.']) && (word.contains("disable") || word.contains("push"))
+}
+
+/// The refs that a line such as `+refs/heads/*:refs/remotes/origin/*` writes.
+fn fetch_target(line: &str) -> Option<String> {
+    let (_, target) = line.split_once(':')?;
+    match target {
+        "" => None,
+        _ if target.starts_with("refs/") => Some(target.into()),
+        _ => Some(format!("refs/{target}")),
     }
-    let path = base.join(url.replace('/', "\\"));
-    let kind = crate::drives::drive_kind_for_path(path.to_str()?);
-    (kind == Some(crate::drives::DriveKind::Fixed)).then_some(path)
 }
 
-/// True when the remote is a folder on this PC that is gone, or one that removing `target`
-/// takes as well. What was pushed there is not saved anywhere else then.
-fn is_lost_remote(target: &Path, base: &Path, remote: &Remote) -> bool {
-    let Some(path) = local_remote_path(base, &remote.url) else {
+/// True when a Git address names another machine. A share such as `//server/folder` does, and a
+/// drive letter doesn't, because it can stand for any folder.
+fn is_on_another_machine(address: &str) -> bool {
+    // A share can be written `file://server/folder` and `file:////server/folder` as well.
+    let path = address.replace('\\', "/");
+    let share = match path.strip_prefix("file://") {
+        Some(rest) if rest.starts_with("//") => rest.strip_prefix("//"),
+        Some(rest) => Some(rest),
+        None => path.strip_prefix("//"),
+    };
+    let host = match address.split_once("://") {
+        _ if share.is_some() => share.and_then(|s| s.split('/').next()).unwrap_or(""),
+        Some((scheme, rest)) => {
+            let known = [
+                "https", "http", "ssh", "git", "git+ssh", "ssh+git", "ftps", "ftp",
+            ];
+            if !known.contains(&scheme) {
+                return false;
+            }
+            let host = rest.split('/').next().unwrap_or("");
+            let host = host.rsplit('@').next().unwrap_or("");
+            if let Some(v6) = host.strip_prefix('[') {
+                let v6 = v6.split(']').next().unwrap_or("");
+                return v6.parse::<Ipv6Addr>().is_ok_and(|ip| {
+                    let v4 = ip.to_ipv4_mapped();
+                    let v4_here = v4.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified());
+                    !(ip.is_loopback() || ip.is_unspecified() || v4_here)
+                });
+            }
+            host.split(':').next().unwrap_or("")
+        }
+        // `git@example.com:project.git`. `ext::` starts a program, and one letter is a drive.
+        None => match address.split_once(':') {
+            Some((host, path)) if host.len() > 1 && !path.starts_with(':') => {
+                host.rsplit('@').next().unwrap_or("")
+            }
+            _ => return false,
+        },
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let mut labels = host.split('.');
+    let (first, last) = (
+        labels.next().unwrap_or(""),
+        host.rsplit('.').next().unwrap_or(""),
+    );
+    let is_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if first.is_empty() || !host.chars().all(is_name) {
         return false;
-    };
-    // Git also finds `library.git` under the name `library`.
-    let mut with_git = path.clone().into_os_string();
-    with_git.push(".git");
-    let found = [path, with_git.into()]
-        .into_iter()
-        .find(|path| path.is_file() || path.join("HEAD").exists() || path.join(".git").exists());
-    match (storage_key(target), found.as_deref().and_then(storage_key)) {
-        (Some(target), Some(remote)) => remote.starts_with(target),
-        _ => true,
     }
+    // Programs also take `127.1` or `0x7f000001` for a number.
+    if last.starts_with(|c: char| c.is_ascii_digit()) {
+        return host
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified());
+    }
+    let this_pc = std::env::var("COMPUTERNAME").unwrap_or_default();
+    // Windows writes an IPv6 address in a share's name as `0--1.ipv6-literal.net`.
+    first != "localhost"
+        && last != "localhost"
+        && !first.eq_ignore_ascii_case(&this_pc)
+        && !host.ends_with(".ipv6-literal.net")
+}
+
+/// Which refs prove that their commits are saved.
+#[derive(Default)]
+struct SavedRefs {
+    /// Patterns for the refs that only remotes on other machines write.
+    patterns: Vec<String>,
+    /// The addresses of those remotes.
+    addresses: Vec<String>,
+    /// Why another remote doesn't count.
+    not_counted: Option<String>,
+}
+
+/// Says which refs count as saved. Everything that isn't known to come from another machine
+/// doesn't: a folder, an address Git replaces with one, a ref that no remote writes, and a
+/// place that such a remote writes to as well.
+fn saved_refs(settings: &RemoteSettings) -> SavedRefs {
+    let mut saved = SavedRefs::default();
+    // Windows takes `Origin` and `origin` for the same folder.
+    let place = |target: &String| target.split('*').next().unwrap_or("").to_lowercase();
+    let mut doubtful = Vec::new();
+    let mut counted = Vec::new();
+    for remote in &settings.remotes {
+        match why_not_counted(remote, &settings.rewrites) {
+            Some(why) => {
+                saved.not_counted.get_or_insert(why);
+                doubtful.extend(remote.targets.iter().map(place));
+            }
+            None => counted.push(remote),
+        }
+    }
+    for remote in counted {
+        saved.addresses.extend(remote.addresses.iter().cloned());
+        for target in &remote.targets {
+            let here = place(target);
+            let shared = doubtful
+                .iter()
+                .any(|other| here.starts_with(other) || other.starts_with(&here));
+            // A branch that a fetch overwrites is a branch for work too.
+            if shared || !target.starts_with("refs/remotes/") {
+                if !target.starts_with("refs/tags/") {
+                    saved.not_counted.get_or_insert_with(|| {
+                        let name = &remote.name;
+                        format!("Remote {name} doesn't count as a copy, because not only it writes to {target}")
+                    });
+                }
+                continue;
+            }
+            // Git adds `/*` to a pattern without special characters. `mai[n]` is just `main`.
+            let mut pattern = target.clone();
+            if !pattern.contains('*') {
+                let end = pattern.pop().unwrap_or_default();
+                pattern.push_str(&format!("[{end}]"));
+            }
+            // `git maintenance` keeps what it fetches ahead of time under another name.
+            let ahead = pattern.replacen("refs/", "refs/prefetch/", 1);
+            saved.patterns.extend([ahead, pattern]);
+        }
+    }
+    saved
+}
+
+/// Why what was pushed to `remote` may be on this PC only, or `None` when it is on another
+/// machine.
+fn why_not_counted(remote: &Remote, rewrites: &[(String, String, bool)]) -> Option<String> {
+    let name = &remote.name;
+    if remote.has_helper || remote.addresses.is_empty() {
+        return Some(format!(
+            "Remote {name} doesn't count as a copy, because its address is unknown"
+        ));
+    }
+    for address in &remote.addresses {
+        let replaced = |for_push: bool| {
+            rewrites
+                .iter()
+                .filter(move |(start, _, push_only)| {
+                    *push_only == for_push && address.starts_with(start.as_str())
+                })
+                .map(|(start, base, _)| format!("{base}{}", &address[start.len()..]))
+        };
+        let mut used: Vec<String> = replaced(false).collect();
+        if used.is_empty() {
+            used.push(address.clone());
+        }
+        used.extend(replaced(true));
+        if let Some(here) = used.iter().find(|address| !is_on_another_machine(address)) {
+            // It can have a password in it.
+            let shown = match here.split_once("://") {
+                Some((scheme, rest)) => {
+                    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+                    let host = host.rsplit('@').next().unwrap_or("");
+                    format!("{scheme}://{host}/{path}")
+                }
+                None => here.clone(),
+            };
+            return Some(format!(
+                "The only other copy may be {shown} (remote {name}), and only one on another machine counts"
+            ));
+        }
+    }
+    None
 }
 
 /// What the index of a repository says about files that `git status` leaves out.
@@ -1361,7 +1582,7 @@ struct IndexFindings {
     submodules: Vec<PathBuf>,
     /// A submodule's place that holds files, but no repository.
     loose_submodule: Option<PathBuf>,
-    /// Files whose changes Git was told not to report.
+    /// Files and submodules whose changes Git was told not to report.
     unreported_files: usize,
     incomplete: bool,
 }
@@ -1397,16 +1618,16 @@ fn read_index(repo_root: &Path, timeout: Duration) -> Result<IndexFindings, (boo
                 continue;
             }
         };
-        if !submodule {
+        if unreported && !(submodule && is_empty_dir(&path)) {
             index.unreported_files += 1;
-        } else if is_link_or_junction(&meta) {
+        }
+        if !submodule {
+            continue;
+        }
+        if is_link_or_junction(&meta) {
             index.incomplete = true;
         } else if meta.is_dir() && !is_missing(&path.join(".git")) {
             index.submodules.push(path);
-            if index.submodules.len() >= 16 {
-                index.incomplete = true;
-                break;
-            }
         } else if !meta.is_dir() || !is_empty_dir(&path) {
             index.loose_submodule.get_or_insert(path);
         }
@@ -1417,6 +1638,11 @@ fn read_index(repo_root: &Path, timeout: Duration) -> Result<IndexFindings, (boo
 /// True when there is certainly nothing at `path`.
 fn is_missing(path: &Path) -> bool {
     fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// True when `path` is a link, or when that cannot be told.
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).map_or_else(|_| !is_missing(path), |meta| is_link_or_junction(&meta))
 }
 
 /// True when the folder can be read and has nothing in it.
@@ -1450,10 +1676,10 @@ fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String,
     Ok(out.stdout)
 }
 
-/// Returns the folder that stores the history of the repository at `root`, and the one
-/// with the state of this checkout, which differs in a linked worktree, once Git has confirmed that it reads that repository. Git skips a `.git` it cannot
-/// use and answers for an enclosing repository instead, which would pass off that
-/// repository's clean status as this one's.
+/// Returns the folder that stores the history of the repository at `root`, and the one with the
+/// state of this checkout, which differs in a linked worktree, once Git has confirmed that it
+/// reads that repository. Git skips a `.git` it cannot use and answers for an enclosing
+/// repository instead, which would pass off that repository's clean status as this one's.
 fn repo_storage(root: &Path, timeout: Duration) -> Result<(PathBuf, PathBuf), (bool, String)> {
     let args = ["rev-parse", "--show-cdup", "--git-common-dir", "--git-dir"];
     let (out, _) = run_git_bounded(root, &args, timeout)?;
@@ -1488,7 +1714,10 @@ fn removal_takes_storage(target: &Path, storage: &Path) -> bool {
 
 /// Makes Git read the submodule history it runs in. The settings kept there can name a
 /// checkout that is gone, and Git would stop at that.
-const IN_SUBMODULE_STORE: &[&str] = &["--git-dir=.", "--work-tree=."];
+const IN_STORAGE: &[&str] = &["--git-dir=.", "--work-tree=."];
+
+/// The pattern for all tags.
+const TAGS: &str = "refs/tags/*";
 
 /// True when Git stopped in the middle of a rebase, merge, cherry-pick, revert or `git am` in
 /// the checkout whose state is in `dir`. Changes set aside for it, the patches still to come
@@ -1512,8 +1741,9 @@ fn is_unfinished(dir: &Path) -> bool {
 struct StorageFindings {
     /// The history of the submodules it has or had, at any depth.
     submodules: Vec<PathBuf>,
-    /// The linked worktrees that still exist.
-    checkouts: Vec<PathBuf>,
+    /// The state of the linked worktrees that have refs or settings of their own, which Git
+    /// reads only there.
+    worktrees: Vec<PathBuf>,
     /// The state of a linked worktree that has work of its own.
     unfinished: Option<PathBuf>,
     /// A place where submodules or linked worktrees belong that is a link, is damaged or could
@@ -1553,8 +1783,8 @@ impl StorageFindings {
 /// submodule in `modules/<name>` after the submodule is removed, and the name can contain
 /// slashes. A submodule can have submodules and linked worktrees, and so can each of those.
 fn search_storage(storage: &Path) -> StorageFindings {
-    const MAX_SUBMODULES: usize = 64;
-    const MAX_FOLDERS: usize = 4096;
+    const MAX_SUBMODULES: usize = if cfg!(test) { 4 } else { 64 };
+    const MAX_FOLDERS: usize = if cfg!(test) { 200 } else { 4096 };
     let mut found = StorageFindings::default();
     let mut folders = 0;
     let mut repos = vec![storage.to_path_buf()];
@@ -1565,7 +1795,8 @@ fn search_storage(storage: &Path) -> StorageFindings {
         }
         while let Some(dir) = stack.pop() {
             folders += 1;
-            let history = dir.join("HEAD").is_file() && dir.join("objects").is_dir();
+            let history =
+                !is_link(&dir) && dir.join("HEAD").is_file() && dir.join("objects").is_dir();
             if folders > MAX_FOLDERS || (history && found.submodules.len() >= MAX_SUBMODULES) {
                 found.incomplete = true;
                 return found;
@@ -1596,102 +1827,105 @@ fn read_worktrees(repo: &Path, found: &mut StorageFindings) -> Vec<PathBuf> {
         found.unreadable.get_or_insert(worktrees);
     }
     for state in &states {
-        // Git lists these refs only for the worktree they belong to.
-        let own_refs = ["worktree", "rewritten"].iter().any(|name| {
-            let refs = state.join("refs").join(name);
-            !is_missing(&refs) && !is_empty_dir(&refs)
-        });
-        if own_refs || is_unfinished(state) {
-            found.unfinished.get_or_insert_with(|| state.clone());
+        // With reftable there is always something in `refs`.
+        let refs = state.join("refs");
+        if !is_missing(&state.join("config.worktree"))
+            || !(is_missing(&refs) || is_empty_dir(&refs))
+        {
+            found.worktrees.push(state.clone());
         }
-        // It names the worktree's `.git` file.
-        if let Ok(link) = fs::read_to_string(state.join("gitdir")) {
-            let link = state.join(link.trim_end().replace('/', "\\"));
-            if let Some(checkout) = link.parent().filter(|_| !is_missing(&link)) {
-                found.checkouts.push(checkout.to_path_buf());
-            }
+        if is_unfinished(state) {
+            found.unfinished.get_or_insert_with(|| state.clone());
         }
     }
     states
 }
 
-/// The commit that `git clone --branch <tag>` checked out in the repository in `storage`,
-/// while that is still checked out. Some projects tag releases outside every branch, and such
-/// a clone has no remote-tracking branch for them.
+/// True when all tags in `storage` came with the clone from one of `addresses`, which are those
+/// of the remotes that count. Some projects tag releases outside every branch, and a dependency
+/// or submodule at such a release has no remote-tracking branch for its commit.
 ///
-/// A tag, a date or the list of commits where a shallow history ends proves nothing, because
-/// all of them can be made here. The log of checkouts does as long as the clone is its only
-/// entry: a clone checks out nothing but what the remote sent. `remotes` are those that count.
-fn cloned_tag(storage: &Path, remotes: &[&Remote], timeout: Duration) -> Option<String> {
-    let head = fs::read_to_string(storage.join("HEAD")).ok()?;
-    let head = head.trim();
-    // On a branch, `HEAD` holds the branch's name.
-    if !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+/// `git clone` writes the tags it received to `packed-refs`, and right after that a `HEAD` with
+/// the address in its log. A tag that was made or fetched later is a file of its own until Git
+/// packs it, and then `packed-refs` is newer than that `HEAD`. The time in the log has to fit as
+/// well, because the files of a copy can have other times.
+fn tags_came_with_clone(storage: &Path, addresses: &[String]) -> bool {
+    let modified = |path: PathBuf| fs::symlink_metadata(path).and_then(|meta| meta.modified());
+    let tags = storage.join("refs").join("tags");
+    let Ok(packed) = modified(storage.join("packed-refs")) else {
+        return false;
+    };
+    if !is_missing(&tags) && !is_empty_dir(&tags) {
+        return false;
     }
-    let log = fs::read_to_string(storage.join("logs").join("HEAD")).ok()?;
-    let url = clone_source(&log, head)?;
-    if !remotes.iter().any(|remote| remote.url == url) {
-        return None;
-    }
-    // Git removes or moves the tag when it learns that the remote did.
-    let points_at = format!("--points-at={head}");
-    let args = ["for-each-ref", "--count=1", &points_at, "refs/tags"];
-    let args = [IN_SUBMODULE_STORE, &args].concat();
-    let (tag, _) = run_git_bounded(storage, &args, timeout).ok()?;
-    (!tag.trim().is_empty()).then(|| head.to_string())
+    let packed_at = packed.duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    let remotes = Path::new("refs").join("remotes");
+    let mut heads = vec![PathBuf::from("HEAD")];
+    let names = fs::read_dir(storage.join(&remotes)).into_iter().flatten();
+    heads.extend(
+        names
+            .flatten()
+            .map(|e| remotes.join(e.file_name()).join("HEAD")),
+    );
+    heads.into_iter().any(|head| {
+        let log = fs::read_to_string(storage.join("logs").join(&head)).unwrap_or_default();
+        clone_entry(&log).is_some_and(|(logged, url)| {
+            addresses.iter().any(|address| address == url)
+                && logged.checked_sub(packed_at).is_some_and(|s| s <= 60)
+                && modified(storage.join(head)).is_ok_and(|written| packed <= written)
+        })
+    })
 }
 
-/// Where a repository was cloned from, if its log of checkouts has no entry but the clone
-/// that checked out `head`.
-fn clone_source<'a>(log: &'a str, head: &str) -> Option<&'a str> {
+/// When and from where a repository was cloned, if the log has no other entry.
+fn clone_entry(log: &str) -> Option<(u64, &str)> {
     let mut lines = log.lines();
     // `<old commit> <new commit> <name> <address> <time> <zone>`, a tab and what was done.
     let (who, action) = lines.next()?.split_once('\t')?;
-    let mut commits = who.split(' ');
-    let from_nothing = commits.next()?.bytes().all(|b| b == b'0');
     let url = action.strip_prefix("clone: from ")?;
-    (from_nothing && commits.next() == Some(head) && lines.next().is_none()).then_some(url)
+    let time = who.rsplit(' ').nth(1)?.parse().ok()?;
+    lines.next().is_none().then_some((time, url))
 }
 
-/// True when a branch, stash or worktree holds commits that no remote-tracking
-/// branch has. Tags are left out, because fetched release tags often point at
-/// commits outside every branch. So is what `git maintenance` fetched ahead of time,
-/// and the commit that `cloned_tag` found. The branches of `lost` remotes don't count.
+/// True when a branch, stash or worktree holds commits that no ref in `saved` has. Tags are
+/// left out, because fetched release tags often point at commits outside every branch.
 fn repo_has_local_only_commits(
     dir: &Path,
     git_options: &[&str],
-    cloned: Option<&str>,
-    lost: &[&Remote],
+    saved: &SavedRefs,
     timeout: Duration,
 ) -> bool {
-    let lost: Vec<String> = lost
+    let saved: Vec<String> = saved
+        .patterns
         .iter()
-        .map(|remote| format!("--exclude={}/*", remote.name))
+        .map(|pattern| format!("--glob={pattern}"))
         .collect();
     let mut args = git_options.to_vec();
     args.extend([
         "rev-list",
         "--max-count=1",
         "--exclude=refs/tags/*",
-        "--exclude=refs/prefetch/*",
         "--all",
         "--not",
     ]);
-    args.extend(lost.iter().map(String::as_str));
-    args.push("--remotes");
-    args.extend(cloned);
+    args.extend(saved.iter().map(String::as_str));
     match run_git_bounded(dir, &args, timeout) {
         Ok((out, _)) => !out.trim().is_empty(),
         Err(_) => true,
     }
 }
 
-/// True when no remote-tracking branch has the checked out commit, and it was not
-/// `cloned` with a tag either.
-fn run_git_has_local_commits(repo_root: &Path, cloned: Option<&str>, timeout: Duration) -> bool {
-    let mut args = vec!["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"];
-    args.extend(cloned);
+/// True when no remote-tracking branch, of whatever remote, and no tag has the checked out
+/// commit. `repo_has_local_only_commits` looks closer when those refs would be removed too.
+fn run_git_has_local_commits(repo_root: &Path, timeout: Duration) -> bool {
+    let args = [
+        "rev-list",
+        "--max-count=1",
+        "HEAD",
+        "--not",
+        "--remotes",
+        "--tags",
+    ];
     match run_git_bounded(repo_root, &args, timeout) {
         Ok((out, _)) => !out.trim().is_empty(),
         Err((_, err)) => {
@@ -1848,12 +2082,12 @@ struct GitFindings {
     ahead_commits: usize,
     /// What is checked out has commits that are not on a remote, and no upstream to compare with.
     unpushed_no_upstream: bool,
-    /// Another branch, a stash or a worktree has some.
+    /// A branch, a stash or a worktree has some that no remote on another machine is known to have.
     local_only_commits: bool,
-    /// A remote that kept them, if it is a folder that is gone or goes as well.
-    lost_remote: Option<String>,
-    /// The history of a removed submodule that may have some.
-    submodule_at_risk: Option<PathBuf>,
+    /// Why a remote that may have them doesn't count.
+    not_counted: Option<String>,
+    /// The history of a removed submodule, or the state of a worktree, that may have some.
+    history_at_risk: Option<PathBuf>,
     /// A place in a repository's storage where histories can be that could not be read.
     unreadable_storage: Option<PathBuf>,
     /// A submodule's place that holds files, but no repository.
@@ -1880,7 +2114,7 @@ impl GitFindings {
             || self.ahead_commits > 0
             || self.unpushed_no_upstream
             || self.local_only_commits
-            || self.submodule_at_risk.is_some()
+            || self.history_at_risk.is_some()
             || self.loose_submodule.is_some()
             || self.unreported_files > 0
             || self.unfinished.is_some()
@@ -1903,18 +2137,14 @@ impl GitFindings {
         }
         if self.local_only_commits && ahead == 0 && !self.unpushed_no_upstream {
             warnings.push(
-                "Git repository has commits on another branch or in a stash that are not on a remote"
+                "Git repository has commits that may not be on a remote, for example on another branch or in a stash"
                     .into(),
             );
         }
-        if let Some(url) = &self.lost_remote {
+        warnings.extend(self.not_counted.clone());
+        if let Some(store) = &self.history_at_risk {
             warnings.push(format!(
-                "Git repository's remote is a folder that is gone or would be removed as well: {url}"
-            ));
-        }
-        if let Some(store) = &self.submodule_at_risk {
-            warnings.push(format!(
-                "Git repository keeps the history of a submodule whose commits may not be on a remote: {}",
+                "Git keeps commits of a submodule or worktree here that may not be on a remote: {}",
                 store.display()
             ));
         }
@@ -1949,27 +2179,37 @@ impl GitFindings {
     }
 }
 
-/// Asks Git about each of `repo_roots`, and about their submodules and those linked worktrees
-/// in `target` that the search did not come across, which it adds to them.
+/// Asks Git about each of `repo_roots`, and about their submodules, which it adds to them.
 fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
     let mut git = GitFindings::default();
-    add_submodules(repo_roots, 0, &mut git);
     let mut checked: HashSet<PathBuf> = HashSet::new();
-    let mut submodules: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut histories: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut next = 0;
     while let Some(root) = repo_roots.get(next).cloned() {
         next += 1;
+        match read_index(&root, Duration::from_secs(3)) {
+            Ok(index) => {
+                git.incomplete |= index.incomplete;
+                git.unreported_files += index.unreported_files;
+                git.loose_submodule = git.loose_submodule.take().or(index.loose_submodule);
+                // The search has found the ones in the target. Without this repository's
+                // storage, the others would lose what is staged in them.
+                for submodule in index.submodules {
+                    if repo_roots.contains(&submodule) {
+                        continue;
+                    }
+                    if repo_roots.len() >= MAX_REPOS {
+                        git.incomplete = true;
+                        break;
+                    }
+                    repo_roots.push(submodule);
+                }
+            }
+            Err(err) => git.note_error(err),
+        }
         let config = ensure_repo_config_safe(&root, Duration::from_secs(2));
-        let (lost, kept): (Vec<&Remote>, Vec<&Remote>) = config
-            .iter()
-            .flatten()
-            .partition(|remote| is_lost_remote(target, &root, remote));
+        let mut saved = config.as_ref().map(saved_refs).unwrap_or_default();
         let place = repo_storage(&root, Duration::from_secs(3));
-        let cloned = place
-            .as_ref()
-            .ok()
-            .and_then(|(storage, _)| cloned_tag(storage, &kept, Duration::from_secs(3)));
-        let cloned = cloned.as_deref();
         match &place {
             Ok((storage, state)) => {
                 if is_unfinished(state) {
@@ -1977,18 +2217,13 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
                 }
                 let new = storage_key(storage).is_none_or(|key| checked.insert(key));
                 if removal_takes_storage(target, storage) {
+                    if tags_came_with_clone(storage, &saved.addresses) {
+                        saved.patterns.push(TAGS.into());
+                    }
                     // Each checkout has its own refs, so ask for every one of them.
-                    if repo_has_local_only_commits(
-                        &root,
-                        &[],
-                        cloned,
-                        &lost,
-                        Duration::from_secs(5),
-                    ) {
+                    if repo_has_local_only_commits(&root, &[], &saved, Duration::from_secs(5)) {
                         git.local_only_commits = true;
-                        if let Some(remote) = lost.first() {
-                            git.lost_remote.get_or_insert_with(|| remote.url.clone());
-                        }
+                        git.not_counted = git.not_counted.take().or(saved.not_counted);
                     }
                     if new {
                         let found = search_storage(storage);
@@ -1998,8 +2233,8 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
                         }
                         git.unreadable_storage = git.unreadable_storage.take().or(found.unreadable);
                         git.unfinished = git.unfinished.take().or(found.unfinished);
-                        submodules.extend(found.submodules.into_iter().map(|s| (root.clone(), s)));
-                        add_checkouts(target, repo_roots, found.checkouts, &mut git);
+                        let more = found.submodules.into_iter().chain(found.worktrees);
+                        histories.extend(more.map(|dir| (root.clone(), dir)));
                     }
                 }
             }
@@ -2016,8 +2251,7 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
                 git.dirty_files += dirty;
                 git.untracked_files += untracked;
                 git.ahead_commits += ahead;
-                if !has_upstream && run_git_has_local_commits(&root, cloned, Duration::from_secs(3))
-                {
+                if !has_upstream && run_git_has_local_commits(&root, Duration::from_secs(3)) {
                     git.unpushed_no_upstream = true;
                 }
             }
@@ -2027,92 +2261,20 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
             git.first_at_risk = Some(root);
         }
     }
-    check_removed_submodules(target, &submodules, checked, &mut git);
+    check_histories(&histories, checked, &mut git);
     git
 }
 
-/// Adds the `checkouts` in `target` that are not in `repo_roots` yet. Some tools keep linked
-/// worktrees inside `.git`, where the search for repositories does not look.
-fn add_checkouts(
-    target: &Path,
-    repo_roots: &mut Vec<PathBuf>,
-    checkouts: Vec<PathBuf>,
-    git: &mut GitFindings,
-) {
-    if checkouts.is_empty() {
-        return;
-    }
-    let Some(target) = storage_key(target) else {
-        git.incomplete = true;
-        return;
-    };
-    let known: HashSet<PathBuf> = repo_roots.iter().filter_map(|r| storage_key(r)).collect();
-    let from = repo_roots.len();
-    for checkout in checkouts {
-        match storage_key(&checkout) {
-            Some(key) if !key.starts_with(&target) || known.contains(&key) => {}
-            Some(_) if repo_roots.len() < 16 => repo_roots.push(checkout),
-            _ => git.incomplete = true,
-        }
-    }
-    add_submodules(repo_roots, from, git);
-}
-
-/// Expands populated gitlink submodules of `repo_roots[from..]` in BFS order (bounded to 16
-/// total repos and depth 3) so each submodule is vetted in its own worktree via
-/// `ensure_repo_config_safe` rather than letting parent `git status` recurse. Also notes what
-/// the index says about work that `git status` leaves out.
-fn add_submodules(repo_roots: &mut Vec<PathBuf>, from: usize, git: &mut GitFindings) {
-    let mut seen_roots: HashSet<String> = repo_roots
-        .iter()
-        .map(|r| r.to_string_lossy().to_lowercase())
-        .collect();
-    let mut queue: Vec<(PathBuf, usize)> =
-        repo_roots[from..].iter().cloned().map(|r| (r, 0)).collect();
-    let mut idx = 0usize;
-    while idx < queue.len() {
-        let (cur_root, depth) = queue[idx].clone();
-        idx += 1;
-        match read_index(&cur_root, Duration::from_secs(3)) {
-            Ok(index) => {
-                git.incomplete |= index.incomplete;
-                if index.unreported_files > 0 || index.loose_submodule.is_some() {
-                    git.first_at_risk.get_or_insert(cur_root);
-                }
-                git.unreported_files += index.unreported_files;
-                git.loose_submodule = git.loose_submodule.take().or(index.loose_submodule);
-                for sub in index.submodules {
-                    let key = sub.to_string_lossy().to_lowercase();
-                    if !seen_roots.insert(key) {
-                        continue;
-                    }
-                    if repo_roots.len() >= 16 || depth + 1 >= 3 {
-                        git.incomplete = true;
-                        break;
-                    }
-                    repo_roots.push(sub.clone());
-                    queue.push((sub, depth + 1));
-                }
-            }
-            Err(err) => {
-                git.note_error(err);
-                git.first_at_risk.get_or_insert(cur_root);
-            }
-        }
-    }
-}
-
-/// The history of a submodule that is no longer checked out goes with its repository.
-/// `submodules` holds the repositories and the histories in their storage, `checked` the
-/// histories that were looked at already.
-fn check_removed_submodules(
-    target: &Path,
-    submodules: &[(PathBuf, PathBuf)],
+/// The history of a submodule that is no longer checked out goes with its repository, and so do
+/// the refs of a linked worktree. `histories` holds the repositories and what is in their
+/// storage, `checked` the histories that were looked at already.
+fn check_histories(
+    histories: &[(PathBuf, PathBuf)],
     mut checked: HashSet<PathBuf>,
     git: &mut GitFindings,
 ) {
     let deadline = Instant::now() + Duration::from_secs(15) * PATIENCE;
-    for (root, store) in submodules {
+    for (root, store) in histories {
         if storage_key(store).is_some_and(|key| !checked.insert(key)) {
             continue;
         }
@@ -2120,28 +2282,17 @@ fn check_removed_submodules(
             git.incomplete = true;
             return;
         }
-        let remotes = read_remotes(store, IN_SUBMODULE_STORE, Duration::from_secs(2));
-        let lost: Vec<&Remote> = remotes
-            .iter()
-            .flat_map(|(remotes, _)| remotes)
-            .filter(|remote| is_lost_remote(target, store, remote))
-            .collect();
-        if remotes.is_err()
-            || is_unfinished(store)
-            || repo_has_local_only_commits(
-                store,
-                IN_SUBMODULE_STORE,
-                None,
-                &lost,
-                Duration::from_secs(5),
-            )
+        let settings = read_remote_settings(store, IN_STORAGE, Duration::from_secs(2));
+        let mut saved = settings.as_ref().map(saved_refs).unwrap_or_default();
+        if tags_came_with_clone(store, &saved.addresses) {
+            saved.patterns.push(TAGS.into());
+        }
+        if is_unfinished(store)
+            || repo_has_local_only_commits(store, IN_STORAGE, &saved, Duration::from_secs(5))
         {
             git.first_at_risk.get_or_insert_with(|| root.clone());
-            git.submodule_at_risk = Some(store.clone());
-            git.lost_remote = git
-                .lost_remote
-                .take()
-                .or(lost.first().map(|remote| remote.url.clone()));
+            git.history_at_risk = Some(store.clone());
+            git.not_counted = git.not_counted.take().or(saved.not_counted);
             return;
         }
     }
@@ -2149,6 +2300,16 @@ fn check_removed_submodules(
 
 /// Checks whether a local folder or file is inside (or contains) a Git repository
 /// with uncommitted/unpushed work, and whether it is a rebuildable build artifact.
+///
+/// What it promises: a folder is only called safe when no file in it that Git doesn't ignore
+/// is changed, new or part of an unfinished step, and when every commit that a branch, stash,
+/// worktree or removed submodule in it has is also in a ref that only a remote on another
+/// machine writes. Whatever can't be read or isn't known to be that counts as work.
+///
+/// What it doesn't: it never asks a remote, so it relies on what the last fetch or push wrote
+/// under the addresses that are set now. Commits that only a tag or the reflog has are not
+/// looked for. And a repository that somebody edited by hand, so that its refs, logs or index
+/// say what never happened, is believed.
 pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let lex = normalize_target_path(raw_path)?;
     let meta = fs::symlink_metadata(extended_path(&lex))
@@ -3273,6 +3434,8 @@ mod tests {
         let out = Command::new("git")
             .args(["-c", "protocol.file.allow=always"])
             .args(["-c", "core.autocrlf=false"])
+            // `network` makes up the other end of this.
+            .args(["-c", "url.file:///.insteadOf=https://example.com/"])
             // The temp folder's path can be long already.
             .args(["-c", "core.longpaths=true"])
             .args(["-c", "advice.detachedHead=false"])
@@ -3296,6 +3459,13 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// An address on the network that `fixture_git` takes for the folder. The check doesn't know
+    /// that.
+    fn network(folder: &Path) -> String {
+        let folder = folder.to_string_lossy().replace('\\', "/");
+        format!("https://example.com/{folder}")
     }
 
     /// A Rust project that is committed, pushed and clean, with `work/` and
@@ -3337,10 +3507,10 @@ mod tests {
     /// `base/remote.git`.
     fn pushed_clone(base: &Path, dir: &Path, branch: &str) -> PathBuf {
         fs::create_dir_all(dir).unwrap();
-        let remote = base.join("remote.git");
+        let remote = network(&base.join("remote.git"));
         fixture_git(dir, &["init", "-q"]);
         fixture_git(dir, &["checkout", "-q", "-B", branch]);
-        fixture_git(dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        fixture_git(dir, &["remote", "add", "origin", &remote]);
         fs::write(dir.join("tracked.txt"), "one\n").unwrap();
         fixture_git(dir, &["add", "."]);
         fixture_git(dir, &["commit", "-q", "-m", branch]);
@@ -3452,9 +3622,9 @@ mod tests {
         }
         names_repo(&outer.join("work"), &inner);
         // Neither does a repository whose index is damaged pass the blame on.
-        let index = pushed_clone(&base, &outer.join("other").join("index"), "index");
+        let index = pushed_clone(&base, &outer.join("target").join("index"), "index");
         fs::write(index.join(".git").join("index"), "damaged").unwrap();
-        names_repo(&outer.join("other"), &index);
+        names_repo(&outer.join("target"), &index);
         // The same goes for a build folder that belongs to the damaged repo.
         fs::write(inner.join("Cargo.toml"), "[package]\n").unwrap();
         fs::create_dir_all(inner.join("target")).unwrap();
@@ -3466,13 +3636,13 @@ mod tests {
 
     #[test]
     fn an_outer_repo_does_not_hide_a_worktree_with_unsaved_work() {
-        let Some((base, outer)) = pushed_outer_repo("outer-worktree") else {
+        let Some((base, outer)) = pushed_outer_repo("ow") else {
             return;
         };
         let work = outer.join("work");
         // In a linked worktree `.git` is a file that points at another repository.
         let main = pushed_clone(&base, &base.join("main"), "worktree-main");
-        let linked = work.join("linked");
+        let linked = work.join("w");
         let linked_arg = linked.to_str().unwrap();
         fixture_git(&main, &["worktree", "add", "-q", linked_arg, "-b", "topic"]);
         fixture_git(&linked, &["push", "-q", "-u", "origin", "topic"]);
@@ -3495,13 +3665,13 @@ mod tests {
 
     #[test]
     fn an_outer_repo_does_not_hide_a_submodule_or_a_bare_repo() {
-        let Some((base, outer)) = pushed_outer_repo("outer-submodule") else {
+        let Some((base, outer)) = pushed_outer_repo("os") else {
             return;
         };
         let work = outer.join("work");
-        let library = pushed_clone(&base, &base.join("library"), "library");
-        let host = pushed_clone(&base, &work.join("host"), "host");
-        let library_arg = library.to_str().unwrap();
+        let library = pushed_clone(&base, &base.join("l"), "library");
+        let host = pushed_clone(&base, &work.join("h"), "host");
+        let library_arg = &network(&library);
         fixture_git(&host, &["submodule", "--quiet", "add", library_arg, "sub"]);
         fixture_git(&host, &["commit", "-q", "-m", "submodule"]);
         fixture_git(&host, &["push", "-q"]);
@@ -3530,7 +3700,7 @@ mod tests {
 
     #[test]
     fn commits_that_exist_only_in_the_removed_repo_are_reported() {
-        let Some((base, outer)) = pushed_outer_repo("local-only") else {
+        let Some((base, outer)) = pushed_outer_repo("lo") else {
             return;
         };
         // A clean checkout can still hold the only copy of another branch.
@@ -3578,7 +3748,12 @@ mod tests {
         let id = fixture_git(dir, &["rev-parse", name]);
         let marker = marker.to_string_lossy().replace('\\', "/");
         let command = format!("echo ran > '{marker}'; git-upload-pack");
+        let url = fixture_git(dir, &["config", "remote.origin.url"]);
         for (key, value) in [
+            (
+                "remote.origin.url",
+                url.trim_start_matches("https://example.com/"),
+            ),
             ("core.repositoryFormatVersion", "1"),
             ("extensions.partialClone", "origin"),
             ("remote.origin.promisor", "true"),
@@ -3652,7 +3827,7 @@ mod tests {
         fixture_git(&source, &["push", "-q"]);
         let remote = base.join("remote.git");
         fixture_git(&remote, &["config", "uploadpack.allowFilter", "true"]);
-        let url = format!("file:///{}", remote.to_string_lossy().replace('\\', "/"));
+        let url = network(&remote);
         let clone = ["clone", "-q", "--filter=blob:none", "-b", "partial"];
         fixture_git(&base, &[&clone[..], &[url.as_str(), "partial"]].concat());
         let partial = base.join("partial");
@@ -3741,7 +3916,7 @@ mod tests {
 
     #[test]
     fn a_checked_out_commit_that_is_on_a_remote_is_not_unpushed() {
-        let Some((base, outer)) = pushed_outer_repo("fetched-dep") else {
+        let Some((base, outer)) = pushed_outer_repo("fd") else {
             return;
         };
         fs::write(outer.join("CMakeLists.txt"), "").unwrap();
@@ -3756,10 +3931,9 @@ mod tests {
         fixture_git(&library, &["push", "-q", "origin", "v1"]);
         let deps = outer.join("build").join("_deps");
         fs::create_dir_all(&deps).unwrap();
-        let remote = base.join("remote.git");
-        let remote_arg = remote.to_str().unwrap();
-        fixture_git(&deps, &["clone", "-q", remote_arg, "library-src"]);
-        let source = deps.join("library-src");
+        let remote = network(&base.join("remote.git"));
+        fixture_git(&deps, &["clone", "-q", &remote, "l"]);
+        let source = deps.join("l");
         fixture_git(&source, &["checkout", "-q", "v1"]);
         for path in [&source, &outer.join("build")] {
             let rep = repo_safety(path);
@@ -3787,148 +3961,64 @@ mod tests {
         commit(&library, "release");
         fixture_git(&library, &["tag", "-a", "v2", "-m", "v2"]);
         fixture_git(&library, &["push", "-q", "origin", "v2"]);
-        let remote = base.join("remote.git").to_string_lossy().replace('\\', "/");
-        format!("file:///{remote}")
+        network(&base.join("remote.git"))
     }
 
     #[test]
-    fn a_dependency_cloned_at_a_tag_is_not_local_work() {
-        let Some((base, outer)) = pushed_outer_repo("tag-dep") else {
-            return;
-        };
-        fs::write(outer.join("package.json"), "{}").unwrap();
-        fs::write(outer.join(".gitignore"), "build/\n").unwrap();
-        fixture_git(&outer, &["add", "."]);
-        fixture_git(&outer, &["commit", "-q", "-m", "build"]);
-        fixture_git(&outer, &["push", "-q"]);
-        let url = tagged_release(&base);
-        let build = outer.join("build");
-        fs::create_dir_all(&build).unwrap();
-        let (full, shallow) = (build.join("f"), build.join("s"));
-        fixture_git(&build, &["clone", "-q", "--branch=v2", &url, "f"]);
-        let args = ["clone", "-q", "--depth=1", "--branch=v2", &url, "s"];
-        fixture_git(&build, &args);
-        is_clear(&build);
-
-        // The tag is gone, or the remote is.
-        let unpushed = "no upstream tracking remote";
-        fixture_git(&full, &["tag", "v3", "v2^{}"]);
-        fixture_git(&full, &["tag", "-d", "v2"]);
-        is_clear(&full);
-        fixture_git(&full, &["tag", "-d", "v3"]);
-        is_blocked(&full, unpushed);
-        fixture_git(&full, &["fetch", "-q", "origin", "tag", "v2"]);
-        is_clear(&full);
-        fixture_git(&full, &["remote", "remove", "origin"]);
-        is_blocked(&full, unpushed);
-
-        // A commit on top, tagged or not, and one on another branch.
-        commit(&shallow, "work");
-        is_blocked(&shallow, unpushed);
-        fixture_git(&shallow, &["tag", "work"]);
-        is_blocked(&shallow, unpushed);
-        is_blocked(&build, unpushed);
-        fs::remove_dir_all(&shallow).unwrap();
-        fixture_git(&build, &args);
-        let made = fixture_git(&shallow, &["commit-tree", "HEAD^{tree}", "-m", "made"]);
-        fixture_git(&shallow, &["branch", "mine", &made]);
-        is_blocked(&shallow, "another branch");
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn a_tag_does_not_prove_that_a_commit_was_fetched() {
-        let Some((base, _)) = pushed_outer_repo("tag-local") else {
+    fn a_packed_tag_counts_only_when_the_clone_wrote_it() {
+        let Some((base, _)) = pushed_outer_repo("packed") else {
             return;
         };
         let url = tagged_release(&base);
-        let clone = |name: &str| {
-            fixture_git(&base, &["clone", "-q", "--branch=lib", &url, name]);
-            base.join(name)
-        };
-        let blocked = |path: &Path| is_blocked(path, "no upstream tracking remote");
-        // Another copy on this PC has a commit that was never pushed. It is dated before every
-        // clone.
-        let old = clone("old");
-        let work = ["commit", "-q", "--allow-empty", "-m", "work"];
-        fixture_git_at(&old, &work, Some("2020-01-01T12:00:00Z"));
-        fixture_git(&old, &["tag", "wip"]);
-        fixture_git(&old, &["bundle", "create", "-q", "../wip.b", "wip"]);
-        let old_url = url.replace("remote.git", "old");
-
-        // Fetched from there under a remote that is gone, by address, and from a bundle.
-        let repo = clone("a");
-        fixture_git(&repo, &["remote", "add", "old", "../old"]);
-        fixture_git(&repo, &["fetch", "-q", "old"]);
-        fixture_git(&repo, &["remote", "remove", "old"]);
-        fixture_git(&repo, &["checkout", "-q", "wip"]);
-        blocked(&repo);
-        for (name, args) in [
-            ("b", &["fetch", "-q", "../wip.b", "tag", "wip"][..]),
-            ("c", &["fetch", "-q", "--depth=1", &old_url, "wip"]),
-        ] {
-            let repo = clone(name);
-            fixture_git(&repo, args);
-            fixture_git(&repo, &["checkout", "-q", "FETCH_HEAD"]);
-            blocked(&repo);
-        }
-        // Cloned at the tag, from a copy that was deleted since.
-        fixture_git(&base, &["clone", "-q", "--branch=wip", &old_url, "d"]);
-        is_clear(&base.join("d"));
-        fs::rename(&old, base.join("moved")).unwrap();
-        is_blocked(&base.join("d"), "gone or would be removed as well");
-
-        // Made in a linked worktree that is gone, so this checkout's log never saw it.
-        let repo = clone("e");
-        fixture_git(&repo, &["worktree", "add", "-q", "--detach", "../w"]);
-        let linked = base.join("w");
-        fixture_git_at(&linked, &work, Some("2020-01-01T12:00:00Z"));
-        fixture_git(&linked, &["tag", "wip"]);
-        fixture_git(&repo, &["worktree", "remove", "../w"]);
-        fixture_git(&repo, &["checkout", "-q", "wip"]);
-        blocked(&repo);
-        // Cutting the history off here by hand makes it look like the end of a shallow clone.
-        let head = fixture_git(&repo, &["rev-parse", "HEAD"]);
-        fs::write(repo.join(".git").join("shallow"), format!("{head}\n")).unwrap();
-        blocked(&repo);
-
-        // The commit that was cloned, after the remote dropped it from its branch.
-        let repo = clone("f");
-        fixture_git(&repo, &["checkout", "-q", "--detach"]);
-        fixture_git(&repo, &["tag", "kept"]);
-        fixture_git(&repo, &["branch", "-q", "-D", "lib"]);
+        fixture_git(&base, &["clone", "-q", "--branch=v2", &url, "k"]);
+        let repo = base.join("k");
+        let git_dir = repo.join(".git");
         is_clear(&repo);
-        let other = fixture_git(&repo, &["rev-parse", "origin/main"]);
-        fixture_git(&repo, &["update-ref", "refs/remotes/origin/lib", &other]);
-        blocked(&repo);
+        fixture_git(&repo, &["checkout", "-q", "--detach"]);
+        commit(&repo, "work");
+        fixture_git(&repo, &["tag", "wip"]);
+        fixture_git(&repo, &["pack-refs", "--all"]);
+        is_blocked(&repo, "another branch");
 
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn reads_where_a_repo_was_cloned_from() {
-        let head = "1f06532bd7c55d9acc8368ea2ab7c336302c7b32";
-        let nothing = "0".repeat(40);
-        let who = "A Name <a@example.com> 1798253624 -0500";
-        let url = "https://example.com/r.git";
-        let clone = format!("{nothing} {head} {who}\tclone: from {url}\n");
-        assert_eq!(clone_source(&clone, head), Some(url));
-        // Another commit is checked out, or was.
-        assert_eq!(clone_source(&clone, &nothing), None);
-        let moved = format!("{head} {head} {who}\tcheckout: moving from main to v1\n");
-        for log in [
-            format!("{clone}{moved}"),
-            clone.replace(&nothing, head),
-            clone.replace("clone: from", "commit (initial):"),
-            moved,
-            format!("{clone}damaged\n"),
-            "damaged".into(),
-            "\n".into(),
-            String::new(),
+        // Whatever times a copy of it gets.
+        let log = git_dir
+            .join("logs")
+            .join("refs")
+            .join("remotes")
+            .join("origin")
+            .join("HEAD");
+        let text = fs::read_to_string(&log).unwrap();
+        let logged = UNIX_EPOCH + Duration::from_secs(clone_entry(&text).unwrap().0);
+        let second = Duration::from_secs(1);
+        let remote_head = git_dir
+            .join("refs")
+            .join("remotes")
+            .join("origin")
+            .join("HEAD");
+        for (packed, written, counts) in [
+            (logged, logged - second, false),
+            (logged + second, logged + second, false),
+            (logged - 600 * second, logged, false),
+            (logged, logged, true),
         ] {
-            assert_eq!(clone_source(&log, head), None, "{log:?}");
+            for (path, time) in [
+                (git_dir.join("packed-refs"), packed),
+                (remote_head.clone(), written),
+            ] {
+                let file = fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(time).unwrap();
+            }
+            assert_eq!(
+                tags_came_with_clone(&git_dir, std::slice::from_ref(&url)),
+                counts
+            );
+            assert!(!tags_came_with_clone(&git_dir, &[]));
         }
+        // The remote's branch was set again since.
+        let text = fs::read_to_string(&log).unwrap();
+        fs::write(&log, text.repeat(2)).unwrap();
+        assert!(!tags_came_with_clone(&git_dir, std::slice::from_ref(&url)));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -3958,18 +4048,12 @@ mod tests {
         };
         let library = pushed_clone(&base, &base.join("lib"), "lib");
         let host = pushed_clone(&base, &base.join("host"), "host");
-        let library = library.to_str().unwrap();
+        let library = &network(&library);
         fixture_git(&host, &["submodule", "--quiet", "add", library, "sub"]);
         fixture_git(&host, &["commit", "-q", "-m", "submodule"]);
         fixture_git(&host, &["push", "-q"]);
-        let remote = base.join("remote.git");
-        let clone = [
-            "clone",
-            "-q",
-            "--branch=host",
-            remote.to_str().unwrap(),
-            "k",
-        ];
+        let remote = network(&base.join("remote.git"));
+        let clone = ["clone", "-q", "--branch=host", &remote, "k"];
         fixture_git(&base, &clone);
         let repo = base.join("k");
         let sub = repo.join("sub");
@@ -3988,18 +4072,59 @@ mod tests {
         fs::remove_file(host.join("sub").join(".git")).unwrap();
         is_blocked(&host, "does not track");
 
+        // What is staged in it goes with the `.git` folder of the repository around it.
+        fixture_git(
+            &host,
+            &["submodule", "--quiet", "update", "--init", "--force"],
+        );
+        is_clear(&host.join(".git"));
+        fs::write(host.join("sub").join("tracked.txt"), "changed\n").unwrap();
+        is_blocked(&host.join(".git"), "1 modified");
+
+        // There is an end to the submodules one check looks at.
+        let commit_id = fixture_git(&host, &["rev-parse", "HEAD"]);
+        let more = MAX_REPOS - 1;
+        for i in 1..=more {
+            let entry = format!("160000,{commit_id},m{i}");
+            fixture_git(&host, &["update-index", "--add", "--cacheinfo", &entry]);
+            fs::create_dir_all(host.join(format!("m{i}")).join(".git")).unwrap();
+            // This repository and its real submodule count too.
+            if i >= more - 1 {
+                let rep = repo_safety(&host.join(".git"));
+                assert_eq!(rep.scan_truncated, i == more);
+            }
+        }
+        fixture_git(&host, &["reset", "-q"]);
+        for i in 1..=more {
+            fs::remove_dir_all(host.join(format!("m{i}"))).unwrap();
+        }
+
+        // A link in its place is not followed.
+        let (sub, moved) = (host.join("sub"), base.join("moved"));
+        fs::rename(&sub, &moved).unwrap();
+        junction(&sub, &moved);
+        assert!(repo_safety(&host).scan_truncated);
+        is_blocked(&host, "Nested Git repository scan");
+        fs::remove_dir(&sub).unwrap();
+        fs::rename(&moved, &sub).unwrap();
+
         // Another commit is checked out in a submodule, and that is not committed.
         fixture_git(
             &host,
             &["submodule", "--quiet", "update", "--init", "--force"],
         );
         is_clear(&host);
-        commit(Path::new(library), "next");
+        commit(&base.join("lib"), "next");
         fixture_git(&host.join("sub"), &["fetch", "-q"]);
         fixture_git(&host.join("sub"), &["checkout", "-q", "origin/lib"]);
         let rep = repo_safety(&host);
         assert_eq!(rep.dirty_files, 1, "{:?}", rep.warnings);
         assert!(!rep.safe_to_delete_target);
+        for mark in ["assume-unchanged", "skip-worktree"] {
+            fixture_git(&host, &["update-index", &format!("--{mark}"), "sub"]);
+            is_blocked(&host, "told not to report");
+            fixture_git(&host, &["update-index", &format!("--no-{mark}"), "sub"]);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4036,6 +4161,13 @@ mod tests {
         let deep = (0..5).fold(repo.clone(), |dir, _| dir.join("d".repeat(60)));
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("notes.txt"), "mine").unwrap();
+        let setting = git_command(&repo, &["config", "core.longpaths"])
+            .output()
+            .unwrap();
+        assert_eq!(setting.stdout, b"true\n");
+        let command = git_command(&repo, &[]);
+        let language = command.get_envs().find(|(name, _)| *name == "LC_ALL");
+        assert_eq!(language.unwrap().1.unwrap(), "C");
         // From some length on it only warns that it could not look there.
         is_blocked(&repo, "Git");
 
@@ -4070,84 +4202,664 @@ mod tests {
         fixture_git(&repo, &["merge", "--abort"]);
         is_clear(&repo);
 
-        // Refs that only a linked worktree sees go with the repository it belongs to.
+        // Each of the names Git uses counts, and so does the state of a linked worktree and of a
+        // submodule.
+        for name in [
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+            "MERGE_HEAD",
+            "MERGE_AUTOSTASH",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+        ] {
+            assert!(!is_unfinished(&base));
+            fs::write(base.join(name), "").unwrap();
+            assert!(is_unfinished(&base), "{name}");
+            fs::remove_file(base.join(name)).unwrap();
+        }
         fixture_git(&repo, &["worktree", "add", "-q", "--detach", "../w"]);
+        fs::create_dir_all(repo.join(".git").join("modules")).unwrap();
+        let store = [
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--separate-git-dir=k/.git/modules/s",
+        ];
+        let remote = network(&base.join("remote.git"));
+        fixture_git(&base, &[&store[..], &[&remote, "s"]].concat());
         is_clear(&repo);
+        let git_dir = repo.join(".git");
+        for (state, reason) in [
+            (git_dir.clone(), "unfinished rebase"),
+            (git_dir.join("worktrees").join("w"), "unfinished rebase"),
+            (
+                git_dir.join("modules").join("s"),
+                "submodule or worktree here",
+            ),
+        ] {
+            fs::write(state.join("REVERT_HEAD"), &made).unwrap();
+            is_blocked(&repo, reason);
+            fs::remove_file(state.join("REVERT_HEAD")).unwrap();
+        }
+        is_clear(&repo);
+
+        // Refs that only a linked worktree sees go with the repository it belongs to.
         let own = ["update-ref", "refs/worktree/mine", &made];
         fixture_git(&base.join("w"), &own);
-        is_blocked(&repo, "on no branch");
+        is_blocked(&repo, "submodule or worktree here");
 
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn a_remote_that_is_gone_or_goes_too_keeps_nothing() {
-        let Some((base, _)) = pushed_outer_repo("lost-remote") else {
+    /// Runs `steps` in `dir`. A step is a Git command, after `<folder>:` if it runs in one, or
+    /// one of `rm`, `mkdir` and `write`. `{d}` is `dir`, `{n}` its address on the network,
+    /// and `{r}` that of the remote that every case shares.
+    fn run_steps(dir: &Path, steps: &[&str]) {
+        let shared = network(&dir.with_file_name("remote.git"));
+        let here = dir.to_string_lossy().replace('\\', "/");
+        for step in steps {
+            let step = step
+                .replace("{d}", &here)
+                .replace("{n}", &network(dir))
+                .replace("{r}", &shared);
+            let words: Vec<&str> = step.split(' ').collect();
+            match words[..] {
+                ["rm", path] if dir.join(path).is_dir() => {
+                    fs::remove_dir_all(dir.join(path)).unwrap();
+                }
+                ["rm", path] => fs::remove_file(dir.join(path)).unwrap(),
+                ["mkdir", path] => fs::create_dir_all(dir.join(path)).unwrap(),
+                ["write", path] => fs::write(dir.join(path), "mine").unwrap(),
+                _ => {
+                    let folder = words[0].strip_suffix(':');
+                    let args = &words[usize::from(folder.is_some())..];
+                    fixture_git(&dir.join(folder.unwrap_or(".")), args);
+                }
+            }
+        }
+    }
+
+    /// Checks `k` in a folder of its own for each case: a name, the reason that is given or
+    /// nothing if `k` is safe, and what was done.
+    fn check_cases(name: &str, cases: &[(&str, &str, &[&str])]) {
+        let Some((base, _)) = pushed_outer_repo(name) else {
             return;
         };
-        let lost = "gone or would be removed as well";
-        let repo = pushed_clone(&base, &base.join("p").join("k"), "k");
-        is_clear(&repo);
-        // Two clones that have each other's commits, and nobody else has them.
-        fixture_git(&repo, &["clone", "-q", ".", "../j"]);
-        let other = base.join("p").join("j");
-        commit(&repo, "only in these two");
-        fixture_git(&other, &["pull", "-q"]);
-        fixture_git(&repo, &["remote", "add", "j", "../j"]);
-        fixture_git(&repo, &["fetch", "-q", "j"]);
-        fixture_git(&repo, &["branch", "-q", "-u", "j/k"]);
-        is_clear(&repo);
-        is_blocked(&base.join("p"), lost);
-
-        // The folder a clone came from was deleted. Git finds it with and without `.git`.
-        let remote = base.join("remote.git");
-        let short = base.join("remote");
-        for address in [remote.to_str().unwrap(), short.to_str().unwrap()] {
-            fixture_git(
-                &base,
-                &["clone", "-q", "--single-branch", "--branch=k", address, "c"],
-            );
-            let clone = base.join("c");
-            is_clear(&clone);
-            fs::rename(&remote, base.join("moved")).unwrap();
-            is_blocked(&clone, lost);
-            // A second remote that has everything is enough.
-            let url = "https://example.com/r.git";
-            fixture_git(&clone, &["remote", "add", "web", url]);
-            fixture_git(&clone, &["update-ref", "refs/remotes/web/k", "HEAD"]);
-            is_clear(&clone);
-            fs::rename(base.join("moved"), &remote).unwrap();
-            fs::remove_dir_all(&clone).unwrap();
-        }
-
+        tagged_release(&base);
+        let host = pushed_clone(&base, &base.join("host"), "host");
+        let library = network(&base.join("remote.git"));
+        fixture_git(&host, &["submodule", "--quiet", "add", &library, "sub"]);
+        fixture_git(&host, &["commit", "-q", "-m", "submodule"]);
+        fixture_git(&host, &["push", "-q"]);
+        fixture_git(&host.join("sub"), &["checkout", "-q", "v2"]);
+        fixture_git(&host, &["commit", "-q", "-a", "-m", "release"]);
+        fixture_git(&host, &["push", "-q", "origin", "HEAD:refs/heads/pinned"]);
+        let next = AtomicUsize::new(0);
+        let wrong = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::SeqCst);
+                        let Some((case, reason, steps)) = cases.get(i) else {
+                            break;
+                        };
+                        // Not the name, because the temp folder's path can be long already.
+                        let dir = base.join(i.to_string());
+                        fs::create_dir_all(&dir).unwrap();
+                        let rep = std::panic::catch_unwind(|| {
+                            run_steps(&dir, steps);
+                            repo_safety(&dir.join("k"))
+                        });
+                        let fits = rep.as_ref().is_ok_and(|rep| match *reason {
+                            "" => rep.safe_to_delete_target,
+                            _ => {
+                                !rep.safe_to_delete_target
+                                    && rep.warnings.iter().any(|w| w.contains(reason))
+                            }
+                        });
+                        if !fits {
+                            let warnings = rep.map(|rep| rep.warnings);
+                            wrong.lock().unwrap().push(format!("{case}: {warnings:?}"));
+                        }
+                    }
+                });
+            }
+        });
+        let wrong = wrong.into_inner().unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         let _ = fs::remove_dir_all(&base);
     }
 
+    const MODULES: &str = "mkdir k/.git/modules";
+    const STORE_A: &str = "clone -q -n --separate-git-dir=k/.git/modules/a {r} x/a";
+    const STORE_B: &str = "clone -q -n --separate-git-dir=k/.git/modules/b {r} x/b";
+    const STORE_C: &str = "clone -q -n --separate-git-dir=k/.git/modules/c {r} x/c";
+    const STORE_D: &str = "clone -q -n --separate-git-dir=k/.git/modules/d {r} x/d";
+
     #[test]
-    fn tells_folders_on_this_pc_from_other_remotes() {
-        let base = std::env::temp_dir();
-        let drive = &base.to_str().unwrap()[..2];
-        let local = |url: &str| local_remote_path(&base, url);
-        let expected = PathBuf::from(format!(r"{drive}\a\b"));
-        for url in [
-            format!("{drive}/a/b"),
-            format!(r"{drive}\a\b"),
-            format!("file:///{drive}/a/b"),
-            "/a/b".into(),
-        ] {
-            assert_eq!(local(&url), Some(expected.clone()), "{url}");
-        }
-        assert_eq!(local("../b"), Some(base.join(r"..\b")));
-        for url in [
-            "https://example.com/a/b",
+    fn ordinary_clones_are_clear() {
+        let clone = "clone -q {r} k";
+        check_cases(
+            "ok",
+            &[
+                ("plain", "", &[clone]),
+                (
+                    "pushed",
+                    "",
+                    &[
+                        clone,
+                        "k: checkout -q -b t1",
+                        "k: commit -q --allow-empty -m x",
+                        "k: push -q origin t1",
+                    ],
+                ),
+                ("no-subs", "", &["clone -q -b host {r} k"]),
+                ("subs", "", &["clone -q --recurse-submodules -b host {r} k"]),
+                ("tag-subs", "", &["clone -q --recurse-submodules -b pinned {r} k"]),
+                ("tag-later", "", &[clone, "k: checkout -q v2"]),
+                (
+                    "removed-tag-sub",
+                    "",
+                    &[
+                        "clone -q --recurse-submodules -b pinned {r} k",
+                        "k: checkout -q -b t3",
+                        "k: rm -q -f sub",
+                        "k: commit -q -m remove",
+                        "k: push -q -u origin t3",
+                    ],
+                ),
+                ("no-push", "", &[clone, "k: config remote.origin.pushurl DISABLED"]),
+                (
+                    "share",
+                    "",
+                    &[clone, "k: remote set-url origin file://server/share/r.git"],
+                ),
+                ("four-stores", "", &[clone, MODULES, STORE_A, STORE_B, STORE_C, STORE_D, "rm x"]),
+                ("depth", "", &["clone -q --depth=1 {r} k"]),
+                ("tag", "", &["clone -q --branch=v2 {r} k"]),
+                ("depth-tag", "", &["clone -q --depth=1 --branch=v2 {r} k"]),
+                ("single", "", &["clone -q --single-branch -b lib {r} k"]),
+                ("named", "", &["clone -q -o work {r} k"]),
+                ("renamed", "", &[clone, "k: remote rename origin work"]),
+                (
+                    "two",
+                    "",
+                    &[clone, "k: remote add upstream {r}", "k: fetch -q upstream"],
+                ),
+                (
+                    "several",
+                    "",
+                    &["clone -q {r} k/a", "clone -q -b lib {r} k/b", "clone -q --depth=1 {r} k/c"],
+                ),
+                (
+                    "pulls",
+                    "",
+                    &[
+                        clone,
+                        "k: config --add remote.origin.fetch +refs/pull/*/head:refs/remotes/origin/pr/*",
+                    ],
+                ),
+                (
+                    "ssh",
+                    "",
+                    &[clone, "k: remote set-url origin git@example.com:a/b.git"],
+                ),
+                (
+                    "other-host",
+                    "",
+                    &[clone, "k: config url.git@example.com:.insteadOf https://example.com/"],
+                ),
+                (
+                    "ahead-of-time",
+                    "",
+                    &[clone, "k: update-ref refs/prefetch/remotes/origin/lib origin/lib"],
+                ),
+                ("worktree", "", &[clone, "k: worktree add -q --detach ../w"]),
+                ("reftable", "", &["clone -q --ref-format=reftable {r} k"]),
+                (
+                    "reftable-worktree",
+                    "",
+                    &[
+                        "clone -q --ref-format=reftable {r} k",
+                        "k: worktree add -q --detach ../w",
+                    ],
+                ),
+                (
+                    "in-git",
+                    "",
+                    &[clone, "k: worktree add -q --detach .git/w"],
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn work_that_only_this_pc_has_is_found() {
+        let clone = "clone -q {r} k";
+        let source = "clone -q --bare {r} s.git";
+        let from_folder = "clone -q s.git k";
+        let here = "only one on another machine counts";
+        let shared = "not only it writes to";
+        let other = "on another branch";
+        check_cases(
+            "no",
+            &[
+                ("folder", here, &[source, from_folder]),
+                ("folder-gone", here, &[source, from_folder, "rm s.git"]),
+                (
+                    "folder-emptied",
+                    here,
+                    &[source, from_folder, "rm s.git", "init -q --bare s.git"],
+                ),
+                (
+                    "encoded",
+                    here,
+                    &[clone, "k: remote set-url origin file:///{d}/a%20b"],
+                ),
+                (
+                    "mapped-folder",
+                    here,
+                    &[
+                        source,
+                        from_folder,
+                        "k: config remote.origin.fetch +refs/heads/*:refs/remotes/company/*",
+                        "k: fetch -q",
+                    ],
+                ),
+                (
+                    "each-other",
+                    here,
+                    &[
+                        "clone -q {r} k/a",
+                        "clone -q k/a k/b",
+                        "k/a: remote set-url origin ../b",
+                    ],
+                ),
+                (
+                    "replaced",
+                    here,
+                    &[clone, "k: config url.{d}/.insteadOf https://example.com/"],
+                ),
+                (
+                    "replaced-for-push",
+                    here,
+                    &[
+                        clone,
+                        "k: config url.{d}/.pushInsteadOf https://example.com/",
+                    ],
+                ),
+                (
+                    "pushed-here",
+                    here,
+                    &[clone, "k: config remote.origin.pushurl {d}/s.git"],
+                ),
+                (
+                    "pushed-to-folder",
+                    here,
+                    &[
+                        clone,
+                        source,
+                        "config -f s.git/config core.longpaths true",
+                        "k: config remote.origin.pushurl {d}/s.git",
+                        "k: commit -q --allow-empty -m x",
+                        "k: push -q",
+                    ],
+                ),
+                (
+                    "pushed-here-word",
+                    here,
+                    &[clone, "k: config remote.origin.pushurl backup"],
+                ),
+                (
+                    "included",
+                    here,
+                    &[
+                        clone,
+                        "config -f more remote.origin.pushurl {d}/s.git",
+                        "k: config include.path {d}/more",
+                    ],
+                ),
+                (
+                    "own-settings",
+                    here,
+                    &[
+                        clone,
+                        "k: config extensions.worktreeConfig true",
+                        "k: config --worktree remote.origin.url {d}/s.git",
+                    ],
+                ),
+                (
+                    "worktree-settings",
+                    here,
+                    &[
+                        clone,
+                        "k: worktree add -q --detach ../w",
+                        "k: config extensions.worktreeConfig true",
+                        "w: config --worktree remote.origin.pushurl {d}/s.git",
+                    ],
+                ),
+                (
+                    "bundle",
+                    here,
+                    &[
+                        clone,
+                        "k: bundle create -q ../s.b main",
+                        "k: remote set-url origin ../s.b",
+                    ],
+                ),
+                (
+                    "tag",
+                    other,
+                    &[
+                        clone,
+                        "k: checkout -q --detach",
+                        "k: commit -q --allow-empty -m x",
+                        "k: tag wip",
+                    ],
+                ),
+                (
+                    "tag-gc",
+                    other,
+                    &[
+                        clone,
+                        "k: checkout -q --detach",
+                        "k: commit -q --allow-empty -m x",
+                        "k: tag wip",
+                        "k: gc -q",
+                    ],
+                ),
+                (
+                    "tag-fetched",
+                    other,
+                    &[
+                        clone,
+                        "clone -q {r} old",
+                        "old: commit -q --allow-empty -m x",
+                        "old: tag wip",
+                        "old: config core.longpaths true",
+                        "k: fetch -q ../old tag wip",
+                        "k: checkout -q wip",
+                        "k: pack-refs --all",
+                    ],
+                ),
+                (
+                    "tag-worktree",
+                    other,
+                    &[
+                        clone,
+                        "k: worktree add -q --detach ../w",
+                        "w: commit -q --allow-empty -m x",
+                        "w: tag wip",
+                        "k: worktree remove ../w",
+                        "k: checkout -q wip",
+                        "k: gc -q",
+                    ],
+                ),
+                (
+                    "tag-folder",
+                    here,
+                    &[
+                        "clone -q {r} old",
+                        "old: commit -q --allow-empty -m x",
+                        "old: tag wip",
+                        "clone -q --branch=wip old k",
+                    ],
+                ),
+                (
+                    "tag-no-remote",
+                    other,
+                    &["clone -q --branch=v2 {r} k", "k: remote remove origin"],
+                ),
+                (
+                    "tag-in-store",
+                    "submodule or worktree here",
+                    &[
+                        clone,
+                        MODULES,
+                        STORE_A,
+                        "x/a: checkout -q --detach",
+                        "x/a: commit -q --allow-empty -m x",
+                        "x/a: tag wip",
+                        "x/a: pack-refs --all",
+                        "rm x",
+                    ],
+                ),
+                (
+                    "dropped",
+                    other,
+                    &[
+                        "clone -q -b lib {r} k",
+                        "k: checkout -q --detach",
+                        "k: tag kept",
+                        "k: branch -q -D lib",
+                        "k: update-ref refs/remotes/origin/lib origin/main",
+                    ],
+                ),
+                (
+                    "five-stores",
+                    "Nested Git repository scan",
+                    &[
+                        clone,
+                        MODULES,
+                        STORE_A,
+                        STORE_B,
+                        STORE_C,
+                        STORE_D,
+                        "clone -q -n --separate-git-dir=k/.git/modules/e {r} x/e",
+                        "rm x",
+                    ],
+                ),
+                (
+                    "helper",
+                    "its address is unknown",
+                    &[clone, "k: config remote.origin.vcs x"],
+                ),
+                (
+                    "same-place",
+                    here,
+                    &[
+                        clone,
+                        "k: remote add old {d}/s.git",
+                        "k: config remote.old.fetch +refs/heads/*:refs/remotes/origin/*",
+                    ],
+                ),
+                (
+                    "same-by-short-name",
+                    here,
+                    &[
+                        clone,
+                        "k: remote add old {d}/s.git",
+                        "k: config remote.old.fetch refs/heads/x:remotes/origin/main",
+                    ],
+                ),
+                (
+                    "same-on-windows",
+                    here,
+                    &[clone, "k: remote add ORIGIN {d}/s.git"],
+                ),
+                (
+                    "over-branches",
+                    shared,
+                    &[
+                        clone,
+                        "k: config remote.origin.fetch +refs/heads/*:refs/heads/*",
+                    ],
+                ),
+                (
+                    "no-remote",
+                    other,
+                    &[clone, "k: config --remove-section remote.origin"],
+                ),
+                (
+                    "own-ref",
+                    other,
+                    &[
+                        clone,
+                        "k: commit -q --allow-empty -m x",
+                        "k: update-ref refs/remotes/mine/x HEAD",
+                        "k: reset -q --hard HEAD~1",
+                    ],
+                ),
+                (
+                    "removed-sub",
+                    here,
+                    &[
+                        clone,
+                        source,
+                        "k: checkout -q -b t2",
+                        "k: submodule --quiet add {d}/s.git sub",
+                        "k: commit -q -m add",
+                        "k: rm -q -f sub",
+                        "k: commit -q -m remove",
+                        "k: push -q -u origin t2",
+                    ],
+                ),
+                (
+                    "worktree-ref",
+                    "submodule or worktree here",
+                    &[
+                        "clone -q --ref-format=reftable {r} k",
+                        "k: worktree add -q --detach ../w",
+                        "w: commit -q --allow-empty -m x",
+                        "w: update-ref refs/worktree/mine HEAD",
+                        "w: checkout -q --detach HEAD~1",
+                    ],
+                ),
+                (
+                    "in-git",
+                    "1 untracked",
+                    &[
+                        clone,
+                        "k: worktree add -q --detach .git/w",
+                        "rm k/.git/worktrees/w/gitdir",
+                        "write k/.git/w/notes.txt",
+                    ],
+                ),
+                (
+                    "repo-in-git",
+                    other,
+                    &[
+                        clone,
+                        "clone -q {r} k/.git/backup",
+                        "k/.git/backup: commit -q --allow-empty -m x",
+                        "k/.git/backup: branch -q --unset-upstream",
+                        "k/.git/backup: checkout -q --detach origin/main",
+                    ],
+                ),
+                (
+                    "worktree-bisect",
+                    "submodule or worktree here",
+                    &[
+                        clone,
+                        "k: worktree add -q --detach ../w",
+                        "w: commit -q --allow-empty -m x",
+                        "w: update-ref refs/bisect/bad HEAD",
+                        "w: checkout -q --detach HEAD~1",
+                    ],
+                ),
+                (
+                    "bare-in-git",
+                    "Could not verify",
+                    &[clone, "clone -q --bare {r} k/.git/x.git"],
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn tells_other_machines_from_this_one() {
+        for address in [
+            "https://example.com/a/b.git",
+            "http://user:word@example.com:8080/a",
+            "ssh://git@example.com:22/a",
             "git@example.com:a/b.git",
-            "ssh://example.com/a",
+            "work:a/b",
+            "https://192.168.1.20/a",
+            "https://[2001:db8::1]:8443/a",
             "//server/share/a",
             r"\\server\share\a",
-            "ext::sh -c x",
+            "file://server/share/a",
+            "file:////server/share/a",
+            r"file://server\share\a",
+            "//192.168.1.20/share/a",
         ] {
-            assert_eq!(local(url), None, "{url}");
+            assert!(is_on_another_machine(address), "{address}");
         }
+        let this_pc = std::env::var("COMPUTERNAME").unwrap().to_lowercase();
+        let [by_ssh, by_share, by_file, by_domain] = [
+            "ssh://?/a",
+            "//?/share/a",
+            "file://?/share/a",
+            "//?.lan/share/a",
+        ]
+        .map(|address| address.replace('?', &this_pc));
+        for address in [
+            "",
+            "../a",
+            "a/b:c",
+            "C:/a",
+            r"C:\a",
+            r"\server\a",
+            "/server/share/a",
+            "file:///C:/a",
+            "file://C:/a",
+            "file:///server/share/a",
+            "file://localhost/C$/a",
+            "//localhost/C$/a",
+            r"\\LOCALHOST\C$\a",
+            "//127.0.0.1/C$/a",
+            "//0--1.ipv6-literal.net/C$/a",
+            "//./C:/a",
+            r"\\?\C:\a",
+            "//wsl$/Ubuntu/a",
+            "//wsl.localhost/Ubuntu/a",
+            "//",
+            "ext::sh -c x",
+            "other://example.com/a",
+            "https:///a",
+            "https://localhost/a",
+            "https://user@LOCALHOST.:8080/a",
+            "git@localhost:a",
+            "https://a.localhost/a",
+            "https://127.0.0.1/a",
+            "https://127.1/a",
+            "https://0x7f000001/a",
+            "https://0.0.0.0/a",
+            "https://[::1]/a",
+            "https://[::ffff:127.0.0.1]/a",
+            "https://ex%61mple.com/a",
+            &by_ssh,
+            &by_share,
+            &by_file,
+            &by_domain,
+        ] {
+            assert!(!is_on_another_machine(address), "{address}");
+        }
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_in_full_are_an_error() {
+        let Some((base, outer)) = pushed_outer_repo("settings") else {
+            return;
+        };
+        let read = || read_remote_settings(&outer, &[], Duration::from_secs(5));
+        assert_eq!(read().unwrap().remotes.len(), 1);
+        let config = outer.join(".git").join("config");
+        let text = fs::read_to_string(&config).unwrap();
+        let line = format!("\tpushurl = https://example.com/{}\n", "a".repeat(1000));
+        fs::write(
+            &config,
+            format!("{text}[remote \"origin\"]\n{}", line.repeat(2200)),
+        )
+        .unwrap();
+        assert!(read().is_err());
+        is_blocked(&outer, "could not read the repository's remotes");
+        fs::write(&config, format!("{text}[damaged")).unwrap();
+        assert!(read().is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4167,6 +4879,16 @@ mod tests {
         fs::remove_file(&grafts).unwrap();
         fixture_git(&repo, &["replace", "--graft", "HEAD", &made]);
         is_blocked(&repo, "another branch");
+        fixture_git(&repo, &["replace", "-d", "HEAD"]);
+        fixture_git(&repo, &["branch", "-q", "-D", "mine"]);
+        is_clear(&repo);
+        // The files of the last commit claim to be the ones that were just staged.
+        fs::write(repo.join("tracked.txt"), "changed\n").unwrap();
+        fixture_git(&repo, &["add", "."]);
+        let staged = fixture_git(&repo, &["write-tree"]);
+        fixture_git(&repo, &["replace", "HEAD^{tree}", &staged]);
+        assert_eq!(fixture_git(&repo, &["status", "--porcelain"]), "");
+        is_blocked(&repo, "1 modified");
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4191,19 +4913,19 @@ mod tests {
 
     #[test]
     fn a_removed_submodule_cannot_run_or_hide_anything() {
-        let Some((base, _)) = pushed_outer_repo("sub-hostile") else {
+        let Some((base, _)) = pushed_outer_repo("sh") else {
             return;
         };
         let library = pushed_clone(&base, &base.join("lib"), "lib");
         let host = pushed_clone(&base, &base.join("host"), "host");
-        let library = library.to_str().unwrap();
+        let library = &network(&library);
         fixture_git(&host, &["submodule", "--quiet", "add", library, "sub"]);
         fixture_git(&host, &["commit", "-q", "-m", "add"]);
         fixture_git(&host, &["rm", "-q", "-f", "sub"]);
         fixture_git(&host, &["commit", "-q", "-m", "remove"]);
         fixture_git(&host, &["push", "-q"]);
         let store = host.join(".git").join("modules").join("sub");
-        let git = |args: &[&str]| fixture_git(&store, &[IN_SUBMODULE_STORE, args].concat());
+        let git = |args: &[&str]| fixture_git(&store, &[IN_STORAGE, args].concat());
 
         // Its settings name commands. None of them runs.
         let marker = base.join("ran.txt");
@@ -4249,28 +4971,31 @@ mod tests {
 
     #[test]
     fn links_and_damage_in_a_repos_storage_are_named() {
-        let Some((base, _)) = pushed_outer_repo("storage") else {
+        let Some((base, outer)) = pushed_outer_repo("storage") else {
             return;
         };
         let repo = pushed_clone(&base, &base.join("k"), "k");
         let git_dir = repo.join(".git");
-        let elsewhere = base.join("elsewhere");
-        fs::create_dir_all(&elsewhere).unwrap();
-        // A link is not followed, wherever it is.
-        for (link, named) in [
-            ("modules", "modules"),
-            ("worktrees", "worktrees"),
-            (r"modules\m", "modules"),
-            (r"worktrees\w", "worktrees"),
-        ] {
-            let path = git_dir.join(link);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            junction(&path, &elsewhere);
-            let named = git_dir.join(named);
-            is_blocked(&repo, &format!("damaged or a link: {}", named.display()));
-            fs::remove_dir(&path).unwrap();
-            is_clear(&repo);
+        // A link is not followed, wherever it is, not even to another repository's history.
+        let empty = outer.join("work");
+        for elsewhere in [&outer.join(".git"), &empty] {
+            for (link, named) in [
+                ("modules", "modules"),
+                ("worktrees", "worktrees"),
+                (r"modules\m", "modules"),
+                (r"worktrees\w", "worktrees"),
+            ] {
+                let path = git_dir.join(link);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                junction(&path, elsewhere);
+                let named = git_dir.join(named);
+                is_blocked(&repo, &format!("damaged or a link: {}", named.display()));
+                fs::remove_dir(&path).unwrap();
+                let _ = fs::remove_dir(&named);
+                assert!(search_storage(&git_dir).unreadable.is_none());
+            }
         }
+        is_clear(&repo);
         let damaged = git_dir.join("modules").join("d");
         fs::create_dir_all(damaged.join("objects")).unwrap();
         fs::write(damaged.join("config"), "").unwrap();
@@ -4283,31 +5008,39 @@ mod tests {
         // There is an end to it, and that is not taken for an answer.
         fs::remove_file(damaged.join("config")).unwrap();
         assert!(search_storage(&git_dir).unreadable.is_none());
-        for i in 0..65 {
+        for i in 0..5 {
             let history = git_dir.join("modules").join(i.to_string());
             fs::create_dir_all(history.join("objects")).unwrap();
             fs::write(history.join("HEAD"), "").unwrap();
         }
         let found = search_storage(&git_dir);
-        assert!(found.incomplete && found.submodules.len() == 64);
+        assert!(found.incomplete && found.submodules.len() == 4);
+        let modules = git_dir.join("modules");
+        fs::remove_dir_all(&modules).unwrap();
+        for i in 0..200 {
+            fs::create_dir_all(modules.join(i.to_string())).unwrap();
+        }
+        assert!(search_storage(&git_dir).incomplete);
+        fs::remove_dir(modules.join("0")).unwrap();
+        assert!(!search_storage(&git_dir).incomplete);
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn the_history_of_a_removed_submodule_is_checked() {
-        let Some((base, _)) = pushed_outer_repo("removed-sub") else {
+        let Some((base, _)) = pushed_outer_repo("rs") else {
             return;
         };
-        let library = pushed_clone(&base, &base.join("library"), "library");
-        let host = pushed_clone(&base, &base.join("host"), "host");
+        let library = pushed_clone(&base, &base.join("l"), "l");
+        let host = pushed_clone(&base, &base.join("h"), "h");
         let names = |rep: &RepoSafety, store: &Path| {
             let end = format!("may not be on a remote: {}", store.display());
             rep.warnings.iter().any(|w| w.ends_with(&end))
         };
         // Adds a submodule, runs `work` in it and removes it again. Its history stays.
         let add_and_remove = |name: &str, work: &dyn Fn(&Path)| {
-            let library = library.to_str().unwrap();
+            let library = &network(&library);
             fixture_git(&host, &["submodule", "--quiet", "add", library, name]);
             fixture_git(&host, &["commit", "-q", "-m", "add"]);
             work(&host.join(name));
@@ -4324,13 +5057,13 @@ mod tests {
 
         // Everything in the first one is on its remote. Its settings still name the folder
         // that is gone, which stops Git when it runs there.
-        let pushed = add_and_remove("libs/pushed", &|_| {});
+        let pushed = add_and_remove("s/p", &|_| {});
         let config = fs::read_to_string(pushed.join("config")).unwrap();
-        assert!(config.contains("worktree = ../../../../libs/pushed"));
+        assert!(config.contains("worktree = ../../../../s/p"));
         let rep = repo_safety(&host);
         assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
 
-        let local = add_and_remove("libs/local", &|sub| {
+        let local = add_and_remove("s/l", &|sub| {
             fixture_git(sub, &["commit", "-q", "--allow-empty", "-m", "only here"]);
         });
         for path in [&host, &host.join(".git"), &local] {
@@ -4356,9 +5089,9 @@ mod tests {
         // a linked worktree of a submodule.
         let modules = host.join(".git").join("modules");
         for moved in [
-            pushed.join("modules").join("inner"),
-            host.join(".git").join(r"worktrees\gone\modules\inner"),
-            pushed.join(r"worktrees\w\modules\inner"),
+            pushed.join("modules").join("i"),
+            host.join(".git").join(r"worktrees\g\modules\i"),
+            pushed.join(r"worktrees\w\modules\i"),
         ] {
             fs::create_dir_all(moved.parent().unwrap()).unwrap();
             fs::rename(&local, &moved).unwrap();
@@ -4404,6 +5137,15 @@ mod tests {
             assert!(rep.is_git_repo, "{name}");
             assert!(!rep.safe_to_delete_target, "{name}");
         }
+
+        // A folder with too many of them is never searched in full.
+        let many = base.join("many");
+        for i in 0..MAX_REPOS {
+            assert!(!find_git_roots_below(&many, false).1 || i == 0);
+            fs::create_dir_all(many.join(i.to_string()).join(".git")).unwrap();
+        }
+        assert!(find_git_roots_below(&many, false).1);
+        assert!(repo_safety(&many).scan_truncated);
 
         // A dependency tree of ordinary size stays rebuildable.
         let project = base.join("project");
