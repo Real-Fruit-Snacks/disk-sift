@@ -1302,7 +1302,14 @@ fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String,
     // submodules are enumerated and vetted individually via `collect_gitlink_submodules`.
     let (out, _) = run_git_bounded(
         repo_root,
-        &["status", "--porcelain=v1", "-b", "--ignore-submodules=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-b",
+            "--ignore-submodules=all",
+            // The repository's `status.showUntrackedFiles` could leave them out.
+            "--untracked-files=normal",
+        ],
         timeout,
     )?;
     Ok(out)
@@ -3005,6 +3012,22 @@ mod tests {
         assert!(fixture_git(&partial, &missing).contains('?'));
         let rep = repo_safety(&partial);
         assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn untracked_files_count_even_when_the_repo_hides_them() {
+        let Some((base, _)) = pushed_outer_repo("hidden-untracked") else {
+            return;
+        };
+        let repo = pushed_clone(&base, &base.join("hides"), "hides");
+        fixture_git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        assert!(repo_safety(&repo).safe_to_delete_target);
+        fs::write(repo.join("unsaved.txt"), "new\n").unwrap();
+        let rep = repo_safety(&repo);
+        assert_eq!(rep.untracked_files, 1);
+        assert!(!rep.safe_to_delete_target);
 
         let _ = fs::remove_dir_all(&base);
     }
