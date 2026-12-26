@@ -2,7 +2,7 @@
 
 Disk Sift releases use `vX.Y.Z` tags.
 
-## Unreleased
+## 0.5.3
 
 - Keep a project from being called safe to delete when commits are left only in a removed submodule.
 - Find more work that `git status` doesn't show, and hold the folder back for it: files in the place of a submodule that isn't checked out, files and submodules marked `skip-worktree` or `assume-unchanged`, an unfinished rebase or merge, worktrees inside `.git`, files below very long paths and folders inside a bare repository.
