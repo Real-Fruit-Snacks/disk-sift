@@ -35,6 +35,9 @@ const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_REPARSE_POINT: u32 = 0xC0;
 const ATTR_END: u32 = 0xFFFF_FFFF;
+/// `IO_REPARSE_TAG_WOF`, on a file that `compact /exe` or CompactOS compressed. Windows hides it
+/// from programs, so a folder walk sees an ordinary file.
+const TAG_COMPRESSED: u32 = 0x8000_0017;
 
 struct Handle(HANDLE);
 impl Drop for Handle {
@@ -342,7 +345,10 @@ fn parse_record(rec: &[u8]) -> Option<Parsed> {
                     let c_off = u16_le(attr, 20) as usize;
                     let c_len = u32_le(attr, 16) as usize;
                     if c_off + c_len <= attr.len() && c_len >= 4 {
-                        reparse_tag = u32_le(attr, c_off);
+                        let tag = u32_le(attr, c_off);
+                        if tag != TAG_COMPRESSED {
+                            reparse_tag = tag;
+                        }
                     }
                 } else if non_resident {
                     reparse_non_resident = true;
@@ -1148,6 +1154,176 @@ mod tests {
             panic!("expected cloud file entry");
         };
         assert_ne!(cf.flags & FLAG_CLOUD, 0);
+    }
+
+    /// Adds an attribute at the end of a record.
+    fn add(rec: &mut [u8], attribute: &[u8]) {
+        let mut off = u16_le(rec, 20) as usize;
+        while u32_le(rec, off) != ATTR_END {
+            off += u32_le(rec, off + 4) as usize;
+        }
+        let end = off + attribute.len();
+        rec[off..end].copy_from_slice(attribute);
+        rec[end..end + 4].copy_from_slice(&ATTR_END.to_le_bytes());
+    }
+
+    /// A `$DATA` stream outside its record. A sparse one also says how much it really takes.
+    fn stream(name: &str, size: u64, alloc: u64, sparse: Option<u64>) -> Vec<u8> {
+        let header = if sparse.is_some() { 72 } else { 64 };
+        let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let runs = (header + name.len()).next_multiple_of(8);
+        let mut a = vec![0u8; runs + 8];
+        let len = a.len() as u32;
+        a[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        a[4..8].copy_from_slice(&len.to_le_bytes());
+        a[8] = 1;
+        a[9] = (name.len() / 2) as u8;
+        a[10..12].copy_from_slice(&(header as u16).to_le_bytes());
+        a[32..34].copy_from_slice(&(runs as u16).to_le_bytes());
+        a[40..48].copy_from_slice(&alloc.to_le_bytes());
+        a[48..56].copy_from_slice(&size.to_le_bytes());
+        if let Some(taken) = sparse {
+            a[12..14].copy_from_slice(&0x8000u16.to_le_bytes());
+            a[64..72].copy_from_slice(&taken.to_le_bytes());
+        }
+        a[header..header + name.len()].copy_from_slice(&name);
+        a
+    }
+
+    /// A file as `compact /exe:lzx` leaves it: the contents are in a second stream, the first is
+    /// a hole of the full size, and a reparse point tells Windows to put them together.
+    fn compressed_file(name: &str) -> Vec<u8> {
+        let mut rec = build_record(
+            false,
+            0,
+            Some(0x20),
+            Some((name, 1, NTFS_ROOT_REC)),
+            None,
+            Some(TAG_COMPRESSED),
+        );
+        add(&mut rec, &stream("", 100_000, 102_400, Some(0)));
+        add(&mut rec, &stream("WofCompressedData", 9_000, 12_288, None));
+        rec
+    }
+
+    #[test]
+    fn a_file_compressed_by_windows_is_no_link_and_takes_its_compressed_size() {
+        let Some(Parsed::Entry(e)) = parse_record(&compressed_file("tool.exe")) else {
+            panic!("expected a file");
+        };
+        assert_eq!((e.size, e.alloc, e.flags), (100_000, 12_288, 0));
+
+        // The same when the streams did not fit in the file's first record.
+        let base = build_record(
+            false,
+            0,
+            Some(0x20),
+            Some(("tool.exe", 1, NTFS_ROOT_REC)),
+            None,
+            None,
+        );
+        let mut more = build_record(false, 42, None, None, None, Some(TAG_COMPRESSED));
+        add(&mut more, &stream("", 100_000, 102_400, Some(0)));
+        add(&mut more, &stream("WofCompressedData", 9_000, 12_288, None));
+        let mut records = Records::default();
+        let (Some(Parsed::Entry(base)), Some(Parsed::Ext(more))) =
+            (parse_record(&base), parse_record(&more))
+        else {
+            panic!("expected a file and the rest of it");
+        };
+        records.push(42, base).unwrap();
+        merge_extensions(&mut records, vec![more]);
+        let e = records.get(42).unwrap();
+        assert_eq!((e.size, e.alloc, e.flags), (100_000, 12_288, 0));
+
+        // Another stream of a file is not its compressed contents.
+        let mut other = build_record(
+            false,
+            0,
+            None,
+            Some(("a.txt", 1, NTFS_ROOT_REC)),
+            None,
+            None,
+        );
+        add(&mut other, &stream("", 5_000, 8_192, Some(4_096)));
+        add(
+            &mut other,
+            &stream("WofCompressedDatb", 9_000, 12_288, None),
+        );
+        add(&mut other, &stream("notes", 9_000, 12_288, None));
+        let Some(Parsed::Entry(e)) = parse_record(&other) else {
+            panic!("expected a file");
+        };
+        assert_eq!((e.size, e.alloc, e.flags), (5_000, 4_096, 0));
+    }
+
+    #[test]
+    fn a_link_stays_a_link_wherever_its_tag_is() {
+        let named = |tag| {
+            build_record(
+                true,
+                0,
+                None,
+                Some(("Documents", 1, NTFS_ROOT_REC)),
+                None,
+                tag,
+            )
+        };
+        let mut far = named(None);
+        let mut outside = vec![0u8; 64];
+        outside[0..4].copy_from_slice(&ATTR_REPARSE_POINT.to_le_bytes());
+        outside[4..8].copy_from_slice(&64u32.to_le_bytes());
+        outside[8] = 1;
+        add(&mut far, &outside);
+        let mut rest = build_record(true, 42, None, None, None, None);
+        add(&mut rest, &outside);
+        for (first, rest, flags) in [
+            (named(Some(0xA000_0003)), None, FLAG_DIR | FLAG_LINK),
+            (named(Some(0x9000_601A)), None, FLAG_DIR | FLAG_CLOUD),
+            (far, None, FLAG_DIR | FLAG_LINK),
+            (named(None), Some(rest), FLAG_DIR | FLAG_LINK),
+            (
+                named(None),
+                Some(build_record(true, 42, None, None, None, Some(0xA000_0003))),
+                FLAG_DIR | FLAG_LINK,
+            ),
+            (
+                named(None),
+                Some(build_record(true, 42, None, None, None, Some(0x9000_601A))),
+                FLAG_DIR | FLAG_CLOUD,
+            ),
+        ] {
+            let mut records = Records::default();
+            let Some(Parsed::Entry(entry)) = parse_record(&first) else {
+                panic!("expected a folder");
+            };
+            records.push(42, entry).unwrap();
+            let rest = rest.map(|r| match parse_record(&r) {
+                Some(Parsed::Ext(ext)) => ext,
+                _ => panic!("expected the rest of a folder"),
+            });
+            merge_extensions(&mut records, rest.into_iter().collect());
+            assert_eq!(records.get(42).unwrap().flags, flags);
+        }
+    }
+
+    #[test]
+    fn a_damaged_record_is_read_without_a_crash() {
+        let mut whole = compressed_file("tool.exe");
+        whole[4..6].copy_from_slice(&48u16.to_le_bytes());
+        whole[6..8].copy_from_slice(&3u16.to_le_bytes());
+        for len in 0..whole.len() {
+            let _ = parse_record(&whole[..len]);
+        }
+        for at in 0..whole.len() {
+            for value in [0, 1, 0x3F, 0x7F, 0x80, 0xFE, 0xFF] {
+                let mut rec = whole.clone();
+                rec[at] = value;
+                let _ = parse_record(&rec);
+                let _ = parse_numbered(100, &mut rec);
+                let _ = mft_data_runs(&rec);
+            }
+        }
     }
 
     #[test]
