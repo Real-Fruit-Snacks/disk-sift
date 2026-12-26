@@ -924,6 +924,18 @@ fn find_git_root_upward(start: &Path) -> Option<PathBuf> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Some(cur),
         }
+        // A bare repository has no `.git`. A `.git` folder looks the same, but it belongs to
+        // the folder around it.
+        let is_dot_git = cur
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(".git"));
+        if !is_dot_git
+            && ["HEAD", "objects", "refs"]
+                .iter()
+                .all(|name| !is_missing(&cur.join(name)))
+        {
+            return Some(cur);
+        }
         if !cur.pop() {
             break;
         }
@@ -3913,6 +3925,26 @@ mod tests {
         ] {
             assert_eq!(clone_source(&log, head), None, "{log:?}");
         }
+    }
+
+    #[test]
+    fn a_folder_inside_a_bare_repo_is_not_safe() {
+        let Some((base, outer)) = pushed_outer_repo("in-bare") else {
+            return;
+        };
+        let bare = base.join("remote.git");
+        for path in [
+            &bare,
+            &bare.join("objects"),
+            &bare.join("refs").join("heads"),
+        ] {
+            is_blocked(path, "Could not verify");
+            assert!(repo_safety(path).is_git_repo);
+        }
+        // A `.git` folder has the same things in it and belongs to its checkout.
+        is_clear(&outer.join(".git").join("objects"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
