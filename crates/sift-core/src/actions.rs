@@ -2387,4 +2387,194 @@ mod tests {
         drop(_guard);
         let _ = std::fs::remove_dir_all(&pbase);
     }
+
+    fn fixture(name: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!("sift-act-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    fn read_only(path: &Path) {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// Opens a file so that nothing else can open or delete it.
+    fn lock(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[test]
+    fn clearing_and_deleting_leave_what_links_lead_to() {
+        let base = fixture("links");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        std::fs::write(outside.join("sub").join("keep.txt"), b"keep").unwrap();
+        let intact =
+            || outside.join("keep.txt").is_file() && outside.join("sub").join("keep.txt").is_file();
+        let fill = |dir: &Path| {
+            let deep = dir.join("a").join("b");
+            std::fs::create_dir_all(&deep).unwrap();
+            junction(&dir.join("link"), &outside);
+            junction(&deep.join("link"), &outside);
+            for file in [dir.join("file.bin"), deep.join("file.bin")] {
+                std::fs::write(&file, vec![1u8; 4096]).unwrap();
+                read_only(&file);
+            }
+            read_only(&deep);
+        };
+
+        let cache = base.join("cache");
+        fill(&cache);
+        let out = clear_contents(cache.to_str().unwrap());
+        assert!(out.ok && out.skipped == 0, "{out:?}");
+        assert!(out.freed >= 8192, "{out:?}");
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        assert!(intact());
+
+        let folder = base.join("folder");
+        fill(&folder);
+        let out = delete_permanent_at_lex(folder.to_str().unwrap());
+        assert!(out.ok && out.skipped == 0, "{out:?}");
+        assert!(!folder.exists());
+        assert!(intact());
+
+        // A link in place of the folder is refused, or its target would be emptied.
+        let link = base.join("cache-link");
+        junction(&link, &outside);
+        let out = clear_contents(link.to_str().unwrap());
+        assert!(!out.ok && out.message.contains("link or junction"));
+        assert!(intact());
+
+        std::fs::remove_dir(&link).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clearing_skips_files_in_use_and_refuses_what_is_not_a_folder() {
+        let base = fixture("in-use");
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let locked = [base.join("locked.bin"), sub.join("locked.bin")];
+        for file in &locked {
+            std::fs::write(file, vec![1u8; 4096]).unwrap();
+        }
+        std::fs::write(sub.join("free.bin"), vec![1u8; 8192]).unwrap();
+        let guards = locked.each_ref().map(|file| lock(file));
+
+        let out = clear_contents(base.to_str().unwrap());
+        assert!(out.ok, "{out:?}");
+        assert_eq!((out.freed, out.skipped), (8192, 2), "{out:?}");
+        assert!(out.message.contains("2 items in use were skipped"));
+        assert!(!sub.join("free.bin").exists());
+        // With only a locked file left, nothing is gone and the outcome says so.
+        for path in [&sub, &locked[0]] {
+            let out = delete_permanent_at_lex(path.to_str().unwrap());
+            assert!(!out.ok && out.freed == 0, "{out:?}");
+        }
+        drop(guards);
+        assert!(locked.iter().all(|file| file.is_file()));
+
+        for path in [&locked[0], &base.join("missing")] {
+            let out = clear_contents(path.to_str().unwrap());
+            assert!(!out.ok && out.message.contains("could not open"), "{out:?}");
+        }
+        assert!(locked[0].is_file());
+        assert!(!clear_contents(r"relative\folder").ok);
+        let out = delete_permanent_at_lex(base.join("missing").to_str().unwrap());
+        assert!(!out.ok && out.message.contains("no longer exists"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn protects_system_and_profile_folders_on_every_drive() {
+        for path in [
+            r"Q:\",
+            r"Q:\windows\System32",
+            r"Q:\PROGRAM FILES (x86)\App",
+            r"Q:\ProgramData",
+            r"Q:\ProgramData\Microsoft\x",
+            r"Q:\System Volume Information",
+            r"Q:\Recovery\WindowsRE",
+            r"Q:\$Recycle.Bin\S-1-5-21",
+            r"Q:\bootmgr",
+            r"Q:\swapfile.sys",
+            r"Q:\Users",
+            r"Q:\Users\Al",
+            r"Q:\users\al\ONEDRIVE",
+            r"Q:\Users\Al\AppData",
+            r"Q:\Users\Al\AppData\LocalLow",
+            r"Q:\Users\Al\AppData\Roaming\Windows",
+            r"Q:\Users\Al\AppData\Local\Packages",
+        ] {
+            assert!(check_protected_normalized(path).is_some(), "{path}");
+        }
+        for path in [
+            r"Q:\Windows Kits",
+            r"Q:\Program Files Backup",
+            r"Q:\ProgramData\Vendor",
+            r"Q:\bootmgr.bak",
+            r"Q:\Users\Al\Desktop2",
+            r"Q:\Users\Al\Documents\old.zip",
+            r"Q:\Users\Al\AppData\Local\Vendor",
+            r"Q:\Users\Al\AppData\Local\Packages\Vendor.App",
+        ] {
+            assert_eq!(check_protected_normalized(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_link_above_a_network_target_is_found() {
+        let base = fixture("ancestors");
+        let base = std::path::PathBuf::from(final_dos_path(base.to_str().unwrap(), true).unwrap());
+        let base = normalize_target_lexical(base.to_str().unwrap()).unwrap();
+        let base = Path::new(&base);
+        let real = base.join("real");
+        std::fs::create_dir_all(real.join("sub")).unwrap();
+        junction(&base.join("link"), &real);
+        let above = |path: &Path| has_unverified_ancestor_link(path.to_str().unwrap());
+        assert_eq!(above(&real.join("sub").join("file")), Ok(false));
+        assert_eq!(above(&base.join("link").join("sub").join("file")), Ok(true));
+        // The link itself is only a leaf here. Callers look at that one on their own.
+        assert_eq!(above(&base.join("link")), Ok(false));
+        assert_eq!(above(&base.join("missing").join("file")), Err(()));
+        assert_eq!(above(Path::new("file")), Err(()));
+
+        // What a link on a share leads to has to be on a share too.
+        let leads_to = |nt: &str, normalized| {
+            verify_network_target_with_nt(Some((format!(r"\Device\{nt}"), normalized)))
+        };
+        assert_eq!(verify_network_target_with_nt(None), Ok(None));
+        assert_eq!(
+            leads_to(r"Mup\nas\home\work", true),
+            Ok(Some(r"\\nas\home\work".into()))
+        );
+        assert_eq!(leads_to(r"hgfs\home\work", false), Ok(None));
+        for (nt, normalized) in [
+            (r"HarddiskVolume3\Windows", true),
+            (r"Mup\nas\C$\Windows", true),
+            (r"Mup\nas\home\WORK~1", false),
+            (r"hgfs\home\WORK~1", false),
+        ] {
+            assert!(leads_to(nt, normalized).is_err(), "{nt}");
+        }
+
+        std::fs::remove_dir(base.join("link")).unwrap();
+        let _ = std::fs::remove_dir_all(base);
+    }
 }

@@ -819,4 +819,314 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    fn fixture(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("sift-pol-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    /// Dates a file or folder `days` back.
+    fn age(path: &Path, days: u64) {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(days * 86_400))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_junction_does_not_lead_around_a_protected_path() {
+        let base = fixture("junction");
+        let real = base.join("real");
+        let link = base.join("link");
+        fs::create_dir_all(real.join("inside")).unwrap();
+        fs::create_dir_all(base.join("other")).unwrap();
+        junction(&link, &real);
+        let blocks = |pinned: &Path, target: &Path| {
+            let pol = Policy {
+                protected_paths: vec![pinned.to_string_lossy().into_owned()],
+                ..Policy::default()
+            }
+            .sanitize()
+            .unwrap();
+            pol.policy_reason(target.to_str().unwrap(), None, false)
+        };
+
+        // The real folder is pinned and the target is written through the link.
+        assert!(blocks(&real, &link).is_some());
+        assert!(blocks(&real, &link.join("inside")).is_some());
+        assert!(blocks(&real.join("inside"), &link).is_some());
+        // The link is pinned and the target is what it leads to.
+        assert!(blocks(&link, &real).is_some());
+        assert!(blocks(&link, &real.join("inside")).is_some());
+        assert!(blocks(&link.join("inside"), &real).is_some());
+        // Neither touches the folder beside them.
+        assert_eq!(blocks(&link, &base.join("other")), None);
+        assert_eq!(blocks(&real, &base.join("other")), None);
+
+        fs::remove_dir(&link).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_old_folders_pass_the_minimum_age() {
+        let base = fixture("age");
+        let old = base.join("old");
+        let file = old.join("deep").join("file.txt");
+        fs::create_dir_all(old.join("deep")).unwrap();
+        fs::write(&file, b"x").unwrap();
+        let pol = Policy {
+            min_age_days: Some(30),
+            ..Policy::default()
+        };
+        let why = || pol.policy_reason(old.to_str().unwrap(), None, true);
+        for path in [&file, &old.join("deep"), &old] {
+            age(path, 60);
+        }
+        assert_eq!(why(), None);
+        // One newer file is enough, however deep it is and whatever its folders say.
+        age(&file, 10);
+        assert!(why().is_some_and(|w| w.contains("contains item modified")));
+        age(&file, 60);
+        assert_eq!(why(), None);
+        // The folder itself counts too. Compressing is not held back by age.
+        age(&old, 10);
+        assert!(why().is_some_and(|w| w.starts_with("modified within")));
+        assert_eq!(pol.policy_reason(old.to_str().unwrap(), None, false), None);
+
+        // A scan that saw something newer than the disk shows now counts as well.
+        age(&old, 60);
+        let now = (now_unix() as u64 + 11_644_473_600) * 10_000_000;
+        let tree = Tree {
+            nodes: vec![crate::tree::Node {
+                name: old.to_string_lossy().into_owned().into_boxed_str(),
+                parent: crate::tree::NO_PARENT,
+                first_child: 0,
+                child_count: 0,
+                size: 0,
+                alloc: 0,
+                files: 0,
+                modified: now,
+                accessed: 0,
+                flags: crate::tree::FLAG_DIR,
+            }],
+        };
+        assert!(pol
+            .policy_reason(old.to_str().unwrap(), Some(&tree), true)
+            .is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_protected_file_type_counts_by_its_last_extension_only() {
+        let base = fixture("types");
+        let pol = Policy {
+            protected_extensions: vec!["KDBX".into(), " .env ".into(), "kdbx".into(), " ".into()],
+            ..Policy::default()
+        }
+        .sanitize()
+        .unwrap();
+        assert_eq!(pol.protected_extensions, ["kdbx", "env"]);
+        let why = |name: &str| {
+            let path = base.join(name);
+            fs::write(&path, b"x").unwrap();
+            pol.policy_reason(path.to_str().unwrap(), None, false)
+        };
+        for name in ["vault.KDBX", "a.b.kdbx", ".env", "prod.env"] {
+            assert!(why(name).is_some(), "{name}");
+        }
+        for name in ["kdbx", "vault.kdbx.txt", "env.txt", "plain"] {
+            assert_eq!(why(name), None, "{name}");
+        }
+        // What a junction leads to stays, so it does not hold up the folder with the link.
+        let outside = base.join("outside");
+        let folder = base.join("folder");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(outside.join("a.kdbx"), b"x").unwrap();
+        junction(&folder.join("link"), &outside);
+        let check = |path: &Path| pol.policy_reason(path.to_str().unwrap(), None, false);
+        assert_eq!(check(&folder), None);
+        assert!(check(&outside).is_some());
+
+        fs::remove_dir(folder.join("link")).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_policy_file_with_bad_values_blocks_everything() {
+        let base = fixture("values");
+        let file = base.join("policy.json");
+        let target = base.join("ordinary.tmp");
+        fs::write(&target, b"x").unwrap();
+        let blocked = |json: &str| {
+            fs::write(&file, json).unwrap();
+            let pol = load_from(&file);
+            let why = pol.check_path(target.to_str().unwrap(), None, false);
+            assert_eq!(pol.is_fail_closed(), why.is_some(), "{json}");
+            pol.is_fail_closed()
+        };
+        let many = |n: usize, item: &dyn Fn(usize) -> String| {
+            let items: Vec<String> = (0..n).map(|i| format!("{:?}", item(i))).collect();
+            items.join(",")
+        };
+        let paths = |n| many(n, &|i| format!(r"D:\Keep\{i}"));
+        let types = |n| many(n, &|i| format!("x{i}"));
+
+        for json in [
+            "",
+            "5",
+            r#"{"protected_paths":["relative\\folder"]}"#,
+            r#"{"protected_paths":["D:\\Keep\\..\\Other"]}"#,
+            r#"{"protected_paths":"D:\\Keep"}"#,
+            r#"{"protected_extensions":["*"]}"#,
+            r#"{"protected_extensions":["a/b"]}"#,
+            r#"{"protected_extensions":["abcdefghijklmnopqrstuvwxyz"]}"#,
+            r#"{"min_age_days":3651}"#,
+            r#"{"min_age_days":-1}"#,
+            r#"{"protect_dirty_git_repos":"no"}"#,
+        ] {
+            assert!(blocked(json), "{json}");
+        }
+        assert!(blocked(&format!(
+            r#"{{"protected_paths":[{}]}}"#,
+            paths(257)
+        )));
+        assert!(blocked(&format!(
+            r#"{{"protected_extensions":[{}]}}"#,
+            types(129)
+        )));
+        assert!(!blocked(&format!(
+            r#"{{"protected_paths":[{}]}}"#,
+            paths(256)
+        )));
+        assert!(!blocked(&format!(
+            r#"{{"protected_extensions":[{}]}}"#,
+            types(128)
+        )));
+
+        // Settings that are left out are the careful ones, and a file cannot claim an error.
+        assert!(!blocked(r#"{"load_error":"made up"}"#));
+        assert!(load_from(&file).protect_dirty_git_repos);
+        // Something that is there but cannot be read is not the same as no file.
+        fs::remove_file(&file).unwrap();
+        assert_eq!(load_from(&file), Policy::default());
+        fs::create_dir(&file).unwrap();
+        assert!(load_from(&file).is_fail_closed());
+        // Bad values are not saved over a good file.
+        let bad = Policy {
+            min_age_days: Some(4000),
+            ..Policy::default()
+        };
+        let good = base.join("good.json");
+        save_to(&good, &Policy::default()).unwrap();
+        assert!(save_to(&good, &bad).is_err());
+        assert_eq!(load_from(&good), Policy::default());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_suggestion_is_hidden_when_the_policy_blocks_its_action() {
+        let base = fixture("suggestion");
+        let kept = base.join("kept");
+        let other = base.join("other");
+        fs::create_dir_all(&kept).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let pol = Policy {
+            protected_paths: vec![text(&kept)],
+            ..Policy::default()
+        }
+        .sanitize()
+        .unwrap();
+        let app = |id: &str, location: Option<String>| App {
+            id: id.into(),
+            name: id.into(),
+            publisher: String::new(),
+            version: String::new(),
+            size: 0,
+            size_measured: false,
+            installed: None,
+            install_location: location,
+            uninstall: None,
+            quiet_uninstall: None,
+            icon: None,
+            icon_index: 0,
+            per_user: false,
+            store: false,
+            package_full_name: None,
+            source: "Desktop",
+            is_game: false,
+            last_used: None,
+            last_used_source: None,
+            launch_count: None,
+        };
+        let apps = [
+            app("kept", Some(text(&kept.join("bin")))),
+            app("other", Some(text(&other))),
+            app("nowhere", None),
+        ];
+        let blocks = |pol: &Policy, action: Action| {
+            let s = Suggestion {
+                id: "x".into(),
+                category: "Test",
+                title: "x".into(),
+                path: None,
+                bytes: 0,
+                reason: String::new(),
+                risk: crate::rules::Risk::Review,
+                action,
+                modified: None,
+            };
+            pol.blocks_suggestion(&s, None, &apps)
+        };
+        for path in [text(&kept), text(&base)] {
+            assert!(blocks(&pol, Action::Recycle { path: path.clone() }));
+            assert!(blocks(&pol, Action::ClearContents { path: path.clone() }));
+            assert!(blocks(&pol, Action::DeletePermanent { path: path.clone() }));
+            assert!(!blocks(&pol, Action::Reveal { path }));
+        }
+        let uninstall = |id: &str| Action::Uninstall { app_id: id.into() };
+        assert!(blocks(&pol, uninstall("kept")));
+        let rest = || {
+            [
+                Action::Recycle { path: text(&other) },
+                uninstall("other"),
+                uninstall("nowhere"),
+                Action::EmptyRecycleBin,
+            ]
+        };
+        for action in rest() {
+            let name = format!("{action:?}");
+            assert!(!blocks(&pol, action), "{name}");
+        }
+        // Without a readable policy nothing that changes the disk is offered.
+        let broken = Policy::fail_closed("damaged");
+        for action in rest() {
+            let name = format!("{action:?}");
+            assert!(blocks(&broken, action), "{name}");
+        }
+        assert!(!blocks(&broken, Action::Reveal { path: text(&other) }));
+        assert!(!blocks(&broken, Action::None));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

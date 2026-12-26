@@ -3147,6 +3147,118 @@ mod tests {
     }
 
     #[test]
+    fn a_receipt_tells_what_was_done_declined_and_refused() {
+        let base = std::env::temp_dir().join(format!("sift-exec-mix-{}", std::process::id()));
+        let plans_dir = base.join("plans");
+        let _ = std::fs::remove_dir_all(&base);
+        let file = |path: &str| {
+            let path = base.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![5u8; 4096]).unwrap();
+            path
+        };
+        let junk = file(r"Temp\cache.tmp");
+        let declined = file("declined.bin");
+        let pinned = file(r"pinned\keep.bin");
+        let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+        let mut env = Env::from_process();
+        env.temp = text(&base.join("Temp"));
+        let action = |action| plans::ProposedPlanItem {
+            title: String::new(),
+            category: String::new(),
+            reason: String::new(),
+            action,
+        };
+        let proposed = || {
+            vec![
+                action(PlanAction::Recycle {
+                    path: text(&declined),
+                }),
+                action(PlanAction::CompressLzx {
+                    path: text(&pinned),
+                }),
+                action(PlanAction::ClearContents {
+                    path: env.temp.clone(),
+                }),
+            ]
+        };
+        let pol = Policy::default();
+        let stage = || {
+            plans::stage_plan_in(
+                &plans_dir,
+                "Mixed",
+                "",
+                None,
+                proposed(),
+                None,
+                &[],
+                &pol,
+                &env,
+            )
+            .unwrap()
+        };
+        let state = AppState::default();
+        let run = |plan: &CleanupPlan, approved: &[&str], pol: &Policy| {
+            let approved = approved.iter().map(|id| id.to_string()).collect();
+            execute_plan_in_dir(
+                &plans_dir,
+                &plan.id,
+                &approved,
+                &state,
+                &[],
+                pol,
+                &env,
+                None,
+            )
+            .unwrap()
+        };
+
+        // Nothing is approved, and an id that is not in the plan changes nothing either.
+        let plan = run(&stage(), &["item-9"], &pol);
+        assert_eq!(plan.status, PlanStatus::Dismissed);
+        let receipt = plan.receipt.unwrap();
+        assert_eq!((receipt.approved_count, receipt.declined_count), (0, 3));
+        assert!(junk.exists() && declined.exists());
+
+        // The folder was put off limits after the plan was made.
+        let plan = stage();
+        let stricter = Policy {
+            protected_paths: vec![text(&base.join("pinned"))],
+            ..Policy::default()
+        };
+        let plan = run(&plan, &["item-2", "item-3"], &stricter);
+        assert_eq!(plan.status, PlanStatus::PartiallyCompleted);
+        let receipt = plan.receipt.as_ref().unwrap();
+        assert_eq!(
+            (
+                receipt.approved_count,
+                receipt.declined_count,
+                receipt.failed_count
+            ),
+            (2, 1, 1)
+        );
+        let of = |id: &str| receipt.results.iter().find(|r| r.item_id == id).unwrap();
+        assert_eq!(of("item-1").status, PlanItemStatus::Declined);
+        assert_eq!(of("item-2").status, PlanItemStatus::Failed);
+        assert!(of("item-2").message.contains("user policy"));
+        assert_eq!(of("item-3").status, PlanItemStatus::Executed);
+        assert_eq!(of("item-3").freed_bytes, receipt.total_freed_bytes);
+        assert!(!junk.exists() && base.join("Temp").is_dir());
+        assert!(declined.exists() && pinned.exists());
+        // The receipt is on disk, and the plan cannot run again.
+        let saved = plans::load_plan_in(&plans_dir, &plan.id).unwrap();
+        assert_eq!(saved.receipt.unwrap().results.len(), 3);
+        let again = HashSet::from(["item-1".to_string()]);
+        assert!(
+            execute_plan_in_dir(&plans_dir, &plan.id, &again, &state, &[], &pol, &env, None,)
+                .is_err()
+        );
+        assert!(declined.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn enforces_recycle_vs_delete_permanent_boundary() {
         let state = sample_state();
         let pol = Policy::default();

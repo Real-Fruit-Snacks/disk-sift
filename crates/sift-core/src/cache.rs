@@ -783,4 +783,127 @@ mod tests {
         assert!(read_scan(&path).is_err());
         let _ = fs::remove_file(&path);
     }
+
+    #[test]
+    fn a_damaged_snapshot_is_refused_or_still_a_sound_tree() {
+        let dir = snapshot_dir("damaged");
+        let path = dir.join("scan.sift");
+        let mut scan = sample_scan();
+        scan.method = ScanMethod::Walk;
+        write_scan(&path, &scan, 1_700_000_000).unwrap();
+        let whole = fs::read(&path).unwrap();
+        let meta = read_scan_meta(&path, "drive-c/1".into()).unwrap();
+        assert_eq!(
+            (&*meta.root, meta.saved_at, meta.files, meta.dirs),
+            (r"C:\", 1_700_000_000, 1, 1)
+        );
+        assert_eq!((meta.allocated, meta.method), (4096, ScanMethod::Walk));
+
+        for end in 0..whole.len() {
+            fs::write(&path, &whole[..end]).unwrap();
+            assert!(read_scan(&path).is_err(), "cut at {end}");
+        }
+        for at in 0..whole.len() {
+            for change in [0x01, 0x80, 0xff] {
+                let mut bytes = whole.clone();
+                bytes[at] ^= change;
+                fs::write(&path, &bytes).unwrap();
+                let _ = read_scan_meta(&path, "drive-c/1".into());
+                let Ok((loaded, _)) = read_scan(&path) else {
+                    continue;
+                };
+                // What is accepted never points outside itself or back up.
+                let count = loaded.tree.nodes.len();
+                for (i, n) in loaded.tree.nodes.iter().enumerate() {
+                    let end = n.first_child as usize + n.child_count as usize;
+                    let children = n.first_child as usize > i && end <= count;
+                    assert!(n.child_count == 0 || children, "byte {at}");
+                    let root = i == 0 && n.parent == NO_PARENT;
+                    assert!(root || (n.parent as usize) < i, "byte {at}");
+                }
+            }
+        }
+        // Another kind of file, or one from another version, is not read at all.
+        for (at, value) in [(0, b'X'), (8, 1), (8, 3)] {
+            let mut bytes = whole.clone();
+            bytes[at] = value;
+            fs::write(&path, &bytes).unwrap();
+            assert!(read_scan(&path).is_err());
+            assert!(read_scan_meta(&path, "drive-c/1".into()).is_err());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_id_cannot_lead_out_of_the_history() {
+        assert_eq!(
+            validate_snapshot_id("drive-c/1700000000"),
+            Some(("drive-c", "1700000000"))
+        );
+        for id in [
+            "",
+            "/",
+            "drive-c",
+            "drive-c/",
+            "/1700000000",
+            "../1700000000",
+            "drive-c/..",
+            "drive-c/1/2",
+            r"drive-c\..\x/1",
+            "drive-c/1700000000.sift",
+            "C:/1",
+            "DRIVE-C/1",
+            "drive-c/-1",
+            "drive-c/123456789012345678901",
+        ] {
+            assert_eq!(validate_snapshot_id(id), None, "{id}");
+        }
+        assert!(validate_snapshot_id(&format!("{}/1", "a".repeat(65))).is_none());
+        // Every location that can be scanned gets a name that passes.
+        for root in [
+            r"C:\",
+            r"\\server\share$",
+            "D:\\B\u{00FC}cher & Co\\..",
+            "x",
+        ] {
+            let id = format!("{}/1", scan_key(root));
+            assert!(validate_snapshot_id(&id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn pruning_removes_only_the_oldest_snapshots() {
+        let dir = snapshot_dir("prune");
+        // Sorted as text, 99 would be the newest.
+        for name in ["99.sift", "100.sift", "101.sift", "102.sift"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        for name in ["notes.txt", "1.txt", "old.sift", "5.sift.tmp"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        let left = || {
+            let mut names: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        prune_history(&dir, 4);
+        assert_eq!(left().len(), 8);
+        prune_history(&dir, 2);
+        assert_eq!(
+            left(),
+            [
+                "1.txt",
+                "101.sift",
+                "102.sift",
+                "5.sift.tmp",
+                "notes.txt",
+                "old.sift"
+            ]
+        );
+        prune_history(&dir.join("missing"), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

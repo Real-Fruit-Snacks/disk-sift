@@ -1153,4 +1153,208 @@ mod tests {
             Action::DeletePermanent { path } if path == r"\\fileserver\home\app\node_modules"
         ));
     }
+
+    const NOW: i64 = 1_750_000_000;
+
+    fn me() -> Env {
+        Env {
+            user_profile: r"C:\Users\me".into(),
+            local_app_data: r"C:\Users\me\AppData\Local".into(),
+            app_data: r"C:\Users\me\AppData\Roaming".into(),
+            temp: r"C:\Users\me\AppData\Local\Temp".into(),
+            windir: r"C:\Windows".into(),
+            system_drive: "C:".into(),
+            now: NOW,
+        }
+    }
+
+    /// A scan of drive C with these files: path, size and days since the last change.
+    fn scanned(files: &[(&str, u64, i64)]) -> Tree {
+        use crate::tree::{Node, FLAG_DIR, NO_PARENT};
+        let node = |name: &str, path: &str, parent: u32| {
+            let below = format!("{path}\\");
+            let of_it = |p: &str| p == path || path.is_empty() || p.starts_with(&below);
+            let its = || files.iter().filter(|(p, ..)| of_it(p));
+            let days = its().map(|f| f.2).min().unwrap();
+            let size = its().map(|f| f.1).sum();
+            let file = files.iter().any(|(p, ..)| *p == path);
+            Node {
+                name: name.into(),
+                parent,
+                first_child: 0,
+                child_count: 0,
+                alloc: size,
+                size,
+                files: 0,
+                modified: ((NOW - days * DAY) as u64 + 11_644_473_600) * 10_000_000,
+                accessed: 0,
+                flags: if file { 0 } else { FLAG_DIR },
+            }
+        };
+        let mut nodes = vec![node(r"C:\", "", NO_PARENT)];
+        let mut paths = vec![String::new()];
+        let mut at = 0;
+        while at < nodes.len() {
+            let inside = match &*paths[at] {
+                "" => String::new(),
+                path => format!("{path}\\"),
+            };
+            let mut names: Vec<&str> = files
+                .iter()
+                .filter_map(|(p, ..)| p.strip_prefix(&*inside)?.split('\\').next())
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            nodes[at].first_child = nodes.len() as u32;
+            nodes[at].child_count = names.len() as u32;
+            for name in names {
+                let path = format!("{inside}{name}");
+                nodes.push(node(name, &path, at as u32));
+                paths.push(path);
+            }
+            at += 1;
+        }
+        Tree { nodes }
+    }
+
+    fn suggested(files: &[(&str, u64, i64)]) -> Vec<Suggestion> {
+        suggest(Some(&scanned(files)), &[], 0, &me())
+    }
+
+    #[test]
+    fn a_big_file_is_suggested_by_its_kind_size_and_age() {
+        for (path, size, days, expected) in [
+            (
+                r"Users\me\Downloads\setup.exe",
+                150 * MB,
+                45,
+                "Old downloads",
+            ),
+            (r"Users\me\Downloads\setup.exe", 150 * MB, 29, ""),
+            (
+                r"Users\me\Downloads\photos.zip",
+                600 * MB,
+                45,
+                "Old downloads",
+            ),
+            (r"Users\me\Downloads\photos.zip", 400 * MB, 45, ""),
+            (r"Users\you\Downloads\setup.exe", 150 * MB, 45, ""),
+            (r"Data\photos.zip", 600 * MB, 400, ""),
+            (r"Data\photos.zip", 3 * GB, 181, "Large files"),
+            (r"Data\photos.zip", 3 * GB, 179, ""),
+            (r"Data\film.MKV", 2 * GB - 1, 181, "Large videos"),
+            (r"Data\film.MKV", 2 * GB - 1, 179, ""),
+            (r"Data\windows.iso", 600 * MB, 45, "Disk images"),
+            (r"Data\small.vhdx", 3 * GB, 45, "Disk images"),
+            (r"Data\vm\disk.vhdx", 5 * GB, 0, "Virtual disks"),
+            (r"Windows\big.bin", 3 * GB, 400, ""),
+            (r"Program Files\App\big.bin", 3 * GB, 400, ""),
+            (r"ProgramData\App\big.iso", 3 * GB, 400, ""),
+        ] {
+            let found = suggested(&[(path, size, days)]);
+            let kinds: Vec<_> = found.iter().map(|s| s.category).collect();
+            let expected: &[&str] = if expected.is_empty() {
+                &[]
+            } else {
+                &[expected]
+            };
+            assert_eq!(kinds, expected, "{path} {size} {days}");
+            for s in found {
+                let full = format!(r"C:\{path}");
+                // A virtual disk can hold a whole system, so it is only shown.
+                let action = match s.category {
+                    "Virtual disks" => Action::Reveal { path: full.clone() },
+                    _ => Action::Recycle { path: full.clone() },
+                };
+                assert_eq!((s.path, s.action, s.bytes), (Some(full), action, size));
+                assert_ne!(s.risk, Risk::Safe, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn build_output_needs_its_project_and_an_idle_one_to_be_safe() {
+        let found = |files: &[(&str, u64, i64)]| {
+            let found = suggested(files);
+            let found = found.into_iter().map(|s| (s.path.unwrap(), s.risk));
+            found.collect::<Vec<_>>()
+        };
+        let modules = (r"p\node_modules\a.js", 150 * MB, 60);
+        let expected = |risk| vec![(r"C:\p\node_modules".to_string(), risk)];
+        assert_eq!(
+            found(&[modules, (r"p\package.json", 1, 60)]),
+            expected(Risk::Safe)
+        );
+        // Work on the project makes it a choice, whatever the age of the folder itself.
+        assert_eq!(
+            found(&[
+                modules,
+                (r"p\package.json", 1, 60),
+                (r"p\src\main.js", 1, 3)
+            ]),
+            expected(Risk::Review)
+        );
+        // The name alone says nothing.
+        assert_eq!(found(&[modules, (r"p\notes.txt", 1, 60)]), []);
+        assert_eq!(found(&[(r"node_modules\a.js", 150 * MB, 60)]), []);
+        let small = (modules.0, 99 * MB, 60);
+        assert_eq!(found(&[small, (r"p\package.json", 1, 60)]), []);
+        // Only the outermost of nested ones.
+        assert_eq!(
+            found(&[
+                (r"p\node_modules\q\node_modules\a.js", 150 * MB, 60),
+                (r"p\node_modules\q\package.json", 1, 60),
+                (r"p\package.json", 1, 60)
+            ]),
+            expected(Risk::Safe)
+        );
+
+        // Cargo marks its own output. A folder that is only called `target` is left alone.
+        let target = (r"r\target\debug\a.rlib", 150 * MB, 60);
+        let manifest = (r"r\Cargo.toml", 1, 60);
+        assert_eq!(found(&[target, manifest]), []);
+        assert_eq!(
+            found(&[target, manifest, (r"r\target\CACHEDIR.TAG", 1, 60)]),
+            [(r"C:\r\target".to_string(), Risk::Safe)]
+        );
+        // Another project type goes by the ending of a file next to it.
+        let obj = (r"n\obj\a.dll", 150 * MB, 60);
+        assert_eq!(found(&[obj, (r"n\csproj", 1, 60)]), []);
+        assert_eq!(
+            found(&[obj, (r"n\App.csproj", 1, 60)]),
+            [(r"C:\n\obj".to_string(), Risk::Safe)]
+        );
+    }
+
+    #[test]
+    fn only_the_cache_folders_themselves_can_be_cleared() {
+        let env = me();
+        let local = &env.local_app_data;
+        let ok = |path: String| is_verified_clear_contents_path(&path, &env).is_some();
+        let chrome = format!(r"{local}\Google\Chrome\User Data");
+        assert!(ok(env.temp.clone()));
+        assert!(ok(format!(r"{chrome}\Profile 2\Code Cache")));
+        assert!(ok(format!(r"{chrome}\Default\Service Worker\CacheStorage")));
+        for path in [
+            // Around it, inside it and beside it.
+            local.clone(),
+            format!(r"{}\inside", env.temp),
+            format!("{}2", env.temp),
+            chrome.clone(),
+            format!(r"{chrome}\Default"),
+            format!(r"{chrome}\Cache"),
+            format!(r"{chrome}\Default\Service Worker"),
+            format!(r"{chrome}\Default\Cache\inside"),
+            format!(r"{chrome}\Default\Login Data"),
+            format!(r"{chrome}\Default\Extensions\Cache"),
+            format!(r"{chrome}\\Cache"),
+            format!(r"{chrome}\Default\..\Cache"),
+            format!(r"{local}\Google\Chrome Beta\User Data\Default\Cache"),
+            r"D:\Temp".into(),
+            r"Temp".into(),
+            String::new(),
+        ] {
+            assert!(!ok(path.clone()), "{path}");
+        }
+    }
 }

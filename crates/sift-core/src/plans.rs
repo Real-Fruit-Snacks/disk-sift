@@ -1771,4 +1771,459 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    fn fixture(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("sift-plan-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    fn propose(action: PlanAction) -> ProposedPlanItem {
+        ProposedPlanItem {
+            title: String::new(),
+            category: String::new(),
+            reason: String::new(),
+            action,
+        }
+    }
+
+    fn text(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    fn recycle(path: &Path) -> ProposedPlanItem {
+        propose(PlanAction::Recycle { path: text(path) })
+    }
+
+    fn clear(path: &Path) -> ProposedPlanItem {
+        propose(PlanAction::ClearContents { path: text(path) })
+    }
+
+    fn compress(path: &Path) -> ProposedPlanItem {
+        propose(PlanAction::CompressLzx { path: text(path) })
+    }
+
+    fn uninstall(app_id: &str, app_name: &str) -> ProposedPlanItem {
+        propose(PlanAction::Uninstall {
+            app_id: app_id.into(),
+            app_name: app_name.into(),
+        })
+    }
+
+    fn app(id: &str, name: &str) -> App {
+        App {
+            id: id.into(),
+            name: name.into(),
+            publisher: String::new(),
+            version: String::new(),
+            size: 700,
+            size_measured: true,
+            installed: None,
+            install_location: None,
+            uninstall: None,
+            quiet_uninstall: None,
+            icon: None,
+            icon_index: 0,
+            per_user: false,
+            store: false,
+            package_full_name: None,
+            source: "Desktop",
+            is_game: false,
+            last_used: None,
+            last_used_source: None,
+            launch_count: None,
+        }
+    }
+
+    /// Stages in `base\plans`, with `base\Temp` as the temporary folder.
+    fn stage(
+        base: &Path,
+        proposed: Vec<ProposedPlanItem>,
+        apps: &[App],
+        policy: &Policy,
+    ) -> Result<CleanupPlan, String> {
+        let mut env = Env::from_process();
+        env.temp = text(&base.join("Temp"));
+        let plans = base.join("plans");
+        stage_plan_in(
+            &plans, "Title", "", None, proposed, None, apps, policy, &env,
+        )
+    }
+
+    /// The reason for the only rejected item of a plan that has nothing else in it.
+    fn refusal(base: &Path, item: ProposedPlanItem, policy: &Policy) -> String {
+        let why = stage(base, vec![item], &[], policy).unwrap_err();
+        let start = "all proposed items were rejected by safety checks: ";
+        why.strip_prefix(start).expect(&why).to_string()
+    }
+
+    #[test]
+    fn staging_refuses_targets_that_are_missing_links_or_of_the_wrong_kind() {
+        let base = fixture("kinds");
+        let pol = Policy::default();
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("keep.txt"), vec![1u8; 4096]).unwrap();
+        let link = base.join("link");
+        junction(&link, &real);
+        let missing = base.join("missing");
+        let temp = base.join("Temp");
+        let has = |item: ProposedPlanItem, why: &str| {
+            let got = refusal(&base, item, &pol);
+            assert!(got.contains(why), "{got}");
+        };
+
+        has(recycle(&missing), "does not exist on disk");
+        has(compress(&missing), "does not exist on disk");
+        has(compress(&link), "cannot compress symbolic links, junctions");
+        for item in [
+            recycle(Path::new(r"relative\file")),
+            clear(Path::new(r"C:\Temp\..\Windows")),
+            compress(Path::new(r"\\server\share\file")),
+        ] {
+            assert!(stage(&base, vec![item], &[], &pol).is_err());
+        }
+        // A name that belongs to a verified folder is not enough: what is there has to be a
+        // real folder, or clearing would empty whatever a link leads to.
+        has(clear(&temp), "does not exist on disk");
+        junction(&temp, &real);
+        has(clear(&temp), "must be a real local directory");
+        fs::remove_dir(&temp).unwrap();
+        fs::write(&temp, b"a file").unwrap();
+        has(clear(&temp), "must be a real local directory");
+        fs::remove_file(&temp).unwrap();
+        // The folder next to it is not a verified one.
+        has(clear(&real), "restricted to verified cache/temp");
+
+        // Recycling a link takes only the link, so it frees nothing.
+        let plan = stage(&base, vec![recycle(&link)], &[], &pol).unwrap();
+        assert_eq!(plan.items[0].estimated_bytes, 0);
+        assert!(plan.items[0].warnings[0].contains("only the link itself"));
+
+        fs::remove_dir(&link).unwrap();
+        assert!(real.join("keep.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_plan_never_holds_the_same_or_nested_targets_twice() {
+        let base = fixture("nested");
+        let parent = base.join("Parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(base.join("Parent2")).unwrap();
+        let plan = stage(
+            &base,
+            vec![
+                recycle(&child),
+                recycle(&base.join("PARENT").join("CHILD")),
+                recycle(&parent),
+                compress(&child),
+                // Starts with the same letters, but is not inside it.
+                recycle(&base.join("Parent2")),
+                propose(PlanAction::EmptyRecycleBin),
+                propose(PlanAction::EmptyRecycleBin),
+                uninstall("a", ""),
+                uninstall("", "App A"),
+            ],
+            &[app("a", "App A")],
+            &Policy::default(),
+        )
+        .unwrap();
+        let kinds: Vec<_> = plan.items.iter().map(|i| i.action.kind_name()).collect();
+        assert_eq!(
+            kinds,
+            ["recycle", "recycle", "empty_recycle_bin", "uninstall"]
+        );
+        let ids: Vec<_> = plan.items.iter().map(|i| i.item_id.as_str()).collect();
+        assert_eq!(ids, ["item-1", "item-2", "item-3", "item-4"]);
+        let refused: Vec<_> = plan
+            .rejected_items
+            .iter()
+            .map(|r| (r.action_kind.as_str(), r.reason.contains("overlaps")))
+            .collect();
+        assert_eq!(refused, [("recycle", true), ("compress_lzx", true)]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staging_blocks_a_project_with_unsaved_work_unless_the_policy_allows_it() {
+        let base = fixture("work");
+        let project = base.join("project");
+        // Git cannot read this one, so nothing shows that its files are safe elsewhere.
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(project.join("main.rs"), "fn main() {}").unwrap();
+        let why = refusal(&base, recycle(&project), &Policy::default());
+        assert!(why.contains("dirty/unverified Git repo"), "{why}");
+
+        let allowed = Policy {
+            protect_dirty_git_repos: false,
+            ..Policy::default()
+        };
+        let plan = stage(&base, vec![recycle(&project)], &[], &allowed).unwrap();
+        assert_eq!(plan.items[0].risk, Risk::Review);
+        assert!(
+            plan.items[0].warnings.iter().any(|w| w.contains("Git")),
+            "{:?}",
+            plan.items[0].warnings
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staging_blocks_every_action_when_the_policy_cannot_be_read() {
+        let base = fixture("closed");
+        let file = base.join("file.tmp");
+        fs::create_dir_all(base.join("Temp")).unwrap();
+        fs::write(&file, b"x").unwrap();
+        let broken = Policy::fail_closed("damaged file");
+        let items = [
+            recycle(&file),
+            propose(PlanAction::DeletePermanent { path: text(&file) }),
+            clear(&base.join("Temp")),
+            compress(&file),
+            propose(PlanAction::EmptyRecycleBin),
+            uninstall("a", ""),
+        ];
+        for item in items {
+            let kind = item.action.kind_name();
+            let why = stage(&base, vec![item], &[app("a", "App A")], &broken).unwrap_err();
+            assert!(why.contains("damaged file"), "{kind}: {why}");
+        }
+        // Nothing was written, not even an empty plan.
+        assert!(!base.join("plans").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staging_limits_what_a_caller_can_send() {
+        let base = fixture("limits");
+        let file = base.join("file.tmp");
+        fs::write(&file, b"x").unwrap();
+        let pol = Policy::default();
+        let try_title = |title: &str, items: Vec<ProposedPlanItem>| {
+            let plans = base.join("plans");
+            let env = Env::from_process();
+            stage_plan_in(&plans, title, title, None, items, None, &[], &pol, &env)
+        };
+        assert!(try_title(" \t ", vec![recycle(&file)]).is_err());
+        assert!(try_title("Title", vec![]).is_err());
+        let bins = |n| (0..n).map(|_| propose(PlanAction::EmptyRecycleBin));
+        assert!(try_title("Title", bins(MAX_PLAN_ITEMS + 1).collect()).is_err());
+        assert!(try_title("Title", bins(MAX_PLAN_ITEMS).collect()).is_ok());
+
+        // Long texts are cut between characters, and missing ones are filled in.
+        let long = "\u{00E9}".repeat(3000);
+        let mut wordy = recycle(&file);
+        wordy.title = long.clone();
+        wordy.category = long.clone();
+        wordy.reason = long.clone();
+        let plan = try_title(&long, vec![wordy]).unwrap();
+        let item = &plan.items[0];
+        let lengths = [
+            &plan.title,
+            &plan.summary,
+            &item.title,
+            &item.category,
+            &item.reason,
+        ];
+        assert_eq!(
+            lengths.map(|s| s.chars().count()),
+            [160, 2000, 140, 64, 400]
+        );
+        let plan = try_title("Title", vec![recycle(&file)]).unwrap();
+        let item = &plan.items[0];
+        assert_eq!((&*item.title, &*item.category), (&*text(&file), "Cleanup"));
+        assert!(!item.reason.is_empty());
+
+        // An app that is not installed cannot be put in a plan under a made-up name.
+        let why = refusal(&base, uninstall("nope", "Made Up"), &pol);
+        assert_eq!(
+            why,
+            "Made Up: installed app not found; call list_apps to verify app_id"
+        );
+        assert!(refusal(&base, uninstall("", " "), &pol).contains("not found"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A saved plan with one item for each action.
+    fn saved(dir: &Path, id: &str, at: i64, status: PlanStatus, actions: &[PlanAction]) {
+        let items = actions.iter().enumerate().map(|(i, action)| PlanItem {
+            item_id: format!("item-{i}"),
+            title: String::new(),
+            category: String::new(),
+            reason: String::new(),
+            risk: Risk::Safe,
+            action: action.clone(),
+            estimated_bytes: 5,
+            warnings: vec![],
+        });
+        let plan = CleanupPlan {
+            id: id.into(),
+            title: id.into(),
+            summary: String::new(),
+            root: None,
+            created_at: at,
+            updated_at: at,
+            status,
+            items: items.collect(),
+            rejected_items: vec![],
+            receipt: None,
+        };
+        save_plan_in(dir, &plan).unwrap();
+    }
+
+    fn listed(dir: &Path) -> Vec<String> {
+        list_plans_in(dir).into_iter().map(|p| p.id).collect()
+    }
+
+    #[test]
+    fn pruning_keeps_pending_plans_and_the_newest_finished_ones() {
+        let dir = fixture("prune");
+        use PlanStatus::*;
+        for (id, at, status) in [
+            ("p-1", 1, Pending),
+            ("c-2", 2, Completed),
+            ("d-3", 3, Dismissed),
+            ("p-4", 4, Pending),
+            ("c-5", 5, PartiallyCompleted),
+        ] {
+            saved(&dir, id, at, status, &[]);
+        }
+        prune_old_plans(&dir, 5);
+        assert_eq!(listed(&dir), ["c-5", "p-4", "d-3", "c-2", "p-1"]);
+        prune_old_plans(&dir, 3);
+        assert_eq!(listed(&dir), ["c-5", "p-4", "p-1"]);
+        prune_old_plans(&dir, 1);
+        assert_eq!(listed(&dir), ["p-4", "p-1"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_whole_plans_with_their_own_name_are_read() {
+        let dir = fixture("read");
+        saved(&dir, "plan-1", 1, PlanStatus::Pending, &[]);
+        let whole = fs::read_to_string(dir.join("plan-1.json")).unwrap();
+        fs::write(dir.join("plan-2.json"), &whole).unwrap();
+        fs::write(dir.join("Plan 3.json"), &whole).unwrap();
+        fs::write(dir.join("plan-4.json"), &whole[..whole.len() / 2]).unwrap();
+        fs::write(dir.join("plan-1.json.tmp"), &whole).unwrap();
+        fs::write(dir.join("trigger.txt"), "plan-1").unwrap();
+        let bins = vec![PlanAction::EmptyRecycleBin; MAX_PLAN_ITEMS + 1];
+        saved(&dir, "plan-5", 5, PlanStatus::Pending, &bins);
+        assert_eq!(listed(&dir), ["plan-1"]);
+
+        // A plan id becomes a file name, so it can't lead out of the folder.
+        for id in [
+            "",
+            "..",
+            r"..\plan-1",
+            "a/b",
+            "C:x",
+            "Plan-1",
+            "plan-1.json",
+        ] {
+            assert!(!validate_plan_id(id), "{id:?}");
+            assert!(load_plan_in(&dir, id).is_none(), "{id:?}");
+        }
+        assert!(validate_plan_id(&"a".repeat(64)) && !validate_plan_id(&"a".repeat(65)));
+        assert!(listed(&dir.join("missing")).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plan_changed_on_disk_shows_what_would_be_blocked() {
+        let base = fixture("shown");
+        let kept = base.join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        let missing = text(&base.join("missing"));
+        let actions = [
+            PlanAction::ClearContents { path: text(&kept) },
+            PlanAction::ClearContents { path: "x".into() },
+            PlanAction::Recycle { path: text(&kept) },
+            PlanAction::Recycle { path: "x".into() },
+            PlanAction::Recycle { path: missing },
+            PlanAction::Recycle {
+                path: r"C:\bootmgr".into(),
+            },
+            PlanAction::CompressLzx { path: text(&kept) },
+            PlanAction::CompressLzx {
+                path: r"\\server\share\x".into(),
+            },
+            PlanAction::Uninstall {
+                app_id: "gone".into(),
+                app_name: "Gone".into(),
+            },
+        ];
+        let pol = Policy {
+            protected_paths: vec![text(&kept)],
+            ..Policy::default()
+        };
+        let shown = |status, pol: &Policy, actions: &[PlanAction]| {
+            saved(&base, "plan-1", 1, status, actions);
+            let mut plan = load_plan_in(&base, "plan-1").unwrap();
+            reverify_plan_for_display(&mut plan, None, &[], pol, &Env::from_process());
+            plan.items
+        };
+        let items = shown(PlanStatus::Pending, &pol, &actions);
+        let expected: [&[&str]; 9] = [
+            &[
+                "Not a verified cache/temp folder",
+                "protected by user policy",
+            ],
+            &["Invalid target path"],
+            &["protected by user policy"],
+            &["Invalid target path"],
+            &[],
+            &["Blocked by OS guard"],
+            &["protected by user policy"],
+            &["Invalid target path"],
+            &["Installed app not found"],
+        ];
+        for (item, expected) in items.iter().zip(expected) {
+            let found = &item.warnings;
+            assert_eq!(found.len(), expected.len(), "{:?} {found:?}", item.action);
+            for (warning, part) in found.iter().zip(expected) {
+                assert!(warning.contains(part), "{warning}");
+            }
+            // The saved plan claimed that every item is safe.
+            let compress = matches!(item.action, PlanAction::CompressLzx { .. });
+            assert_eq!(item.risk == Risk::Safe, compress, "{:?}", item.action);
+        }
+        assert_eq!(items[4].estimated_bytes, 0);
+
+        // A finished plan keeps the sizes and warnings it had.
+        let items = shown(PlanStatus::Completed, &pol, &actions);
+        assert!(items.iter().all(|item| item.estimated_bytes == 5));
+        let warned = items.iter().filter(|item| !item.warnings.is_empty());
+        assert_eq!(warned.count(), 1);
+
+        let broken = Policy::fail_closed("damaged file");
+        let items = shown(
+            PlanStatus::Pending,
+            &broken,
+            &[PlanAction::EmptyRecycleBin, actions[4].clone()],
+        );
+        for item in items {
+            assert!(item.warnings[0].contains("damaged file"), "{item:?}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
