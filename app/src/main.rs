@@ -1647,6 +1647,86 @@ fn execution_order<'a>(
     order
 }
 
+/// Does what an approved item says. The caller has checked it already.
+fn run_plan_action(
+    action: &PlanAction,
+    apps: &[App],
+    handle: Option<&tauri::AppHandle>,
+) -> Outcome {
+    match action {
+        PlanAction::Recycle { path } => actions::recycle(path),
+        PlanAction::DeletePermanent { path } => actions::delete_permanent(path),
+        PlanAction::ClearContents { path } => actions::clear_contents(path),
+        PlanAction::EmptyRecycleBin => actions::empty_recycle_bin(),
+        PlanAction::CompressLzx { path } => actions::compress_lzx(path),
+        PlanAction::Uninstall { app_id, .. } => match apps.iter().find(|a| &a.id == app_id) {
+            Some(app) => run_plan_uninstall(app, handle),
+            None => failed("app not found; reload the app list"),
+        },
+    }
+}
+
+fn failed(message: &str) -> Outcome {
+    Outcome {
+        message: message.into(),
+        ..Default::default()
+    }
+}
+
+/// Starts the app's uninstaller. The app list is read again when it ends.
+fn run_plan_uninstall(app: &App, handle: Option<&tauri::AppHandle>) -> Outcome {
+    let app = app.clone();
+    if app.store {
+        let Some(package) = &app.package_full_name else {
+            return failed("Store app has no package name");
+        };
+        let out = actions::uninstall_store_package(package);
+        if let Some(h) = handle.filter(|_| out.ok).cloned() {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                finish_uninstall(&h, &app, false);
+            });
+        }
+        return out;
+    }
+    let Some(command) = app.uninstall.as_ref().or(app.quiet_uninstall.as_ref()) else {
+        return failed("this app has no uninstaller");
+    };
+    let process = match actions::launch_uninstaller(command) {
+        Ok(process) => process,
+        Err(message) => return failed(&message),
+    };
+    let message = format!("started the uninstaller: {}", process.program);
+    if let Some(h) = handle.cloned() {
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            process.wait();
+            let fast_exit = started.elapsed() < Duration::from_secs(2);
+            std::thread::sleep(Duration::from_millis(600));
+            finish_uninstall(&h, &app, fast_exit);
+        });
+    }
+    Outcome {
+        ok: true,
+        freed: 0,
+        skipped: 0,
+        message,
+    }
+}
+
+/// What a finished item changes in the loaded scan: the path, the outcome, and whether the
+/// whole target is gone.
+fn removal_in_tree(action: &PlanAction, out: &Outcome) -> Option<(String, Outcome, bool)> {
+    let (path, whole) = match action {
+        PlanAction::Recycle { path } => (path, true),
+        PlanAction::DeletePermanent { path } => (path, out.skipped == 0),
+        PlanAction::ClearContents { path } => (path, false),
+        _ => return None,
+    };
+    let norm = actions::normalize_target_path(path).unwrap_or_else(|_| path.clone());
+    Some((norm, out.clone(), whole))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_plan_in_dir(
     dir: &std::path::Path,
@@ -1729,117 +1809,21 @@ fn execute_plan_in_dir(
             continue;
         }
 
-        let out = match &item.action {
-            PlanAction::Recycle { path } => {
-                let o = actions::recycle(path);
-                if o.ok {
-                    total_freed = total_freed.saturating_add(o.freed);
-                    let norm =
-                        actions::normalize_target_path(path).unwrap_or_else(|_| path.clone());
-                    tree_updates.push((norm, o.clone(), true));
-                }
-                o
-            }
-            PlanAction::DeletePermanent { path } => {
-                let o = actions::delete_permanent(path);
-                if o.ok {
-                    total_freed = total_freed.saturating_add(o.freed);
-                    let norm =
-                        actions::normalize_target_path(path).unwrap_or_else(|_| path.clone());
-                    tree_updates.push((norm, o.clone(), o.skipped == 0));
-                }
-                o
-            }
-            PlanAction::ClearContents { path } => {
-                let o = actions::clear_contents(path);
-                if o.ok {
-                    total_freed = total_freed.saturating_add(o.freed);
-                    let norm =
-                        actions::normalize_target_path(path).unwrap_or_else(|_| path.clone());
-                    tree_updates.push((norm, o.clone(), false));
-                }
-                o
-            }
-            PlanAction::EmptyRecycleBin => {
-                let o = actions::empty_recycle_bin();
-                if o.ok {
-                    total_freed = total_freed.saturating_add(o.freed);
-                }
-                o
-            }
-            PlanAction::CompressLzx { path } => {
-                let o = actions::compress_lzx(path);
-                if o.ok {
-                    total_compressed = total_compressed.saturating_add(o.freed);
-                    if o.freed > 0 {
-                        compress_updates.push((path.clone(), o.freed));
+        let out = run_plan_action(&item.action, apps_snapshot, handle);
+        if out.ok {
+            match &item.action {
+                PlanAction::CompressLzx { path } => {
+                    total_compressed = total_compressed.saturating_add(out.freed);
+                    if out.freed > 0 {
+                        compress_updates.push((path.clone(), out.freed));
                     }
                 }
-                o
-            }
-            PlanAction::Uninstall { app_id, .. } => {
-                if let Some(app) = apps_snapshot.iter().find(|a| &a.id == app_id).cloned() {
-                    if app.store {
-                        if let Some(pkg) = app.package_full_name.clone() {
-                            let o = actions::uninstall_store_package(&pkg);
-                            if o.ok {
-                                if let Some(h) = handle.cloned() {
-                                    std::thread::spawn(move || {
-                                        std::thread::sleep(Duration::from_millis(400));
-                                        finish_uninstall(&h, &app, false);
-                                    });
-                                }
-                            }
-                            o
-                        } else {
-                            Outcome {
-                                message: "Store app has no package name".into(),
-                                ..Default::default()
-                            }
-                        }
-                    } else if let Some(cmd) = app
-                        .uninstall
-                        .clone()
-                        .or_else(|| app.quiet_uninstall.clone())
-                    {
-                        match actions::launch_uninstaller(&cmd) {
-                            Ok(proc) => {
-                                let program = proc.program.clone();
-                                if let Some(h) = handle.cloned() {
-                                    std::thread::spawn(move || {
-                                        let started = Instant::now();
-                                        proc.wait();
-                                        let fast_exit = started.elapsed() < Duration::from_secs(2);
-                                        std::thread::sleep(Duration::from_millis(600));
-                                        finish_uninstall(&h, &app, fast_exit);
-                                    });
-                                }
-                                Outcome {
-                                    ok: true,
-                                    freed: 0,
-                                    skipped: 0,
-                                    message: format!("started the uninstaller: {program}"),
-                                }
-                            }
-                            Err(message) => Outcome {
-                                message,
-                                ..Default::default()
-                            },
-                        }
-                    } else {
-                        Outcome {
-                            message: "this app has no uninstaller".into(),
-                            ..Default::default()
-                        }
-                    }
-                } else {
-                    Outcome {
-                        message: "app not found; reload the app list".into(),
-                        ..Default::default()
-                    }
+                action => {
+                    total_freed = total_freed.saturating_add(out.freed);
+                    tree_updates.extend(removal_in_tree(action, &out));
                 }
             }
-        };
+        }
 
         let status = if out.ok {
             any_succeeded = true;
@@ -2064,6 +2048,181 @@ fn csv_cell(raw: &str) -> String {
     }
 }
 
+/// A report of one kind as text, in JSON or CSV.
+fn report(
+    state: &AppState,
+    kind: &str,
+    is_json: bool,
+    folder_id: Option<u32>,
+    query: Option<&str>,
+) -> Result<String, String> {
+    let query = query.unwrap_or_default().trim().to_ascii_lowercase();
+    match kind {
+        "folder" => {
+            let result = state.snapshot().ok_or("no scan yet")?;
+            folder_report(&result.tree, folder_id.unwrap_or(0), &query, is_json)
+        }
+        "files" => {
+            let result = state.snapshot().ok_or("no scan yet")?;
+            files_report(&result.tree, &query, is_json)
+        }
+        "apps" => {
+            let apps = state.apps.read().unwrap().clone();
+            apps_report(&apps, is_json)
+        }
+        "suggestions" => {
+            let scan = state.scan.read().unwrap();
+            let data = scan.as_ref().ok_or("no scan yet")?;
+            let ignored = state.ignored.read().unwrap();
+            let active: Vec<&Suggestion> = data
+                .suggestions
+                .iter()
+                .filter(|s| !ignored.contains(&s.id))
+                .collect();
+            suggestions_report(&active, is_json)
+        }
+        other => Err(format!("unsupported export kind: {other}")),
+    }
+}
+
+fn folder_report(tree: &Tree, id: u32, query: &str, is_json: bool) -> Result<String, String> {
+    if id as usize >= tree.nodes.len() {
+        return Err("unknown folder".into());
+    }
+    let rows: Vec<serde_json::Value> = tree
+        .sorted_children(id)
+        .into_iter()
+        .filter(|&i| query.is_empty() || tree.get(i).name.to_ascii_lowercase().contains(query))
+        .map(|i| {
+            let n = tree.get(i);
+            serde_json::json!({
+                "name": &*n.name,
+                "path": tree.path(i),
+                "type": if n.is_dir() { "folder" } else { "file" },
+                "allocated_bytes": n.alloc,
+                "files": n.files,
+                "modified_unix": sift_core::ntdir::filetime_to_unix(n.modified),
+            })
+        })
+        .collect();
+    if is_json {
+        return serde_json::to_string_pretty(&rows).map_err(|e| e.to_string());
+    }
+    let mut out = String::from("name,path,type,allocated_bytes,files,modified_unix\n");
+    for r in rows {
+        out.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            csv_cell(r["name"].as_str().unwrap_or("")),
+            csv_cell(r["path"].as_str().unwrap_or("")),
+            csv_cell(r["type"].as_str().unwrap_or("")),
+            r["allocated_bytes"],
+            r["files"],
+            r["modified_unix"]
+        ));
+    }
+    Ok(out)
+}
+
+fn files_report(tree: &Tree, query: &str, is_json: bool) -> Result<String, String> {
+    let matched_rows: Vec<(u32, String)> = if query.is_empty() {
+        tree.top_files(5000)
+            .into_iter()
+            .filter(|&i| tree.get(i).alloc > 0)
+            .map(|i| (i, tree.path(i)))
+            .collect()
+    } else {
+        let mut v: Vec<(u32, String)> = (1..tree.nodes.len() as u32)
+            .filter_map(|i| {
+                let n = tree.get(i);
+                if n.is_dir() || n.is_deleted() || n.alloc == 0 {
+                    return None;
+                }
+                let p = tree.path(i);
+                p.to_ascii_lowercase().contains(query).then_some((i, p))
+            })
+            .collect();
+        if v.len() > 5000 {
+            v.select_nth_unstable_by(5000, |a, b| tree.get(b.0).alloc.cmp(&tree.get(a.0).alloc));
+            v.truncate(5000);
+        }
+        v.sort_unstable_by_key(|a| std::cmp::Reverse(tree.get(a.0).alloc));
+        v
+    };
+    let rows: Vec<serde_json::Value> = matched_rows
+        .into_iter()
+        .map(|(i, p)| {
+            let n = tree.get(i);
+            serde_json::json!({
+                "name": &*n.name,
+                "path": p,
+                "allocated_bytes": n.alloc,
+                "modified_unix": sift_core::ntdir::filetime_to_unix(n.modified),
+            })
+        })
+        .collect();
+    if is_json {
+        return serde_json::to_string_pretty(&rows).map_err(|e| e.to_string());
+    }
+    let mut out = String::from("name,path,allocated_bytes,modified_unix\n");
+    for r in rows {
+        out.push_str(&format!(
+            "{},{},{},{}\n",
+            csv_cell(r["name"].as_str().unwrap_or("")),
+            csv_cell(r["path"].as_str().unwrap_or("")),
+            r["allocated_bytes"],
+            r["modified_unix"]
+        ));
+    }
+    Ok(out)
+}
+
+fn apps_report(apps: &[App], is_json: bool) -> Result<String, String> {
+    if is_json {
+        return serde_json::to_string_pretty(apps).map_err(|e| e.to_string());
+    }
+    let mut out = String::from(
+        "name,publisher,source,version,size_bytes,installed,last_used_unix,install_location\n",
+    );
+    for a in apps {
+        out.push_str(&format!(
+            "{},{},{},{},{},{},{},{}\n",
+            csv_cell(&a.name),
+            csv_cell(&a.publisher),
+            csv_cell(a.source),
+            csv_cell(&a.version),
+            a.size,
+            csv_cell(a.installed.as_deref().unwrap_or("")),
+            a.last_used.map(|v| v.to_string()).unwrap_or_default(),
+            csv_cell(a.install_location.as_deref().unwrap_or("")),
+        ));
+    }
+    Ok(out)
+}
+
+fn suggestions_report(suggestions: &[&Suggestion], is_json: bool) -> Result<String, String> {
+    if is_json {
+        return serde_json::to_string_pretty(suggestions).map_err(|e| e.to_string());
+    }
+    let mut out = String::from("risk,category,title,bytes,path,reason\n");
+    for s in suggestions {
+        let risk = match s.risk {
+            rules::Risk::Safe => "safe",
+            rules::Risk::Review => "review",
+            rules::Risk::Info => "info",
+        };
+        out.push_str(&format!(
+            "{},{},{},{},{},{}\n",
+            risk,
+            csv_cell(s.category),
+            csv_cell(&s.title),
+            s.bytes,
+            csv_cell(s.path.as_deref().unwrap_or("")),
+            csv_cell(&s.reason),
+        ));
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 async fn export_report(
     app: tauri::AppHandle,
@@ -2105,166 +2264,7 @@ async fn export_report(
 
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let content: String = match kind.as_str() {
-            "folder" => {
-                let result = state.snapshot().ok_or("no scan yet")?;
-                let tree = &result.tree;
-                let id = folder_id.unwrap_or(0);
-                if id as usize >= tree.nodes.len() {
-                    return Err("unknown folder".into());
-                }
-                let q = query.unwrap_or_default().trim().to_ascii_lowercase();
-                let rows: Vec<serde_json::Value> = tree
-                    .sorted_children(id)
-                    .into_iter()
-                    .filter(|&i| q.is_empty() || tree.get(i).name.to_ascii_lowercase().contains(&q))
-                    .map(|i| {
-                        let n = tree.get(i);
-                        serde_json::json!({
-                            "name": &*n.name,
-                            "path": tree.path(i),
-                            "type": if n.is_dir() { "folder" } else { "file" },
-                            "allocated_bytes": n.alloc,
-                            "files": n.files,
-                            "modified_unix": sift_core::ntdir::filetime_to_unix(n.modified),
-                        })
-                    })
-                    .collect();
-                if is_json {
-                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
-                } else {
-                    let mut out =
-                        String::from("name,path,type,allocated_bytes,files,modified_unix\n");
-                    for r in rows {
-                        out.push_str(&format!(
-                            "{},{},{},{},{},{}\n",
-                            csv_cell(r["name"].as_str().unwrap_or("")),
-                            csv_cell(r["path"].as_str().unwrap_or("")),
-                            csv_cell(r["type"].as_str().unwrap_or("")),
-                            r["allocated_bytes"],
-                            r["files"],
-                            r["modified_unix"]
-                        ));
-                    }
-                    out
-                }
-            }
-            "files" => {
-                let result = state.snapshot().ok_or("no scan yet")?;
-                let tree = &result.tree;
-                let q = query.unwrap_or_default().trim().to_ascii_lowercase();
-                let matched_rows: Vec<(u32, String)> = if q.is_empty() {
-                    tree.top_files(5000)
-                        .into_iter()
-                        .filter(|&i| tree.get(i).alloc > 0)
-                        .map(|i| (i, tree.path(i)))
-                        .collect()
-                } else {
-                    let mut v: Vec<(u32, String)> = (1..tree.nodes.len() as u32)
-                        .filter_map(|i| {
-                            let n = tree.get(i);
-                            if n.is_dir() || n.is_deleted() || n.alloc == 0 {
-                                return None;
-                            }
-                            let p = tree.path(i);
-                            p.to_ascii_lowercase().contains(&q).then_some((i, p))
-                        })
-                        .collect();
-                    if v.len() > 5000 {
-                        v.select_nth_unstable_by(5000, |a, b| {
-                            tree.get(b.0).alloc.cmp(&tree.get(a.0).alloc)
-                        });
-                        v.truncate(5000);
-                    }
-                    v.sort_unstable_by_key(|a| std::cmp::Reverse(tree.get(a.0).alloc));
-                    v
-                };
-                let rows: Vec<serde_json::Value> = matched_rows
-                    .into_iter()
-                    .map(|(i, p)| {
-                        let n = tree.get(i);
-                        serde_json::json!({
-                            "name": &*n.name,
-                            "path": p,
-                            "allocated_bytes": n.alloc,
-                            "modified_unix": sift_core::ntdir::filetime_to_unix(n.modified),
-                        })
-                    })
-                    .collect();
-                if is_json {
-                    serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?
-                } else {
-                    let mut out = String::from("name,path,allocated_bytes,modified_unix\n");
-                    for r in rows {
-                        out.push_str(&format!(
-                            "{},{},{},{}\n",
-                            csv_cell(r["name"].as_str().unwrap_or("")),
-                            csv_cell(r["path"].as_str().unwrap_or("")),
-                            r["allocated_bytes"],
-                            r["modified_unix"]
-                        ));
-                    }
-                    out
-                }
-            }
-            "apps" => {
-                let apps = state.apps.read().unwrap().clone();
-                if is_json {
-                    serde_json::to_string_pretty(&apps).map_err(|e| e.to_string())?
-                } else {
-                    let mut out = String::from(
-                        "name,publisher,source,version,size_bytes,installed,last_used_unix,install_location\n",
-                    );
-                    for a in apps {
-                        out.push_str(&format!(
-                            "{},{},{},{},{},{},{},{}\n",
-                            csv_cell(&a.name),
-                            csv_cell(&a.publisher),
-                            csv_cell(a.source),
-                            csv_cell(&a.version),
-                            a.size,
-                            csv_cell(a.installed.as_deref().unwrap_or("")),
-                            a.last_used.map(|v| v.to_string()).unwrap_or_default(),
-                            csv_cell(a.install_location.as_deref().unwrap_or("")),
-                        ));
-                    }
-                    out
-                }
-            }
-            "suggestions" => {
-                let scan = state.scan.read().unwrap();
-                let data = scan.as_ref().ok_or("no scan yet")?;
-                let ignored = state.ignored.read().unwrap();
-                let active: Vec<&Suggestion> = data
-                    .suggestions
-                    .iter()
-                    .filter(|s| !ignored.contains(&s.id))
-                    .collect();
-                if is_json {
-                    serde_json::to_string_pretty(&active).map_err(|e| e.to_string())?
-                } else {
-                    let mut out = String::from("risk,category,title,bytes,path,reason\n");
-                    for s in active {
-                        let risk = match s.risk {
-                            rules::Risk::Safe => "safe",
-                            rules::Risk::Review => "review",
-                            rules::Risk::Info => "info",
-                        };
-                        out.push_str(&format!(
-                            "{},{},{},{},{},{}\n",
-                            risk,
-                            csv_cell(s.category),
-                            csv_cell(&s.title),
-                            s.bytes,
-                            csv_cell(s.path.as_deref().unwrap_or("")),
-                            csv_cell(&s.reason),
-                        ));
-                    }
-                    out
-                }
-            }
-            other => return Err(format!("unsupported export kind: {other}")),
-        };
+        let content = report(&state, &kind, is_json, folder_id, query.as_deref())?;
         std::fs::write(&path, content).map_err(|e| format!("could not write report: {e}"))?;
         Ok(Some(path.to_string_lossy().into_owned()))
     })
@@ -3144,6 +3144,61 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_report_lists_what_the_window_shows() {
+        let state = sample_state();
+        {
+            let mut scan = state.scan.write().unwrap();
+            let data = scan.as_mut().unwrap();
+            let tree = &mut Arc::get_mut(&mut data.result).unwrap().tree;
+            tree.nodes[2].name = "=cmd,\"a\".bin".into();
+            data.suggestions[0].reason = "one, two".into();
+        }
+        let csv = |kind, id, query| report(&state, kind, false, id, query).unwrap();
+        let file = r#""'=cmd,""a"".bin","C:\cache\=cmd,""a"".bin""#;
+        assert_eq!(
+            csv("folder", Some(1), Some(" CMD ")),
+            format!("name,path,type,allocated_bytes,files,modified_unix\n{file},file,2000,0,0\n")
+        );
+        assert_eq!(csv("folder", None, Some("other")).lines().count(), 1);
+        for query in [None, Some("Cache")] {
+            assert_eq!(
+                csv("files", None, query),
+                format!("name,path,allocated_bytes,modified_unix\n{file},2000,0\n")
+            );
+        }
+        assert_eq!(csv("files", None, Some("other")).lines().count(), 1);
+        assert_eq!(
+            csv("suggestions", None, None),
+            "risk,category,title,bytes,path,reason\n\
+             safe,Temporary files,Cache,2000,C:\\cache,\"one, two\"\n"
+        );
+        assert_eq!(csv("apps", None, None).lines().count(), 1);
+        for (kind, rows) in [("folder", 1), ("files", 1), ("suggestions", 1), ("apps", 0)] {
+            let json = report(&state, kind, true, None, None).unwrap();
+            let json: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+            assert_eq!(json.len(), rows, "{kind}");
+        }
+
+        // A suggestion that was put away is not in the report either.
+        state
+            .ignored
+            .write()
+            .unwrap()
+            .insert(r"known:C:\cache".into());
+        assert_eq!(csv("suggestions", None, None).lines().count(), 1);
+        for (kind, id) in [("folder", 3), ("drives", 0)] {
+            assert!(report(&state, kind, false, Some(id), None).is_err());
+        }
+        let empty = AppState::default();
+        for kind in ["folder", "files", "suggestions"] {
+            assert_eq!(
+                report(&empty, kind, true, None, None),
+                Err("no scan yet".into())
+            );
+        }
     }
 
     #[test]
