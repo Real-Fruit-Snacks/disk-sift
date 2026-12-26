@@ -6,6 +6,10 @@ const themeButton = $('#theme');
 appearance(themeButton, name => {
   themeButton.ariaLabel = themeButton.title = name === 'light' ? 'Use dark theme' : 'Use light theme';
 });
+// The light sky waits until someone reaches for the button, so most visits never download it.
+for (const type of ['pointerenter', 'focus']) {
+  themeButton.addEventListener(type, () => { $('.sky .only-light').loading = 'eager'; }, { once: true });
+}
 
 function group(attribute, select) {
   const buttons = Array.from(document.querySelectorAll(`[data-${attribute}]`));
