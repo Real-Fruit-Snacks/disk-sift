@@ -937,6 +937,10 @@ struct SearchBudget {
     entries: usize,
 }
 
+/// The tests start many Git processes at once, and a busy machine must not turn a
+/// slow answer into a wrong one there. They multiply the time limits by this.
+const PATIENCE: u32 = if cfg!(test) { 20 } else { 1 };
+
 /// Finds the Git repositories at or below `dir`, including those inside build
 /// folders and other repositories. Links are not followed. The flag is true when
 /// part of the tree went unread, so an empty list proves nothing.
@@ -956,7 +960,7 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
         dirs: 400_000,
         entries: 4_000_000,
     };
-    let deadline = Instant::now() + MAX_TIME;
+    let deadline = Instant::now() + MAX_TIME * PATIENCE;
     let mut found = Vec::new();
     let mut incomplete = false;
     let mut stack: Vec<(PathBuf, usize, bool)> = vec![(dir.to_path_buf(), 0, large)];
@@ -1119,10 +1123,7 @@ fn run_git_raw(
             .unwrap_or_else(|| (Vec::new(), false))
     });
 
-    // The tests start many Git processes at once, and a busy machine must not
-    // turn a slow answer into a wrong one there.
-    let patience = if cfg!(test) { 20 } else { 1 };
-    let deadline = Instant::now() + timeout * patience;
+    let deadline = Instant::now() + timeout * PATIENCE;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
@@ -2804,10 +2805,11 @@ mod tests {
         };
         // Nothing nested yet: every folder is clear and `target` can be rebuilt.
         fs::write(outer.join("work").join("notes.txt"), "scratch").unwrap();
-        assert!(repo_safety(&outer).safe_to_delete_target);
-        assert!(repo_safety(&outer.join("work")).safe_to_delete_target);
-        let target = repo_safety(&outer.join("target"));
-        assert!(target.is_rebuildable_artifact && target.safe_to_delete_target);
+        for path in [&outer, &outer.join("work"), &outer.join("target")] {
+            let rep = repo_safety(path);
+            assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+            assert_eq!(rep.is_rebuildable_artifact, path.ends_with("target"));
+        }
         assert_eq!(
             git_removal_risk(outer.join("target").to_str().unwrap()),
             None
@@ -2915,7 +2917,8 @@ mod tests {
             assert!(!rep.safe_to_delete_target, "{}", path.display());
         }
         fs::remove_dir_all(&host).unwrap();
-        assert!(repo_safety(&work).safe_to_delete_target);
+        let rep = repo_safety(&work);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
 
         // A bare repository has no `.git` entry and may be the only copy.
         fixture_git(&work, &["init", "-q", "--bare", "store.git"]);
@@ -2936,13 +2939,15 @@ mod tests {
         };
         // A clean checkout can still hold the only copy of another branch.
         let branches = pushed_clone(&base, &base.join("branches"), "branches");
-        assert!(repo_safety(&branches).safe_to_delete_target);
+        let rep = repo_safety(&branches);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
         fixture_git(&branches, &["checkout", "-q", "-b", "topic"]);
         fixture_git(&branches, &["commit", "-q", "--allow-empty", "-m", "topic"]);
         fixture_git(&branches, &["checkout", "-q", "branches"]);
         // A folder inside it leaves the branch alone. The repository does not.
         fs::create_dir_all(branches.join("folder")).unwrap();
-        assert!(repo_safety(&branches.join("folder")).safe_to_delete_target);
+        let rep = repo_safety(&branches.join("folder"));
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
         for path in [&branches, &branches.join(".git")] {
             let rep = repo_safety(path);
             assert_eq!((rep.dirty_files, rep.untracked_files), (0, 0));
@@ -3057,7 +3062,8 @@ mod tests {
         };
         let repo = pushed_clone(&base, &base.join("hides"), "hides");
         fixture_git(&repo, &["config", "status.showUntrackedFiles", "no"]);
-        assert!(repo_safety(&repo).safe_to_delete_target);
+        let rep = repo_safety(&repo);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
         fs::write(repo.join("unsaved.txt"), "new\n").unwrap();
         let rep = repo_safety(&repo);
         assert_eq!(rep.untracked_files, 1);
@@ -3110,7 +3116,8 @@ mod tests {
         // A clean clone inside a project says nothing about the project.
         let plain = base.join("plain");
         pushed_clone(&base, &plain.join("vendor"), "vendor");
-        assert!(repo_safety(&plain).safe_to_delete_target);
+        let rep = repo_safety(&plain);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
         fs::write(plain.join("Cargo.toml"), "[package]\n").unwrap();
         let rep = repo_safety(&plain);
         assert!(!rep.safe_to_delete_target && manifest_warning(&rep));
