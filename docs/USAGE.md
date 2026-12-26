@@ -34,6 +34,12 @@ The optional MCP connection lets a compatible client read scan results and propo
 
 **Cleanup exclusions** limit the proposals an assistant can make. Add protected paths and extensions, set a minimum age or keep folders with unsaved Git changes off limits. A pending plan opens with no items selected. Pick the changes to review, select **Review selected**, then check the actions and paths. Choose **Cancel** to keep everything unchanged or **Apply changes** to proceed.
 
+The Git check looks for changed and untracked files, commits and stashes that are on no remote, and projects that no repository tracks. When it blocks a folder, the message gives the reason and the repository to look at. It can't see everything. Check for these yourself before you remove a folder:
+
+- Files that Git ignores, such as `.env`, data or a work folder with projects further down.
+- Files marked `skip-worktree` or `assume-unchanged`.
+- Commits that only a tag or the reflog still holds, and the history of a submodule you removed.
+
 When you approve both emptying the Recycle Bin and moving files to it, the review lists the bin first. Disk Sift empties it on all drives before recycling the selected files. This applies to both Suggestions and staged plans. Leave the bin unchecked to keep its existing contents.
 
 ### Local history
