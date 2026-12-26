@@ -48,8 +48,7 @@ impl Drop for Handle {
 /// record using NTFS's fixed 512-byte USA stride. Returns false if the sector
 /// signatures do not match.
 pub fn apply_fixup(rec: &mut [u8], stride: usize) -> bool {
-    #[allow(clippy::manual_is_multiple_of)]
-    if rec.len() < 48 || stride < 512 || rec.len() % stride != 0 {
+    if rec.len() < 48 || stride < 512 || !rec.len().is_multiple_of(stride) {
         return false;
     }
     let usa_off = u16::from_le_bytes([rec[4], rec[5]]) as usize;

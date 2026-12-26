@@ -357,9 +357,7 @@ fn parse_dir_buffer(buf: &[u8], out: &mut Vec<RawEntry>) {
 }
 
 fn utf16_units(bytes: &[u8]) -> impl Iterator<Item = u16> + '_ {
-    bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+    bytes.as_chunks().0.iter().map(|&c| u16::from_le_bytes(c))
 }
 
 /// Decodes a little-endian UTF-16 name where it lies, as `String::from_utf16_lossy` would. A

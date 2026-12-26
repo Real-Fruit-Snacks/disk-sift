@@ -1,6 +1,6 @@
 # Building Disk Sift
 
-Use Windows 10 or 11 x64, current stable Rust with the MSVC toolchain, the Visual Studio C++ build tools, the Windows SDK and WebView2. The desktop app needs Rust 1.92 or newer, the core and the CLI 1.85. CI checks both.
+Use Windows 10 or 11 x64, current stable Rust with the MSVC toolchain, the Visual Studio C++ build tools, the Windows SDK and WebView2. The desktop app needs Rust 1.92 or newer, the core and the CLI 1.88. CI checks both.
 
 ## Build and run
 

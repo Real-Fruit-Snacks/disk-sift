@@ -143,8 +143,10 @@ fn read_text_auto(path: &Path) -> Option<String> {
             0
         };
         let units: Vec<u16> = bytes[start..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         Some(String::from_utf16_lossy(&units))
     } else {

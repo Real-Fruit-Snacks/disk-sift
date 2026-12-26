@@ -145,7 +145,7 @@ fn mft_image() -> Vec<u8> {
     set(5, &file_record(true, 5, ".", 0));
     let mut folder = 5;
     for n in FIRST_USER_RECORD..RECORDS {
-        if (n - FIRST_USER_RECORD) % 21 == 0 {
+        if (n - FIRST_USER_RECORD).is_multiple_of(21) {
             let back = 21 * (n % 7 + 1) * 11;
             let parent = if n % 5 == 0 || n < FIRST_USER_RECORD + back {
                 5

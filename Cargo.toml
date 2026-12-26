@@ -7,7 +7,7 @@ version = "0.5.2"
 authors = ["Real-Fruit-Snacks"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 repository = "https://github.com/Real-Fruit-Snacks/disk-sift"
 
 [workspace.dependencies]

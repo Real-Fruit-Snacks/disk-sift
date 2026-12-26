@@ -477,10 +477,8 @@ fn read_pe_version_info(path: &str) -> (Option<String>, Option<String>, Option<S
     {
         let byte_len = (trans_len as usize).min(32);
         if let Some(raw) = slice_within_buf(&buf, trans_ptr, byte_len) {
-            for chunk in raw.chunks_exact(4) {
-                let lang = u16::from_ne_bytes([chunk[0], chunk[1]]);
-                let cp = u16::from_ne_bytes([chunk[2], chunk[3]]);
-                langs.push((lang, cp));
+            for &[a, b, c, d] in raw.as_chunks().0 {
+                langs.push((u16::from_ne_bytes([a, b]), u16::from_ne_bytes([c, d])));
             }
         }
     }
@@ -503,8 +501,10 @@ fn read_pe_version_info(path: &str) -> (Option<String>, Option<String>, Option<S
                     continue;
                 };
                 let words: Vec<u16> = raw
-                    .chunks_exact(2)
-                    .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_ne_bytes(c))
                     .collect();
                 let s = utf16_z(&words);
                 if !s.is_empty() {
