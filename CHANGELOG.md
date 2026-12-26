@@ -6,8 +6,8 @@ Disk Sift releases use `vX.Y.Z` tags.
 
 - Keep a project from being called safe to delete when commits are left only in a removed submodule.
 - Find more work that `git status` doesn't show, and hold the folder back for it: files in the place of a submodule that isn't checked out, files and submodules marked `skip-worktree` or `assume-unchanged`, an unfinished rebase or merge, worktrees inside `.git`, files below very long paths and folders inside a bare repository.
-- Count commits as saved only when a remote on another machine has them. A remote that is a folder, a mapped drive or an address on this PC no longer counts, and the message names it. A share such as `\\server\share` still does.
-- Stop holding back a clone, or a submodule, because it is at a release tag that no branch on the remote has. The tag counts while Git still has it as the clone wrote it. After `git gc`, a fetch of new tags or a tag of your own, such a clone is held back again.
+- Count commits as saved only when a remote on another machine has them. A remote that is a folder, a mapped drive or an address on this PC no longer counts, and the message names it, even when the remote was given another address after the clone. A share such as `\\server\share` still does.
+- Stop holding back a clone, or a submodule, because it is at a release tag that no branch on the remote has. The tag counts while Git still has it as the clone wrote it. After `git gc`, `git remote rename`, a fetch of new tags, a fetch that prunes branches or a tag of your own, such a clone is held back again.
 - Count files that Windows or Disk Sift compressed in duplicates and savings estimates again after a scan as administrator. The scan took them for links.
 - Building the core and the CLI from source needs Rust 1.88. The desktop app needs 1.92 as before.
 

@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileTypeExt, MetadataExt};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1329,11 +1329,13 @@ fn ensure_repo_config_safe(
 }
 
 /// A remote as Git's settings describe it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Remote {
     name: String,
-    /// Where Git fetches from and pushes to.
+    /// Where Git fetches from, and where it was cloned from.
     addresses: Vec<String>,
+    /// Where Git pushes to, if that is somewhere else.
+    push_addresses: Vec<String>,
     /// The refs that a fetch from there or a push to there writes. A `*` stands for any name.
     targets: Vec<String>,
     /// Git leaves the transfer to another program.
@@ -1341,7 +1343,7 @@ struct Remote {
 }
 
 /// What Git's settings say about remotes, wherever they are kept.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RemoteSettings {
     remotes: Vec<Remote>,
     /// `url.<base>.insteadOf` and `url.<base>.pushInsteadOf`: the start of an address, what
@@ -1398,6 +1400,7 @@ fn parse_remote_settings(text: &str) -> RemoteSettings {
             match key {
                 "vcs" => remote.has_helper = true,
                 "fetch" => remote.targets.extend(fetch_target(value)),
+                "pushurl" => remote.push_addresses.push(value.into()),
                 _ => remote.addresses.push(value.into()),
             }
         } else {
@@ -1407,6 +1410,14 @@ fn parse_remote_settings(text: &str) -> RemoteSettings {
         }
     }
     settings
+}
+
+/// True for the words people set as a push address to keep themselves from pushing.
+fn is_placeholder(address: &str) -> bool {
+    let words = [
+        "disable", "disabled", "no_push", "no-push", "nopush", "none",
+    ];
+    words.contains(&address.to_ascii_lowercase().as_str())
 }
 
 /// The refs that a line such as `+refs/heads/*:refs/remotes/origin/*` writes.
@@ -1493,11 +1504,23 @@ struct SavedRefs {
     not_counted: Option<String>,
 }
 
-/// Says which refs count as saved. Everything that isn't known to come from another machine
+/// Says which refs of the repository in `storage` count as saved. Everything that isn't known to come from another machine
 /// doesn't: a folder, an address Git replaces with one, a ref that no remote writes, and a
 /// place that such a remote writes to as well.
-fn saved_refs(settings: &RemoteSettings) -> SavedRefs {
+fn saved_refs(mut settings: RemoteSettings, storage: &Path) -> SavedRefs {
     let mut saved = SavedRefs::default();
+    for remote in &mut settings.remotes {
+        // The branches of a clone stay when the remote gets another address.
+        let log = format!("logs/refs/remotes/{}/HEAD", remote.name);
+        match stored(storage, Path::new(&log)).map(fs::read_to_string) {
+            Some(log) => {
+                let log = log.unwrap_or_default();
+                let cloned = clone_entry(&log).map(|(_, address)| address.to_string());
+                remote.addresses.extend(cloned);
+            }
+            None => remote.addresses.clear(),
+        }
+    }
     // Windows takes `Origin` and `origin` for the same folder.
     let place = |target: &String| target.split('*').next().unwrap_or("").to_lowercase();
     let mut doubtful = Vec::new();
@@ -1537,6 +1560,9 @@ fn saved_refs(settings: &RemoteSettings) -> SavedRefs {
             saved.patterns.push(pattern);
         }
     }
+    if tags_came_with_clone(storage, &saved.addresses) {
+        saved.patterns.push("refs/tags/*".into());
+    }
     saved
 }
 
@@ -1549,7 +1575,9 @@ fn why_not_counted(remote: &Remote, rewrites: &[(String, String, bool)]) -> Opti
             "Remote {name} doesn't count as a copy, because its address is unknown"
         ));
     }
-    for address in &remote.addresses {
+    let fetch = remote.addresses.iter().map(|address| (address, false));
+    let push = remote.push_addresses.iter().map(|address| (address, true));
+    for (address, only_push) in fetch.chain(push) {
         let replaced = |for_push: bool| {
             rewrites
                 .iter()
@@ -1563,7 +1591,10 @@ fn why_not_counted(remote: &Remote, rewrites: &[(String, String, bool)]) -> Opti
             used.push(address.clone());
         }
         used.extend(replaced(true));
-        if let Some(here) = used.iter().find(|address| !is_on_another_machine(address)) {
+        let counts = |address: &String| {
+            is_on_another_machine(address) || (only_push && is_placeholder(address))
+        };
+        if let Some(here) = used.iter().find(|address| !counts(address)) {
             // It can have a password in it.
             let shown = match here.split_once("://") {
                 Some((scheme, rest)) => {
@@ -1722,9 +1753,6 @@ fn removal_takes_storage(target: &Path, storage: &Path) -> bool {
 /// checkout that is gone, and Git would stop at that.
 const IN_STORAGE: &[&str] = &["--git-dir=.", "--work-tree=."];
 
-/// The pattern for all tags.
-const TAGS: &str = "refs/tags/*";
-
 /// True when Git stopped in the middle of a rebase, merge, cherry-pick, revert or `git am` in
 /// the checkout whose state is in `dir`. Changes set aside for it, the patches still to come
 /// and the commit being merged can be on no branch, and `git status` can be clean.
@@ -1856,21 +1884,16 @@ fn read_worktrees(repo: &Path, found: &mut StorageFindings) -> Vec<PathBuf> {
 /// packs it, and then `packed-refs` is newer than that `HEAD`. The time in the log has to fit as
 /// well, because the files of a copy can have other times.
 fn tags_came_with_clone(storage: &Path, addresses: &[String]) -> bool {
-    // Links in a repository's storage are never followed.
-    let place = |name: &Path| {
-        let mut path = storage.to_path_buf();
-        name.iter()
-            .all(|part| {
-                path.push(part);
-                !is_link(&path)
-            })
-            .then_some(path)
+    let modified = |name: &Path| {
+        fs::symlink_metadata(stored(storage, name)?)
+            .ok()?
+            .modified()
+            .ok()
     };
-    let modified = |name: &Path| fs::symlink_metadata(place(name)?).ok()?.modified().ok();
     let Some(packed) = modified(Path::new("packed-refs")) else {
         return false;
     };
-    let Some(tags) = place(Path::new("refs/tags")) else {
+    let Some(tags) = stored(storage, Path::new("refs/tags")) else {
         return false;
     };
     if !is_missing(&tags) && !is_empty_dir(&tags) {
@@ -1879,7 +1902,7 @@ fn tags_came_with_clone(storage: &Path, addresses: &[String]) -> bool {
     let packed_at = packed.duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs());
     let remotes = Path::new("refs/remotes");
     let mut heads = vec![PathBuf::from("HEAD")];
-    let names = place(remotes).and_then(|dir| fs::read_dir(dir).ok());
+    let names = stored(storage, remotes).and_then(|dir| fs::read_dir(dir).ok());
     heads.extend(
         names
             .into_iter()
@@ -1888,24 +1911,38 @@ fn tags_came_with_clone(storage: &Path, addresses: &[String]) -> bool {
             .map(|e| remotes.join(e.file_name()).join("HEAD")),
     );
     heads.into_iter().any(|head| {
-        let log = place(&Path::new("logs").join(&head));
+        let log = stored(storage, &Path::new("logs").join(&head));
         let log = log.and_then(|log| fs::read_to_string(log).ok());
-        clone_entry(&log.unwrap_or_default()).is_some_and(|(logged, url)| {
-            addresses.iter().any(|address| address == url)
+        let log = log.unwrap_or_default();
+        // Nothing has changed that `HEAD` since.
+        let only = log.lines().nth(1).is_none();
+        clone_entry(&log).is_some_and(|(logged, url)| {
+            only && addresses.iter().any(|address| address == url)
                 && logged.checked_sub(packed_at).is_some_and(|s| s <= 60)
                 && modified(&head).is_some_and(|written| packed <= written)
         })
     })
 }
 
-/// When and from where a repository was cloned, if the log has no other entry.
+/// The path of something in a repository's storage, unless it is a link or below one. Those are
+/// never followed.
+fn stored(storage: &Path, name: &Path) -> Option<PathBuf> {
+    let mut path = storage.to_path_buf();
+    name.components()
+        .all(|part| {
+            path.push(part);
+            matches!(part, Component::Normal(_)) && !is_link(&path)
+        })
+        .then_some(path)
+}
+
+/// When and from where a repository was cloned, if its log starts with that.
 fn clone_entry(log: &str) -> Option<(u64, &str)> {
-    let mut lines = log.lines();
     // `<old commit> <new commit> <name> <address> <time> <zone>`, a tab and what was done.
-    let (who, action) = lines.next()?.split_once('\t')?;
+    let (who, action) = log.lines().next()?.split_once('\t')?;
     let url = action.strip_prefix("clone: from ")?;
     let time = who.rsplit(' ').nth(1)?.parse().ok()?;
-    lines.next().is_none().then_some((time, url))
+    Some((time, url))
 }
 
 /// True when a branch, stash or worktree holds commits that no ref in `saved` has. Tags are
@@ -2229,7 +2266,6 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
             Err(err) => git.note_error(err),
         }
         let config = ensure_repo_config_safe(&root, Duration::from_secs(2));
-        let mut saved = config.as_ref().map(saved_refs).unwrap_or_default();
         let place = repo_storage(&root, Duration::from_secs(3));
         match &place {
             Ok((storage, state)) => {
@@ -2238,10 +2274,10 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
                 }
                 let new = storage_key(storage).is_none_or(|key| checked.insert(key));
                 if removal_takes_storage(target, storage) {
-                    if tags_came_with_clone(storage, &saved.addresses) {
-                        saved.patterns.push(TAGS.into());
-                    }
-                    // Each checkout has its own refs, so ask for every one of them.
+                    let settings = config.clone().unwrap_or_default();
+                    let saved = saved_refs(settings, storage);
+                    // Every checkout is asked, also after a linked one of the same repository:
+                    // `check_histories` doesn't know the refs only the main one has.
                     if repo_has_local_only_commits(&root, &[], &saved, Duration::from_secs(5)) {
                         git.local_only_commits = true;
                         git.not_counted = git.not_counted.take().or(saved.not_counted);
@@ -2316,10 +2352,7 @@ fn check_histories(histories: &[History], mut checked: HashSet<PathBuf>, git: &m
             return;
         }
         let settings = read_remote_settings(store, IN_STORAGE, Duration::from_secs(2));
-        let mut saved = settings.as_ref().map(saved_refs).unwrap_or_default();
-        if tags_came_with_clone(&history.storage, &saved.addresses) {
-            saved.patterns.push(TAGS.into());
-        }
+        let saved = saved_refs(settings.unwrap_or_default(), &history.storage);
         if is_unfinished(store)
             || repo_has_local_only_commits(store, IN_STORAGE, &saved, Duration::from_secs(5))
         {
@@ -2341,8 +2374,8 @@ fn check_histories(histories: &[History], mut checked: HashSet<PathBuf>, git: &m
 /// machine writes. Whatever can't be read or isn't known to be that counts as work.
 ///
 /// What it doesn't: it never asks a remote, so it relies on what the last fetch or push wrote
-/// under the addresses that are set now. Commits that only a tag or the reflog has are not
-/// looked for. And a repository that somebody edited by hand, so that its refs, logs or index
+/// under the addresses that are set now and the one it was cloned from. Commits that only a tag
+/// or the reflog has are not looked for. And a repository that somebody edited by hand, so that its refs, logs or index
 /// say what never happened, is believed.
 pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let lex = normalize_target_path(raw_path)?;
@@ -4055,6 +4088,9 @@ mod tests {
             junction(&place, &moved);
             let counts = tags_came_with_clone(&git_dir, std::slice::from_ref(&url));
             assert!(!counts, "{name}");
+            if name.starts_with("logs") {
+                is_blocked(&repo, "its address is unknown");
+            }
             fs::remove_dir(&place).unwrap();
             fs::rename(&moved, &place).unwrap();
         }
@@ -4425,6 +4461,20 @@ mod tests {
                     ],
                 ),
                 (
+                    "no-push",
+                    "",
+                    &[clone, "k: remote set-url --push origin none"],
+                ),
+                (
+                    "replaced",
+                    "",
+                    &[
+                        clone,
+                        "k: remote set-url origin work/x.git",
+                        "k: config url.https://example.com/.insteadOf work/",
+                    ],
+                ),
+                (
                     "tag-worktree-settings",
                     "",
                     &[
@@ -4520,6 +4570,23 @@ mod tests {
                     "encoded",
                     here,
                     &[clone, "k: remote set-url origin file:///{d}/a%20b"],
+                ),
+                (
+                    "no-address",
+                    here,
+                    &[clone, "k: remote set-url origin none"],
+                ),
+                (
+                    "folder-before",
+                    here,
+                    &[
+                        "clone -q {r} old",
+                        "old: branch wip",
+                        "clone -q old k",
+                        "k: remote set-url origin {r}",
+                        "k: fetch -q",
+                        "rm old",
+                    ],
                 ),
                 (
                     "mapped-folder",
@@ -4951,6 +5018,10 @@ mod tests {
         ] {
             assert!(!is_on_another_machine(address), "{address}");
         }
+        assert!(["DISABLED", "no_push", "none"]
+            .into_iter()
+            .all(is_placeholder));
+        assert!(!["", "backup", "../none"].into_iter().any(is_placeholder));
     }
 
     #[test]
