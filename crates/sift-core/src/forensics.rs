@@ -967,6 +967,8 @@ enum Area {
     GitFolder,
     /// The histories of its submodules, which `search_storage` looks for.
     Submodules,
+    /// The folder with its objects.
+    Objects,
 }
 
 /// Finds the Git repositories at or below `dir`, including those inside build
@@ -1011,6 +1013,7 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
             &mut small_budget
         };
         let (mut dot_git, mut head, mut objects, mut refs) = (false, false, false, false);
+        let mut common_dir = false;
         let mut below = Vec::new();
         for entry in entries {
             if budget.entries == 0 {
@@ -1035,6 +1038,7 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
             head |= name.eq_ignore_ascii_case("HEAD");
             objects |= name.eq_ignore_ascii_case("objects");
             refs |= name.eq_ignore_ascii_case("refs");
+            common_dir |= name.eq_ignore_ascii_case("commondir");
             if !meta.is_dir() || is_link_or_junction(&meta) {
                 continue;
             }
@@ -1045,24 +1049,30 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
             let large = large
                 || depth + 1 >= TOP_LEVELS
                 || name.to_str().is_some_and(is_rebuildable_dir_name);
-            let area = match area {
-                Area::GitFolder if name.eq_ignore_ascii_case("modules") => Area::Submodules,
-                _ => area,
-            };
-            // Nobody works among the objects, and there are many folders.
-            if area == Area::Files || !name.eq_ignore_ascii_case("objects") {
-                below.push((cur.join(name), depth + 1, large, area));
+            // Git keeps many folders among its objects, and there is nothing to find in them.
+            if area == Area::Objects && name.to_str().is_some_and(is_object_dir_name) {
+                continue;
             }
+            below.push((name, large));
         }
-        // The files of a checkout are ordinary files again, wherever it is.
-        stack.extend(below.into_iter().map(|(path, depth, large, area)| {
-            let area = if dot_git { Area::Files } else { area };
-            (path, depth, large, area)
+        // The state of a linked worktree has `commondir` in it, and can have submodules too.
+        let git_dir = head && ((objects && refs) || common_dir);
+        stack.extend(below.into_iter().map(|(name, large)| {
+            let below = match area {
+                // The files of a checkout are ordinary files again, wherever it is.
+                _ if dot_git => Area::Files,
+                Area::Files => Area::Files,
+                _ if git_dir && name.eq_ignore_ascii_case("modules") => Area::Submodules,
+                _ if git_dir && name.eq_ignore_ascii_case("objects") => Area::Objects,
+                Area::Submodules if !git_dir => Area::Submodules,
+                _ => Area::GitFolder,
+            };
+            (cur.join(name), depth + 1, large, below)
         }));
         // `HEAD`, `objects` and `refs` together are a bare repository, a `.git` folder or the
         // history of a submodule.
         let bare = match area {
-            Area::Files => true,
+            Area::Files | Area::Objects => true,
             Area::GitFolder => !is_dot_git(&cur),
             Area::Submodules => false,
         };
@@ -1074,6 +1084,12 @@ fn find_git_roots_below(dir: &Path, large: bool) -> (Vec<PathBuf>, bool) {
         }
     }
     (found, incomplete)
+}
+
+/// True for the folders Git makes among its objects.
+fn is_object_dir_name(name: &str) -> bool {
+    let hash = name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    hash || name.eq_ignore_ascii_case("pack") || name.eq_ignore_ascii_case("info")
 }
 
 fn read_capped(mut r: impl Read, cap: usize) -> (Vec<u8>, bool) {
@@ -1382,8 +1398,6 @@ fn parse_remote_settings(text: &str) -> RemoteSettings {
             match key {
                 "vcs" => remote.has_helper = true,
                 "fetch" => remote.targets.extend(fetch_target(value)),
-                // People keep themselves from pushing with a word such as `DISABLED`.
-                "pushurl" if is_no_address(value) => {}
                 _ => remote.addresses.push(value.into()),
             }
         } else {
@@ -1393,12 +1407,6 @@ fn parse_remote_settings(text: &str) -> RemoteSettings {
         }
     }
     settings
-}
-
-/// True for a word that says not to push, and that can't be an address or a path.
-fn is_no_address(value: &str) -> bool {
-    let word = value.to_ascii_lowercase();
-    !word.contains(['/', '\\', ':', '.']) && (word.contains("disable") || word.contains("push"))
 }
 
 /// The refs that a line such as `+refs/heads/*:refs/remotes/origin/*` writes.
@@ -1526,9 +1534,7 @@ fn saved_refs(settings: &RemoteSettings) -> SavedRefs {
                 let end = pattern.pop().unwrap_or_default();
                 pattern.push_str(&format!("[{end}]"));
             }
-            // `git maintenance` keeps what it fetches ahead of time under another name.
-            let ahead = pattern.replacen("refs/", "refs/prefetch/", 1);
-            saved.patterns.extend([ahead, pattern]);
+            saved.patterns.push(pattern);
         }
     }
     saved
@@ -1742,8 +1748,8 @@ struct StorageFindings {
     /// The history of the submodules it has or had, at any depth.
     submodules: Vec<PathBuf>,
     /// The state of the linked worktrees that have refs or settings of their own, which Git
-    /// reads only there.
-    worktrees: Vec<PathBuf>,
+    /// reads only there, each with the storage of its repository.
+    worktrees: Vec<(PathBuf, PathBuf)>,
     /// The state of a linked worktree that has work of its own.
     unfinished: Option<PathBuf>,
     /// A place where submodules or linked worktrees belong that is a link, is damaged or could
@@ -1832,7 +1838,7 @@ fn read_worktrees(repo: &Path, found: &mut StorageFindings) -> Vec<PathBuf> {
         if !is_missing(&state.join("config.worktree"))
             || !(is_missing(&refs) || is_empty_dir(&refs))
         {
-            found.worktrees.push(state.clone());
+            found.worktrees.push((state.clone(), repo.to_path_buf()));
         }
         if is_unfinished(state) {
             found.unfinished.get_or_insert_with(|| state.clone());
@@ -1850,29 +1856,44 @@ fn read_worktrees(repo: &Path, found: &mut StorageFindings) -> Vec<PathBuf> {
 /// packs it, and then `packed-refs` is newer than that `HEAD`. The time in the log has to fit as
 /// well, because the files of a copy can have other times.
 fn tags_came_with_clone(storage: &Path, addresses: &[String]) -> bool {
-    let modified = |path: PathBuf| fs::symlink_metadata(path).and_then(|meta| meta.modified());
-    let tags = storage.join("refs").join("tags");
-    let Ok(packed) = modified(storage.join("packed-refs")) else {
+    // Links in a repository's storage are never followed.
+    let place = |name: &Path| {
+        let mut path = storage.to_path_buf();
+        name.iter()
+            .all(|part| {
+                path.push(part);
+                !is_link(&path)
+            })
+            .then_some(path)
+    };
+    let modified = |name: &Path| fs::symlink_metadata(place(name)?).ok()?.modified().ok();
+    let Some(packed) = modified(Path::new("packed-refs")) else {
+        return false;
+    };
+    let Some(tags) = place(Path::new("refs/tags")) else {
         return false;
     };
     if !is_missing(&tags) && !is_empty_dir(&tags) {
         return false;
     }
     let packed_at = packed.duration_since(UNIX_EPOCH).map_or(0, |t| t.as_secs());
-    let remotes = Path::new("refs").join("remotes");
+    let remotes = Path::new("refs/remotes");
     let mut heads = vec![PathBuf::from("HEAD")];
-    let names = fs::read_dir(storage.join(&remotes)).into_iter().flatten();
+    let names = place(remotes).and_then(|dir| fs::read_dir(dir).ok());
     heads.extend(
         names
+            .into_iter()
+            .flatten()
             .flatten()
             .map(|e| remotes.join(e.file_name()).join("HEAD")),
     );
     heads.into_iter().any(|head| {
-        let log = fs::read_to_string(storage.join("logs").join(&head)).unwrap_or_default();
-        clone_entry(&log).is_some_and(|(logged, url)| {
+        let log = place(&Path::new("logs").join(&head));
+        let log = log.and_then(|log| fs::read_to_string(log).ok());
+        clone_entry(&log.unwrap_or_default()).is_some_and(|(logged, url)| {
             addresses.iter().any(|address| address == url)
                 && logged.checked_sub(packed_at).is_some_and(|s| s <= 60)
-                && modified(storage.join(head)).is_ok_and(|written| packed <= written)
+                && modified(&head).is_some_and(|written| packed <= written)
         })
     })
 }
@@ -2183,7 +2204,7 @@ impl GitFindings {
 fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
     let mut git = GitFindings::default();
     let mut checked: HashSet<PathBuf> = HashSet::new();
-    let mut histories: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut histories = Vec::new();
     let mut next = 0;
     while let Some(root) = repo_roots.get(next).cloned() {
         next += 1;
@@ -2233,8 +2254,14 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
                         }
                         git.unreadable_storage = git.unreadable_storage.take().or(found.unreadable);
                         git.unfinished = git.unfinished.take().or(found.unfinished);
-                        let more = found.submodules.into_iter().chain(found.worktrees);
-                        histories.extend(more.map(|dir| (root.clone(), dir)));
+                        let submodules = found.submodules.into_iter().map(|dir| (dir.clone(), dir));
+                        for (dir, storage) in submodules.chain(found.worktrees) {
+                            histories.push(History {
+                                root: root.clone(),
+                                dir,
+                                storage,
+                            });
+                        }
                     }
                 }
             }
@@ -2265,16 +2292,22 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
     git
 }
 
+/// Refs in a repository's storage that Git has to be asked for there.
+struct History {
+    /// The repository they go with.
+    root: PathBuf,
+    /// The history of a submodule, or the state of a linked worktree.
+    dir: PathBuf,
+    /// Where the tags are: `dir`, or the storage that the linked worktree belongs to.
+    storage: PathBuf,
+}
+
 /// The history of a submodule that is no longer checked out goes with its repository, and so do
-/// the refs of a linked worktree. `histories` holds the repositories and what is in their
-/// storage, `checked` the histories that were looked at already.
-fn check_histories(
-    histories: &[(PathBuf, PathBuf)],
-    mut checked: HashSet<PathBuf>,
-    git: &mut GitFindings,
-) {
+/// the refs of a linked worktree. `checked` holds the histories that were looked at already.
+fn check_histories(histories: &[History], mut checked: HashSet<PathBuf>, git: &mut GitFindings) {
     let deadline = Instant::now() + Duration::from_secs(15) * PATIENCE;
-    for (root, store) in histories {
+    for history in histories {
+        let store = &history.dir;
         if storage_key(store).is_some_and(|key| !checked.insert(key)) {
             continue;
         }
@@ -2284,13 +2317,14 @@ fn check_histories(
         }
         let settings = read_remote_settings(store, IN_STORAGE, Duration::from_secs(2));
         let mut saved = settings.as_ref().map(saved_refs).unwrap_or_default();
-        if tags_came_with_clone(store, &saved.addresses) {
+        if tags_came_with_clone(&history.storage, &saved.addresses) {
             saved.patterns.push(TAGS.into());
         }
         if is_unfinished(store)
             || repo_has_local_only_commits(store, IN_STORAGE, &saved, Duration::from_secs(5))
         {
-            git.first_at_risk.get_or_insert_with(|| root.clone());
+            git.first_at_risk
+                .get_or_insert_with(|| history.root.clone());
             git.history_at_risk = Some(store.clone());
             git.not_counted = git.not_counted.take().or(saved.not_counted);
             return;
@@ -3939,12 +3973,6 @@ mod tests {
             let rep = repo_safety(path);
             assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
         }
-        // What `git maintenance` fetched ahead of time is on the remote as well.
-        let ahead = fixture_git(&source, &["commit-tree", "HEAD^{tree}", "-m", "ahead"]);
-        let prefetched = "refs/prefetch/remotes/origin/library";
-        fixture_git(&source, &["update-ref", prefetched, &ahead]);
-        let rep = repo_safety(&source);
-        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
         // A commit made there is nowhere else.
         fixture_git(&source, &["commit", "-q", "--allow-empty", "-m", "local"]);
         for path in [&source, &outer.join("build")] {
@@ -4014,6 +4042,23 @@ mod tests {
             );
             assert!(!tags_came_with_clone(&git_dir, &[]));
         }
+        // A link is not followed, wherever it is.
+        for name in [
+            "logs",
+            r"logs\refs\remotes\origin",
+            r"refs\remotes",
+            r"refs\tags",
+        ] {
+            let (place, moved) = (git_dir.join(name), base.join("moved"));
+            fs::create_dir_all(&place).unwrap();
+            fs::rename(&place, &moved).unwrap();
+            junction(&place, &moved);
+            let counts = tags_came_with_clone(&git_dir, std::slice::from_ref(&url));
+            assert!(!counts, "{name}");
+            fs::remove_dir(&place).unwrap();
+            fs::rename(&moved, &place).unwrap();
+        }
+        assert!(tags_came_with_clone(&git_dir, std::slice::from_ref(&url)));
         // The remote's branch was set again since.
         let text = fs::read_to_string(&log).unwrap();
         fs::write(&log, text.repeat(2)).unwrap();
@@ -4370,7 +4415,25 @@ mod tests {
                         "k: push -q -u origin t3",
                     ],
                 ),
-                ("no-push", "", &[clone, "k: config remote.origin.pushurl DISABLED"]),
+                (
+                    "worktree-subs",
+                    "",
+                    &[
+                        "clone -q -b host {r} k",
+                        "k: worktree add -q --detach ../w",
+                        "w: submodule --quiet update --init",
+                    ],
+                ),
+                (
+                    "tag-worktree-settings",
+                    "",
+                    &[
+                        "clone -q --branch=v2 {r} k",
+                        "k: worktree add -q --detach ../w",
+                        "k: config extensions.worktreeConfig true",
+                        "w: config --worktree user.name x",
+                    ],
+                ),
                 (
                     "share",
                     "",
@@ -4510,7 +4573,28 @@ mod tests {
                 (
                     "pushed-here-word",
                     here,
-                    &[clone, "k: config remote.origin.pushurl backup"],
+                    &[clone, "k: config remote.origin.pushurl pushbackup"],
+                ),
+                (
+                    "pushed-here-replaced",
+                    "s.git (remote origin)",
+                    &[
+                        clone,
+                        "k: config remote.origin.pushurl DISABLED",
+                        "k: config url.{d}/s.git.insteadOf DISABLED",
+                    ],
+                ),
+                (
+                    "ahead-of-time",
+                    here,
+                    &[
+                        clone,
+                        source,
+                        "k: commit -q --allow-empty -m x",
+                        "k: remote add old {d}/s.git",
+                        "k: config remote.old.fetch +refs/heads/*:refs/prefetch/remotes/origin/*",
+                        "k: update-ref refs/prefetch/remotes/origin/x HEAD",
+                    ],
                 ),
                 (
                     "included",
@@ -4757,6 +4841,36 @@ mod tests {
                         "w: commit -q --allow-empty -m x",
                         "w: update-ref refs/bisect/bad HEAD",
                         "w: checkout -q --detach HEAD~1",
+                    ],
+                ),
+                (
+                    "in-objects",
+                    "1 untracked",
+                    &[
+                        clone,
+                        "k: worktree add -q --detach .git/objects/w",
+                        "write k/.git/objects/w/notes.txt",
+                    ],
+                ),
+                (
+                    "bare-in-objects",
+                    "Could not verify",
+                    &[clone, "clone -q --bare {r} k/.git/archives/objects/ab"],
+                ),
+                (
+                    "bare-in-modules",
+                    "Could not verify",
+                    &[clone, "clone -q --bare {r} k/.git/archives/modules/x"],
+                ),
+                (
+                    "bare-in-store",
+                    "Could not verify",
+                    &[
+                        clone,
+                        MODULES,
+                        STORE_A,
+                        "rm x",
+                        "clone -q --bare {r} k/.git/modules/a/backup",
                     ],
                 ),
                 (
