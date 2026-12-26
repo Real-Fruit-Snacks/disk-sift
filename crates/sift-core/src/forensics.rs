@@ -3318,6 +3318,10 @@ mod tests {
             return None;
         }
         fixture_git(&base, &["init", "-q", "--bare", "remote.git"]);
+        // A push runs Git there, without the settings that `fixture_git` passes.
+        let config = base.join("remote.git").join("config");
+        let settings = fs::read_to_string(&config).unwrap() + "[core]\n\tlongpaths = true\n";
+        fs::write(&config, settings).unwrap();
         let outer = pushed_clone(&base, &base.join("outer"), "main");
         fs::write(outer.join(".gitignore"), "work/\ntarget/\n").unwrap();
         fs::write(outer.join("Cargo.toml"), "[package]\n").unwrap();
@@ -3737,7 +3741,7 @@ mod tests {
 
     #[test]
     fn a_checked_out_commit_that_is_on_a_remote_is_not_unpushed() {
-        let Some((base, outer)) = pushed_outer_repo("fetched-dependency") else {
+        let Some((base, outer)) = pushed_outer_repo("fetched-dep") else {
             return;
         };
         fs::write(outer.join("CMakeLists.txt"), "").unwrap();
@@ -4292,7 +4296,7 @@ mod tests {
 
     #[test]
     fn the_history_of_a_removed_submodule_is_checked() {
-        let Some((base, _)) = pushed_outer_repo("removed-submodule") else {
+        let Some((base, _)) = pushed_outer_repo("removed-sub") else {
             return;
         };
         let library = pushed_clone(&base, &base.join("library"), "library");
