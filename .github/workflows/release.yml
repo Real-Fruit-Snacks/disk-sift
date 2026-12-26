@@ -61,7 +61,8 @@ jobs:
           $zip = "release/disk-sift-$ver-x86_64-pc-windows-msvc.zip"
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  disk-sift-$ver-x86_64-pc-windows-msvc.zip" | Set-Content release/SHA256SUMS.txt -Encoding ascii
+          # Ends in a bare line feed: sha256sum -c takes a carriage return for part of the name.
+          "$hash  disk-sift-$ver-x86_64-pc-windows-msvc.zip`n" | Set-Content release/SHA256SUMS.txt -Encoding ascii -NoNewline
 
       # A signed record of which commit and workflow built the ZIP. Check a download with:
       # gh attestation verify <file> --repo Real-Fruit-Snacks/disk-sift
