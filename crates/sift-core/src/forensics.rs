@@ -1344,12 +1344,26 @@ struct Remote {
     has_helper: bool,
 }
 
+impl Remote {
+    /// Adds the address it may have been cloned from. When that can't be told, no address counts.
+    fn add_source(&mut self, source: &Result<Option<String>, ()>) {
+        match source {
+            Ok(Some(address)) if !self.addresses.is_empty() => {
+                self.addresses.push(address.clone());
+            }
+            Ok(_) => {}
+            Err(()) => self.addresses.clear(),
+        }
+    }
+}
+
 /// What Git's settings say about remotes, wherever they are kept.
 #[derive(Clone, Default)]
 struct RemoteSettings {
     remotes: Vec<Remote>,
     /// `url.<base>.insteadOf` and `url.<base>.pushInsteadOf`: the start of an address, what
-    /// Git puts in its place, and whether it does that for pushes only.
+    /// Git puts in its place, and whether it does that for pushes only, to a remote without a
+    /// push address of its own.
     rewrites: Vec<(String, String, bool)>,
     /// Linked worktrees have settings of their own.
     worktree_config: bool,
@@ -1516,21 +1530,23 @@ struct SavedRefs {
     not_counted: Option<String>,
 }
 
-/// Says which refs of the repository in `storage` count as saved. Everything that isn't known to come from another machine
-/// doesn't: a folder, an address Git replaces with one, a ref that no remote writes, and a
-/// place that such a remote writes to as well.
+/// Says which refs of the repository in `storage` count as saved. Everything that isn't known to
+/// come from another machine doesn't: a folder, an address Git replaces with one, a ref that no
+/// remote writes, and a place that such a remote writes to as well.
 fn saved_refs(mut settings: RemoteSettings, storage: &Path) -> SavedRefs {
     let mut saved = SavedRefs::default();
+    // The branches of a clone stay when its remote gets another address. The log of the remote's
+    // `HEAD` says which one it is, but not every clone has that.
+    let mut is_known = false;
     for remote in &mut settings.remotes {
-        // The branches of a clone stay when the remote gets another address.
-        let log = format!("logs/refs/remotes/{}/HEAD", remote.name);
-        match stored(storage, Path::new(&log)).map(fs::read_to_string) {
-            Some(log) => {
-                let log = log.unwrap_or_default();
-                let cloned = clone_entry(&log).map(|(_, address)| address.to_string());
-                remote.addresses.extend(cloned);
-            }
-            None => remote.addresses.clear(),
+        let source = clone_source(storage, &format!("refs/remotes/{}/HEAD", remote.name));
+        is_known |= matches!(source, Ok(Some(_)));
+        remote.add_source(&source);
+    }
+    if !is_known && !settings.remotes.is_empty() {
+        let source = clone_source(storage, "HEAD");
+        for remote in &mut settings.remotes {
+            remote.add_source(&source);
         }
     }
     // Windows takes `Origin` and `origin` for the same folder.
@@ -1599,7 +1615,9 @@ fn why_not_counted(remote: &Remote, settings: &RemoteSettings) -> Option<String>
         if used.is_empty() {
             used.push(address.clone());
         }
-        used.extend(replaced(true));
+        if remote.push_addresses.is_empty() {
+            used.extend(replaced(true));
+        }
         let counts = |address: &String| {
             is_on_another_machine(address) || (only_push && is_placeholder(address, &settings.dir))
         };
@@ -1920,9 +1938,7 @@ fn tags_came_with_clone(storage: &Path, addresses: &[String]) -> bool {
             .map(|e| remotes.join(e.file_name()).join("HEAD")),
     );
     heads.into_iter().any(|head| {
-        let log = stored(storage, &Path::new("logs").join(&head));
-        let log = log.and_then(|log| fs::read_to_string(log).ok());
-        let log = log.unwrap_or_default();
+        let log = read_log(storage, &head).unwrap_or_default();
         // Nothing has changed that `HEAD` since.
         let only = log.lines().nth(1).is_none();
         clone_entry(&log).is_some_and(|(logged, url)| {
@@ -1945,11 +1961,47 @@ fn stored(storage: &Path, name: &Path) -> Option<PathBuf> {
         .then_some(path)
 }
 
+/// The log of a ref, empty if it has none, or an error when that can't be told.
+fn read_log(storage: &Path, name: &Path) -> Result<String, ()> {
+    let path = stored(storage, &Path::new("logs").join(name)).ok_or(())?;
+    match fs::read(path) {
+        // Names in it can be in any encoding.
+        Ok(log) => Ok(String::from_utf8_lossy(&log).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(_) => Err(()),
+    }
+}
+
+/// Where the repository in `storage` was cloned from, if the log of `name` still says so, or an
+/// error when that can't be told.
+fn clone_source(storage: &Path, name: &str) -> Result<Option<String>, ()> {
+    if is_missing(&storage.join("reftable")) {
+        let log = read_log(storage, Path::new(name))?;
+        return Ok(clone_entry(&log).map(|(_, address)| address.to_string()));
+    }
+    // Only Git can read that kind of log, and it fails for a ref that isn't there.
+    if name != "HEAD" {
+        return Ok(None);
+    }
+    let args = ["log", "-g", "--no-show-signature", "--format=%gs", name];
+    let args = [IN_STORAGE, &args].concat();
+    match run_git_bounded(storage, &args, Duration::from_secs(3)) {
+        Ok((log, false)) => {
+            let first = log.lines().last().unwrap_or("");
+            Ok(first.strip_prefix(CLONED).map(String::from))
+        }
+        _ => Err(()),
+    }
+}
+
+/// What `git clone` writes to the log, followed by the address.
+const CLONED: &str = "clone: from ";
+
 /// When and from where a repository was cloned, if its log starts with that.
 fn clone_entry(log: &str) -> Option<(u64, &str)> {
     // `<old commit> <new commit> <name> <address> <time> <zone>`, a tab and what was done.
     let (who, action) = log.lines().next()?.split_once('\t')?;
-    let url = action.strip_prefix("clone: from ")?;
+    let url = action.strip_prefix(CLONED)?;
     let time = who.rsplit(' ').nth(1)?.parse().ok()?;
     Some((time, url))
 }
@@ -2204,7 +2256,7 @@ impl GitFindings {
         }
         if self.local_only_commits && ahead == 0 && !self.unpushed_no_upstream {
             warnings.push(
-                "Git repository has commits that may not be on a remote, for example on another branch or in a stash"
+                "Git repository has commits that may not be on a remote, for example on another branch, in a stash or only fetched in the background"
                     .into(),
             );
         }
@@ -2389,9 +2441,9 @@ fn check_histories(histories: &[History], mut checked: HashSet<PathBuf>, git: &m
 /// machine writes. Whatever can't be read or isn't known to be that counts as work.
 ///
 /// What it doesn't: it never asks a remote, so it relies on what the last fetch or push wrote
-/// under the addresses that are set now and the one it was cloned from. Commits that only a tag
-/// or the reflog has are not looked for. And a repository that somebody edited by hand, so that its refs, logs or index
-/// say what never happened, is believed.
+/// under the addresses that are set now and the one it was cloned from, while Git's log still has
+/// that. Commits that only a tag or the reflog has are not looked for. And a repository that
+/// somebody edited by hand, so that its refs, logs or index say what never happened, is believed.
 pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let lex = normalize_target_path(raw_path)?;
     let meta = fs::symlink_metadata(extended_path(&lex))
@@ -3572,7 +3624,8 @@ mod tests {
         fixture_git(&base, &["init", "-q", "--bare", "remote.git"]);
         // A push runs Git there, without the settings that `fixture_git` passes.
         let config = base.join("remote.git").join("config");
-        let settings = fs::read_to_string(&config).unwrap() + "[core]\n\tlongpaths = true\n";
+        let settings = fs::read_to_string(&config).unwrap()
+            + "[core]\n\tlongpaths = true\n[uploadpack]\n\tallowFilter = true\n";
         fs::write(&config, settings).unwrap();
         let outer = pushed_clone(&base, &base.join("outer"), "main");
         fs::write(outer.join(".gitignore"), "work/\ntarget/\n").unwrap();
@@ -4391,6 +4444,13 @@ mod tests {
         fixture_git(&host.join("sub"), &["checkout", "-q", "v2"]);
         fixture_git(&host, &["commit", "-q", "-a", "-m", "release"]);
         fixture_git(&host, &["push", "-q", "origin", "HEAD:refs/heads/pinned"]);
+        // Git knows this from version 2.45 on.
+        let has_reftable = Command::new("git")
+            .args(["init", "-q", "--bare", "--ref-format=reftable", "probe.git"])
+            .current_dir(&base)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .is_ok_and(|o| o.status.success());
         let next = AtomicUsize::new(0);
         let wrong = std::sync::Mutex::new(Vec::new());
         std::thread::scope(|scope| {
@@ -4401,6 +4461,9 @@ mod tests {
                         let Some((case, reason, steps)) = cases.get(i) else {
                             break;
                         };
+                        if !has_reftable && steps.iter().any(|step| step.contains("reftable")) {
+                            continue;
+                        }
                         // Not the name, because the temp folder's path can be long already.
                         let dir = base.join(i.to_string());
                         fs::create_dir_all(&dir).unwrap();
@@ -4489,6 +4552,37 @@ mod tests {
                     "",
                     &["clone -q -b host {r} k", "k: update-index --skip-worktree sub"],
                 ),
+                (
+                    "own-push-address",
+                    "",
+                    &[
+                        clone,
+                        "k: config remote.origin.pushurl https://example.com/r.git",
+                        "k: config url.{d}/.pushInsteadOf https://example.com/",
+                    ],
+                ),
+                (
+                    "renamed-single",
+                    "",
+                    &[
+                        "clone -q --single-branch -b lib {r} k",
+                        "k: remote rename origin work",
+                        "k: remote add origin {r}",
+                        "k: fetch -q origin",
+                    ],
+                ),
+                (
+                    "folder-replaced",
+                    "",
+                    &[
+                        "clone -q {r} old",
+                        "clone -q old k",
+                        "k: remote rename origin old",
+                        "k: remote add origin {r}",
+                        "k: fetch -q origin",
+                    ],
+                ),
+                ("partial", "", &["clone -q --filter=blob:none {r} k"]),
                 (
                     "no-push",
                     "",
@@ -4624,6 +4718,11 @@ mod tests {
                     &[clone, "k: config --add remote.origin.fetch "],
                 ),
                 (
+                    "no-url",
+                    "its address is unknown",
+                    &[clone, "k: config --unset remote.origin.url"],
+                ),
+                (
                     "no-address",
                     here,
                     &[clone, "k: remote set-url origin none"],
@@ -4638,6 +4737,47 @@ mod tests {
                         "k: remote set-url origin {r}",
                         "k: fetch -q",
                         "rm old",
+                    ],
+                ),
+                (
+                    "folder-single",
+                    here,
+                    &["clone -q {r} old", "old: checkout -q -b wip", "old: commit -q --allow-empty -m x", "old: checkout -q main", "clone -q --single-branch -b wip old k", "k: remote set-url origin {r}", "rm old"],
+                ),
+                (
+                    "folder-depth",
+                    here,
+                    &["clone -q {r} old", "old: checkout -q -b wip", "old: commit -q --allow-empty -m x", "old: checkout -q main", "clone -q --depth=1 -b wip file:///{d}/old k", "k: remote set-url origin {r}", "rm old"],
+                ),
+                (
+                    "folder-detached",
+                    here,
+                    &["clone -q {r} old", "old: checkout -q -b wip", "old: commit -q --allow-empty -m x", "old: checkout -q main", "old: checkout -q --detach", "clone -q old k", "k: remote set-url origin {r}", "k: fetch -q", "rm old"],
+                ),
+                (
+                    "folder-head-again",
+                    here,
+                    &["clone -q {r} old", "old: checkout -q -b wip", "old: commit -q --allow-empty -m x", "old: checkout -q main", "clone -q old k", "k: remote set-head origin -d", "k: remote set-url origin {r}", "k: fetch -q", "rm old"],
+                ),
+                (
+                    "folder-reftable",
+                    here,
+                    &["clone -q {r} old", "old: checkout -q -b wip", "old: commit -q --allow-empty -m x", "old: checkout -q main", "clone -q --ref-format=reftable old k", "k: remote set-url origin {r}", "k: fetch -q", "rm old"],
+                ),
+                (
+                    "second-push",
+                    here,
+                    &["clone -q {r} k", "k: config remote.origin.pushurl {r}", "k: config --add remote.origin.pushurl {d}/s.git"],
+                ),
+                (
+                    "fetched-ahead",
+                    "only fetched in the background",
+                    &[
+                        clone,
+                        "clone -q {r} o",
+                        "o: commit -q --allow-empty -m x",
+                        "o: push -q origin HEAD:refs/heads/ahead",
+                        "k: fetch -q --refmap= origin refs/heads/ahead:refs/prefetch/remotes/origin/ahead",
                     ],
                 ),
                 (
@@ -5129,6 +5269,51 @@ mod tests {
         fixture_git(&repo, &["replace", "HEAD^{tree}", &staged]);
         assert_eq!(fixture_git(&repo, &["status", "--porcelain"]), "");
         is_blocked(&repo, "1 modified");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_log_in_another_encoding_or_out_of_reach_hides_no_folder() {
+        let Some((base, _)) = pushed_outer_repo("log") else {
+            return;
+        };
+        let remote = network(&base.join("remote.git"));
+        run_steps(
+            &base,
+            &[
+                "clone -q remote.git old",
+                "old: checkout -q -b wip",
+                "old: commit -q --allow-empty -m x",
+                "clone -q --single-branch -b wip old k",
+            ],
+        );
+        fixture_git(&base, &["clone", "-q", &remote, "ok"]);
+        let (repo, ordinary) = (base.join("k"), base.join("ok"));
+        fixture_git(&repo, &["remote", "set-url", "origin", &remote]);
+        let log = |repo: &Path| repo.join(".git").join("logs").join("HEAD");
+        // A name with an umlaut, as some editors save it.
+        for path in [log(&repo), log(&ordinary)] {
+            let text = fs::read(&path).unwrap();
+            let at = text.windows(6).position(|w| w == b" Test ").unwrap();
+            fs::write(
+                &path,
+                [&text[..at], b" J\xfcrgen ", &text[at + 6..]].concat(),
+            )
+            .unwrap();
+        }
+        is_blocked(&repo, "only one on another machine counts");
+        is_clear(&ordinary);
+        // There is something, but not to be read.
+        for path in [
+            log(&repo),
+            log(&ordinary).with_file_name(r"refs\remotes\origin\HEAD"),
+        ] {
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+        }
+        is_blocked(&repo, "its address is unknown");
+        is_blocked(&ordinary, "its address is unknown");
 
         let _ = fs::remove_dir_all(&base);
     }
