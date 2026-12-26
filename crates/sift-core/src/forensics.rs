@@ -1983,6 +1983,7 @@ fn clone_source(storage: &Path, name: &str) -> Result<Option<String>, ()> {
     if name != "HEAD" {
         return Ok(None);
     }
+    // To show a signature, Git would start the program that the repository names.
     let args = ["log", "-g", "--no-show-signature", "--format=%gs", name];
     let args = [IN_STORAGE, &args].concat();
     match run_git_bounded(storage, &args, Duration::from_secs(3)) {
@@ -4752,7 +4753,7 @@ mod tests {
                 (
                     "folder-detached",
                     here,
-                    &["clone -q {r} old", "old: checkout -q -b wip", "old: commit -q --allow-empty -m x", "old: checkout -q main", "old: checkout -q --detach", "clone -q old k", "k: remote set-url origin {r}", "k: fetch -q", "rm old"],
+                    &["clone -q {r} old", "old: checkout -q -b wip", "old: commit -q --allow-empty -m x", "old: checkout -q main", "old: checkout -q --detach", "old: commit -q --allow-empty -m y", "clone -q old k", "k: checkout -q main", "k: remote set-url origin {r}", "k: fetch -q", "rm old"],
                 ),
                 (
                     "folder-head-again",
