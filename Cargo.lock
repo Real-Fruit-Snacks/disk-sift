@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "disk-sift"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "base64 0.23.1",
  "png",
@@ -3484,7 +3484,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sift-cli"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "clap",
  "serde",
@@ -3496,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "sift-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "criterion",
  "rayon",

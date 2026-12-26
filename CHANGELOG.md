@@ -2,6 +2,18 @@
 
 Disk Sift releases use `vX.Y.Z` tags.
 
+## 0.5.2
+
+- Check every Git repository inside a folder before removing it, even when another repository encloses it. Unpushed branches, stashes, worktrees, submodules, bare repositories and projects that no repository tracks are now protected too.
+- When the Git check blocks a folder, say why and which repository to look at.
+- Stop a hostile repository's settings from running a command while Disk Sift checks its folder.
+- Keep the window responsive while large folders and suggestions load.
+- Read NTFS drives with less work per file, and use several threads for the file table when Disk Sift runs as administrator.
+- Save each scan once. The latest scan and its entry in the history now share one file.
+- Open a staged plan as soon as an assistant asks for it, without checking for one every 1.5 seconds.
+- Update the JSON library past three security advisories.
+- Include the licences of the bundled crates in the ZIP. Downloads also carry a signed build attestation. Check one with `gh attestation verify <file> --repo Real-Fruit-Snacks/disk-sift`.
+
 ## 0.5.1
 
 - Keep tab controls, command examples and review buttons in place as their contents change.
