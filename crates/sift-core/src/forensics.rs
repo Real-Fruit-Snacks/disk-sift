@@ -1620,6 +1620,227 @@ pub fn git_removal_risk(path: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Resolves NTFS 8.3 short paths and intermediate directory junctions to their
+/// canonical final path so repo-root and `.git/index` path matching cannot be
+/// bypassed by short-name or junction aliases. On VDI / SMB redirectors that
+/// do not support VOLUME_NAME_DOS, falls back to verified non-symlink network
+/// inspection using the kernel-expanded NT path and fails closed on unexpanded
+/// 8.3 aliases.
+fn canonical_target(lex: &str) -> Result<PathBuf, String> {
+    match resolve_final_dos_path(lex, false) {
+        Some(canon) => Ok(PathBuf::from(normalize_target_path(&canon)?)),
+        None if is_network_path(lex) => {
+            let verified = verify_network_canonical_fallback(lex)?;
+            resolve_network_repo_target(lex, verified.nt_unc, verified.normalized)
+        }
+        None => Err(format!("could not resolve canonical path for {lex}")),
+    }
+}
+
+/// What Git says about the repositories that a removal touches.
+struct GitFindings {
+    available: bool,
+    /// The first thing Git could not do.
+    error: Option<String>,
+    /// Why Git cannot say where the first repository keeps its history.
+    primary_unreadable: Option<String>,
+    branch: Option<String>,
+    dirty_files: usize,
+    untracked_files: usize,
+    ahead_commits: usize,
+    /// What is checked out has commits that are not on a remote, and no upstream to compare with.
+    unpushed_no_upstream: bool,
+    /// Another branch, a stash or a worktree has some.
+    local_only_commits: bool,
+    /// The history of a removed submodule that may have some.
+    submodule_at_risk: Option<PathBuf>,
+    /// The repository to look at first.
+    first_at_risk: Option<PathBuf>,
+    /// Some repositories were left out or could not be read.
+    incomplete: bool,
+}
+
+impl GitFindings {
+    fn note_error(&mut self, (available, error): (bool, String)) {
+        self.available = available;
+        self.error.get_or_insert(error);
+    }
+
+    fn has_local_work(&self) -> bool {
+        self.dirty_files > 0
+            || self.untracked_files > 0
+            || self.ahead_commits > 0
+            || self.unpushed_no_upstream
+            || self.local_only_commits
+            || self.submodule_at_risk.is_some()
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        let (dirty, untracked, ahead) =
+            (self.dirty_files, self.untracked_files, self.ahead_commits);
+        let mut warnings = Vec::new();
+        if dirty > 0 || untracked > 0 || ahead > 0 {
+            warnings.push(format!(
+                "Git repository has {dirty} modified, {untracked} untracked, and {ahead} unpushed commits"
+            ));
+        }
+        if self.unpushed_no_upstream {
+            warnings.push(
+                "Git branch has local commits with no upstream tracking remote (may be unpushed)"
+                    .into(),
+            );
+        }
+        if self.local_only_commits && ahead == 0 && !self.unpushed_no_upstream {
+            warnings.push(
+                "Git repository has commits on another branch or in a stash that are not on a remote"
+                    .into(),
+            );
+        }
+        if let Some(store) = &self.submodule_at_risk {
+            warnings.push(format!(
+                "Git repository keeps the history of a submodule whose commits may not be on a remote: {}",
+                store.display()
+            ));
+        }
+        if let Some(err) = &self.error {
+            warnings.push(format!("Could not verify Git cleanliness: {err}"));
+        }
+        warnings
+    }
+}
+
+/// Asks Git about each of `repo_roots`, and about their submodules, which it adds to them.
+fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
+    let mut git = GitFindings {
+        available: true,
+        error: None,
+        primary_unreadable: None,
+        branch: None,
+        dirty_files: 0,
+        untracked_files: 0,
+        ahead_commits: 0,
+        unpushed_no_upstream: false,
+        local_only_commits: false,
+        submodule_at_risk: None,
+        first_at_risk: None,
+        incomplete: false,
+    };
+    add_submodules(repo_roots, &mut git);
+    let mut checked_storage: HashSet<PathBuf> = HashSet::new();
+    let mut taken_storage: Vec<(&PathBuf, PathBuf)> = Vec::new();
+    for root in &*repo_roots {
+        let storage = repo_storage(root, Duration::from_secs(3));
+        let fetched = storage
+            .as_ref()
+            .ok()
+            .and_then(|storage| fetched_commit(storage, Duration::from_secs(3)));
+        let fetched = fetched.as_deref();
+        match &storage {
+            Ok(storage) => {
+                checked_storage.extend(storage_key(storage));
+                if removal_takes_storage(target, storage) {
+                    taken_storage.push((root, storage.clone()));
+                    git.local_only_commits = git.local_only_commits
+                        || repo_has_local_only_commits(root, &[], fetched, Duration::from_secs(5));
+                }
+            }
+            Err((_, err)) if *root == repo_roots[0] => git.primary_unreadable = Some(err.clone()),
+            Err(_) => {}
+        }
+        match storage.and_then(|_| run_git_status_timeout(root, Duration::from_secs(5))) {
+            Ok(out) => {
+                let (branch, dirty, untracked, ahead, has_upstream) = parse_porcelain_v1(&out);
+                git.branch = git.branch.or(branch);
+                git.dirty_files += dirty;
+                git.untracked_files += untracked;
+                git.ahead_commits += ahead;
+                if !has_upstream && run_git_has_local_commits(root, fetched, Duration::from_secs(3))
+                {
+                    git.unpushed_no_upstream = true;
+                }
+            }
+            Err(err) => git.note_error(err),
+        }
+        if git.first_at_risk.is_none() && (git.has_local_work() || git.error.is_some()) {
+            git.first_at_risk = Some(root.clone());
+        }
+    }
+    check_removed_submodules(&taken_storage, checked_storage, &mut git);
+    git
+}
+
+/// Expands populated gitlink submodules in BFS order (bounded to 16 total repos
+/// and depth 3) so each submodule is vetted in its own worktree via
+/// `ensure_repo_config_safe` rather than letting parent `git status` recurse.
+fn add_submodules(repo_roots: &mut Vec<PathBuf>, git: &mut GitFindings) {
+    let mut seen_roots: HashSet<String> = repo_roots
+        .iter()
+        .map(|r| r.to_string_lossy().to_lowercase())
+        .collect();
+    let mut queue: Vec<(PathBuf, usize)> = repo_roots.iter().cloned().map(|r| (r, 0)).collect();
+    let mut idx = 0usize;
+    while idx < queue.len() {
+        let (cur_root, depth) = queue[idx].clone();
+        idx += 1;
+        match collect_gitlink_submodules(&cur_root, Duration::from_secs(3)) {
+            Ok((subs, overflow)) => {
+                git.incomplete |= overflow;
+                for sub in subs {
+                    let key = sub.to_string_lossy().to_lowercase();
+                    if !seen_roots.insert(key) {
+                        continue;
+                    }
+                    if repo_roots.len() >= 16 || depth + 1 >= 3 {
+                        git.incomplete = true;
+                        break;
+                    }
+                    repo_roots.push(sub.clone());
+                    queue.push((sub, depth + 1));
+                }
+            }
+            Err(err) => {
+                git.note_error(err);
+                git.first_at_risk.get_or_insert(cur_root);
+            }
+        }
+    }
+}
+
+/// The history of a submodule that is no longer checked out goes with its repository.
+/// `taken_storage` holds the repositories whose history the removal takes, `checked` the
+/// histories that were looked at already.
+fn check_removed_submodules(
+    taken_storage: &[(&PathBuf, PathBuf)],
+    mut checked: HashSet<PathBuf>,
+    git: &mut GitFindings,
+) {
+    let deadline = Instant::now() + Duration::from_secs(15) * PATIENCE;
+    for (root, storage) in taken_storage {
+        let (stores, incomplete) = submodule_stores(storage);
+        git.incomplete |= incomplete;
+        for store in stores {
+            if storage_key(&store).is_some_and(|key| !checked.insert(key)) {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                git.incomplete = true;
+                return;
+            }
+            let fetched = fetched_commit(&store, Duration::from_secs(3));
+            if repo_has_local_only_commits(
+                &store,
+                IN_SUBMODULE_STORE,
+                fetched.as_deref(),
+                Duration::from_secs(5),
+            ) {
+                git.first_at_risk.get_or_insert_with(|| (*root).clone());
+                git.submodule_at_risk = Some(store);
+                return;
+            }
+        }
+    }
+}
+
 /// Checks whether a local folder or file is inside (or contains) a Git repository
 /// with uncommitted/unpushed work, and whether it is a rebuildable build artifact.
 pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
@@ -1628,21 +1849,8 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         .map_err(|_| format!("path does not exist: {lex}"))?;
     let is_dir = meta.is_dir();
     let is_link = is_link_or_junction(&meta);
-    // Resolve NTFS 8.3 short paths and intermediate directory junctions to their
-    // canonical final path so repo-root and `.git/index` path matching cannot be
-    // bypassed by short-name or junction aliases. On VDI / SMB redirectors that
-    // do not support VOLUME_NAME_DOS, fall back to verified non-symlink network
-    // inspection using the kernel-expanded NT path and fail closed on unexpanded
-    // 8.3 aliases.
     let target = if !is_link {
-        match resolve_final_dos_path(&lex, false) {
-            Some(canon) => PathBuf::from(normalize_target_path(&canon)?),
-            None if is_network_path(&lex) => {
-                let verified = verify_network_canonical_fallback(&lex)?;
-                resolve_network_repo_target(&lex, verified.nt_unc, verified.normalized)?
-            }
-            None => return Err(format!("could not resolve canonical path for {lex}")),
-        }
+        canonical_target(&lex)?
     } else {
         PathBuf::from(&lex)
     };
@@ -1728,144 +1936,8 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     }
 
     let primary_root = repo_roots[0].clone();
-    // Expand populated gitlink submodules in BFS order (bounded to 16 total repos
-    // and depth 3) so each submodule is vetted in its own worktree via
-    // `ensure_repo_config_safe` rather than letting parent `git status` recurse.
-    let mut seen_roots: HashSet<String> = repo_roots
-        .iter()
-        .map(|r| r.to_string_lossy().to_lowercase())
-        .collect();
-    let mut queue: Vec<(PathBuf, usize)> = repo_roots.iter().cloned().map(|r| (r, 0)).collect();
-    let mut git_available = true;
-    let mut git_status_error: Option<String> = None;
-    let mut unreadable: Option<PathBuf> = None;
-    let mut idx = 0usize;
-    while idx < queue.len() {
-        let (cur_root, depth) = queue[idx].clone();
-        idx += 1;
-        match collect_gitlink_submodules(&cur_root, Duration::from_secs(3)) {
-            Ok((subs, overflow)) => {
-                if overflow {
-                    nested_truncated = true;
-                }
-                for sub in subs {
-                    let key = sub.to_string_lossy().to_lowercase();
-                    if !seen_roots.insert(key) {
-                        continue;
-                    }
-                    if repo_roots.len() >= 16 || depth + 1 >= 3 {
-                        nested_truncated = true;
-                        break;
-                    }
-                    repo_roots.push(sub.clone());
-                    queue.push((sub, depth + 1));
-                }
-            }
-            Err((avail, err)) => {
-                git_available = avail;
-                if git_status_error.is_none() {
-                    git_status_error = Some(err);
-                    unreadable = Some(cur_root.clone());
-                }
-            }
-        }
-    }
-
-    let mut branch: Option<String> = None;
-    let mut dirty_files = 0usize;
-    let mut untracked_files = 0usize;
-    let mut ahead_commits = 0usize;
-    let mut unpushed_no_upstream = false;
-    let mut local_only_commits = false;
-    let mut checked_storage: HashSet<PathBuf> = HashSet::new();
-    let mut taken_storage: Vec<(&PathBuf, PathBuf)> = Vec::new();
-    let mut primary_unreadable: Option<String> = None;
-    let mut first_at_risk: Option<&PathBuf> = unreadable.as_ref();
-
-    for root in &repo_roots {
-        let storage = repo_storage(root, Duration::from_secs(3));
-        let fetched = storage
-            .as_ref()
-            .ok()
-            .and_then(|storage| fetched_commit(storage, Duration::from_secs(3)));
-        let fetched = fetched.as_deref();
-        match &storage {
-            Ok(storage) => {
-                checked_storage.extend(storage_key(storage));
-                if removal_takes_storage(&target, storage) {
-                    taken_storage.push((root, storage.clone()));
-                    local_only_commits = local_only_commits
-                        || repo_has_local_only_commits(root, &[], fetched, Duration::from_secs(5));
-                }
-            }
-            Err((_, err)) if *root == primary_root => primary_unreadable = Some(err.clone()),
-            Err(_) => {}
-        }
-        match storage.and_then(|_| run_git_status_timeout(root, Duration::from_secs(5))) {
-            Ok(out) => {
-                let (b, d, u, a, has_upstream) = parse_porcelain_v1(&out);
-                if branch.is_none() {
-                    branch = b;
-                }
-                dirty_files += d;
-                untracked_files += u;
-                ahead_commits += a;
-                if !has_upstream && run_git_has_local_commits(root, fetched, Duration::from_secs(3))
-                {
-                    unpushed_no_upstream = true;
-                }
-            }
-            Err((avail, err)) => {
-                git_available = avail;
-                if git_status_error.is_none() {
-                    git_status_error = Some(err);
-                }
-            }
-        }
-        if first_at_risk.is_none()
-            && (dirty_files + untracked_files + ahead_commits > 0
-                || unpushed_no_upstream
-                || local_only_commits
-                || git_status_error.is_some())
-        {
-            first_at_risk = Some(root);
-        }
-    }
-
-    // The history of a submodule that is no longer checked out goes with its repository.
-    let mut submodule_at_risk: Option<PathBuf> = None;
-    let deadline = Instant::now() + Duration::from_secs(15) * PATIENCE;
-    'taken: for (root, storage) in &taken_storage {
-        let (stores, incomplete) = submodule_stores(storage);
-        nested_truncated |= incomplete;
-        for store in stores {
-            if storage_key(&store).is_some_and(|key| !checked_storage.insert(key)) {
-                continue;
-            }
-            if Instant::now() >= deadline {
-                nested_truncated = true;
-                break 'taken;
-            }
-            let fetched = fetched_commit(&store, Duration::from_secs(3));
-            if repo_has_local_only_commits(
-                &store,
-                IN_SUBMODULE_STORE,
-                fetched.as_deref(),
-                Duration::from_secs(5),
-            ) {
-                first_at_risk = first_at_risk.or(Some(root));
-                submodule_at_risk = Some(store);
-                break 'taken;
-            }
-        }
-    }
-
-    let has_uncommitted_or_unpushed = dirty_files > 0
-        || untracked_files > 0
-        || ahead_commits > 0
-        || unpushed_no_upstream
-        || local_only_commits
-        || submodule_at_risk.is_some();
+    let git = inspect_repos(&target, &mut repo_roots);
+    nested_truncated |= git.incomplete;
     let mut warnings = Vec::new();
     if nested_repos > 0 {
         warnings.push(format!(
@@ -1882,39 +1954,14 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
             "Nested Git repository scan reached safety bound; verify subfolders manually".into(),
         );
     }
-    if dirty_files > 0 || untracked_files > 0 || ahead_commits > 0 {
-        warnings.push(format!(
-            "Git repository has {dirty_files} modified, {untracked_files} untracked, and {ahead_commits} unpushed commits"
-        ));
-    }
-    if unpushed_no_upstream {
-        warnings.push(
-            "Git branch has local commits with no upstream tracking remote (may be unpushed)"
-                .into(),
-        );
-    }
-    if local_only_commits && ahead_commits == 0 && !unpushed_no_upstream {
-        warnings.push(
-            "Git repository has commits on another branch or in a stash that are not on a remote"
-                .into(),
-        );
-    }
-    if let Some(store) = submodule_at_risk {
-        warnings.push(format!(
-            "Git repository keeps the history of a submodule whose commits may not be on a remote: {}",
-            store.display()
-        ));
-    }
-    if let Some(ref err) = git_status_error {
-        warnings.push(format!("Could not verify Git cleanliness: {err}"));
-    }
+    warnings.extend(git.warnings());
 
     // If a matched build/artifact directory lives inside a Git repo, verify it has
     // zero Git-tracked files before treating it as safely rebuildable.
     let mut tracked_in_artifact = false;
     if is_rebuildable_artifact && target.starts_with(&primary_root) {
-        let tracked = match primary_unreadable {
-            Some(err) => Err(err),
+        let tracked = match &git.primary_unreadable {
+            Some(err) => Err(err.clone()),
             None => repo_tracks_target(&primary_root, &target),
         };
         match tracked {
@@ -1962,11 +2009,12 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     } else {
         !tracked_in_artifact
             && !untracked_project
-            && !has_uncommitted_or_unpushed
+            && !git.has_local_work()
             && !nested_truncated
-            && git_status_error.is_none()
+            && git.error.is_none()
     };
     // A folder can hold many repositories, or be blocked by the one around it.
+    let first_at_risk = git.first_at_risk.as_ref();
     if let Some(root) = first_at_risk.filter(|root| !safe_to_delete_target && **root != target) {
         warnings.push(format!("Check this repository first: {}", root.display()));
     }
@@ -1975,13 +2023,13 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         path: lex,
         is_git_repo: true,
         repo_root: Some(primary_root.to_string_lossy().into_owned()),
-        git_available,
-        git_status_error,
-        branch,
-        dirty_files,
-        untracked_files,
-        ahead_commits,
-        has_uncommitted_or_unpushed,
+        git_available: git.available,
+        has_uncommitted_or_unpushed: git.has_local_work(),
+        git_status_error: git.error,
+        branch: git.branch,
+        dirty_files: git.dirty_files,
+        untracked_files: git.untracked_files,
+        ahead_commits: git.ahead_commits,
         scan_truncated: nested_truncated,
         is_rebuildable_artifact,
         manifest_found,
