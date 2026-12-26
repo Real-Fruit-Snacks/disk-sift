@@ -1324,57 +1324,89 @@ fn is_lost_remote(target: &Path, base: &Path, remote: &Remote) -> bool {
     }
 }
 
-/// Enumerates populated gitlink (`160000`) submodule worktrees directly from the
-/// repository index via `git ls-files --stage -z` (pure index read; never runs
-/// submodule processes or filters).
-fn collect_gitlink_submodules(
-    repo_root: &Path,
-    timeout: Duration,
-) -> Result<(Vec<PathBuf>, bool), (bool, String)> {
-    let (out, truncated) = run_git_bounded(repo_root, &["ls-files", "--stage", "-z"], timeout)?;
-    let mut subs = Vec::new();
-    let mut overflow = truncated;
+/// What the index of a repository says about files that `git status` leaves out.
+#[derive(Default)]
+struct IndexFindings {
+    /// Checked out submodules.
+    submodules: Vec<PathBuf>,
+    /// A submodule's place that holds files, but no repository.
+    loose_submodule: Option<PathBuf>,
+    /// Files whose changes Git was told not to report.
+    unreported_files: usize,
+    incomplete: bool,
+}
+
+/// Reads the repository's index via `git ls-files --stage -v -z` (never runs submodule
+/// processes or filters) for its gitlink (`160000`) submodules and for the files marked
+/// `assume-unchanged` or `skip-worktree`.
+fn read_index(repo_root: &Path, timeout: Duration) -> Result<IndexFindings, (bool, String)> {
+    let args = ["ls-files", "--stage", "-v", "-z"];
+    let (out, truncated) = run_git_bounded(repo_root, &args, timeout)?;
+    let mut index = IndexFindings {
+        incomplete: truncated,
+        ..Default::default()
+    };
     for entry in out.split('\0') {
-        if !entry.starts_with("160000 ") {
-            continue;
-        }
-        let Some((_, rel)) = entry.split_once('\t') else {
+        // `<mark> <mode> <object> <stage>`, a tab and the path.
+        let Some((info, rel)) = entry.split_once('\t') else {
             continue;
         };
-        if rel.is_empty() {
+        let submodule = info.get(2..).is_some_and(|i| i.starts_with("160000 "));
+        // `S` is `skip-worktree`, and a small letter `assume-unchanged`.
+        let unreported = info.starts_with(|mark: char| mark == 'S' || mark.is_ascii_lowercase());
+        if rel.is_empty() || !(submodule || unreported) {
             continue;
         }
-        let candidate = repo_root.join(rel.replace('/', "\\"));
-        let Ok(meta) = fs::symlink_metadata(&candidate) else {
-            continue;
+        let path = repo_root.join(rel.replace('/', "\\"));
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            // A sparse checkout leaves most of its files out.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                index.incomplete = true;
+                continue;
+            }
         };
-        if is_link_or_junction(&meta) {
-            overflow = true;
-            continue;
-        }
-        if meta.is_dir() && candidate.join(".git").exists() {
-            subs.push(candidate);
-            if subs.len() >= 16 {
-                overflow = true;
+        if !submodule {
+            index.unreported_files += 1;
+        } else if is_link_or_junction(&meta) {
+            index.incomplete = true;
+        } else if meta.is_dir() && !is_missing(&path.join(".git")) {
+            index.submodules.push(path);
+            if index.submodules.len() >= 16 {
+                index.incomplete = true;
                 break;
             }
+        } else if !meta.is_dir() || !is_empty_dir(&path) {
+            index.loose_submodule.get_or_insert(path);
         }
     }
-    Ok((subs, overflow))
+    Ok(index)
+}
+
+/// True when there is certainly nothing at `path`.
+fn is_missing(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// True when the folder can be read and has nothing in it.
+fn is_empty_dir(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 /// Runs `git status`. Only for a repository that `ensure_repo_config_safe` has passed.
 fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String, (bool, String)> {
-    // Always pass `--ignore-submodules=all` so parent `git status` never spawns
-    // unvetted child `git` processes inside submodule worktrees; populated
-    // submodules are enumerated and vetted individually via `collect_gitlink_submodules`.
+    // Always pass `--ignore-submodules=dirty` so parent `git status` never spawns
+    // unvetted child `git` processes inside submodule worktrees. It still says when
+    // another commit is checked out there. Populated submodules are enumerated via
+    // `read_index` and vetted individually.
     let (out, _) = run_git_bounded(
         repo_root,
         &[
             "status",
             "--porcelain=v1",
             "-b",
-            "--ignore-submodules=all",
+            "--ignore-submodules=dirty",
             // The repository's `status.showUntrackedFiles` could leave them out.
             "--untracked-files=normal",
         ],
@@ -1749,6 +1781,10 @@ struct GitFindings {
     submodule_at_risk: Option<PathBuf>,
     /// A place in a repository's storage where histories can be that could not be read.
     unreadable_storage: Option<PathBuf>,
+    /// A submodule's place that holds files, but no repository.
+    loose_submodule: Option<PathBuf>,
+    /// Files whose changes Git was told not to report.
+    unreported_files: usize,
     /// The repository to look at first.
     first_at_risk: Option<PathBuf>,
     /// Some repositories were left out or could not be read.
@@ -1768,6 +1804,8 @@ impl GitFindings {
             || self.unpushed_no_upstream
             || self.local_only_commits
             || self.submodule_at_risk.is_some()
+            || self.loose_submodule.is_some()
+            || self.unreported_files > 0
     }
 
     fn warnings(&self) -> Vec<String> {
@@ -1806,6 +1844,18 @@ impl GitFindings {
             warnings.push(format!(
                 "Could not read the history of a submodule or worktree, because it is damaged or a link: {}",
                 path.display()
+            ));
+        }
+        if let Some(path) = &self.loose_submodule {
+            warnings.push(format!(
+                "A submodule that is not checked out has files in its place, which Git does not track: {}",
+                path.display()
+            ));
+        }
+        if self.unreported_files > 0 {
+            warnings.push(format!(
+                "Git was told not to report changes to some files (assume-unchanged or skip-worktree): {}",
+                self.unreported_files
             ));
         }
         if let Some(err) = &self.error {
@@ -1891,9 +1941,10 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
     git
 }
 
-/// Expands populated gitlink submodules in BFS order (bounded to 16 total repos
-/// and depth 3) so each submodule is vetted in its own worktree via
-/// `ensure_repo_config_safe` rather than letting parent `git status` recurse.
+/// Expands populated gitlink submodules in BFS order (bounded to 16
+/// total repos and depth 3) so each submodule is vetted in its own worktree via
+/// `ensure_repo_config_safe` rather than letting parent `git status` recurse. Also notes what
+/// the index says about work that `git status` leaves out.
 fn add_submodules(repo_roots: &mut Vec<PathBuf>, git: &mut GitFindings) {
     let mut seen_roots: HashSet<String> = repo_roots
         .iter()
@@ -1904,10 +1955,15 @@ fn add_submodules(repo_roots: &mut Vec<PathBuf>, git: &mut GitFindings) {
     while idx < queue.len() {
         let (cur_root, depth) = queue[idx].clone();
         idx += 1;
-        match collect_gitlink_submodules(&cur_root, Duration::from_secs(3)) {
-            Ok((subs, overflow)) => {
-                git.incomplete |= overflow;
-                for sub in subs {
+        match read_index(&cur_root, Duration::from_secs(3)) {
+            Ok(index) => {
+                git.incomplete |= index.incomplete;
+                if index.unreported_files > 0 || index.loose_submodule.is_some() {
+                    git.first_at_risk.get_or_insert(cur_root);
+                }
+                git.unreported_files += index.unreported_files;
+                git.loose_submodule = git.loose_submodule.take().or(index.loose_submodule);
+                for sub in index.submodules {
                     let key = sub.to_string_lossy().to_lowercase();
                     if !seen_roots.insert(key) {
                         continue;
@@ -3750,6 +3806,89 @@ mod tests {
         ] {
             assert_eq!(clone_source(&log, head), None, "{log:?}");
         }
+    }
+
+    #[test]
+    fn files_in_the_place_of_a_submodule_are_not_safe() {
+        let Some((base, _)) = pushed_outer_repo("loose-sub") else {
+            return;
+        };
+        let library = pushed_clone(&base, &base.join("lib"), "lib");
+        let host = pushed_clone(&base, &base.join("host"), "host");
+        let library = library.to_str().unwrap();
+        fixture_git(&host, &["submodule", "--quiet", "add", library, "sub"]);
+        fixture_git(&host, &["commit", "-q", "-m", "submodule"]);
+        fixture_git(&host, &["push", "-q"]);
+        let remote = base.join("remote.git");
+        let clone = [
+            "clone",
+            "-q",
+            "--branch=host",
+            remote.to_str().unwrap(),
+            "k",
+        ];
+        fixture_git(&base, &clone);
+        let repo = base.join("k");
+        let sub = repo.join("sub");
+        is_clear(&repo);
+        fs::write(sub.join("notes.txt"), "mine").unwrap();
+        assert_eq!(fixture_git(&repo, &["status", "--porcelain"]), "");
+        for path in [&repo, &sub] {
+            is_blocked(path, &format!("does not track: {}", sub.display()));
+        }
+        fs::remove_dir_all(&sub).unwrap();
+        fs::write(&sub, "mine").unwrap();
+        is_blocked(&repo, "does not track");
+
+        // The `.git` file that pointed at the history is gone.
+        is_clear(&host);
+        fs::remove_file(host.join("sub").join(".git")).unwrap();
+        is_blocked(&host, "does not track");
+
+        // Another commit is checked out in a submodule, and that is not committed.
+        fixture_git(
+            &host,
+            &["submodule", "--quiet", "update", "--init", "--force"],
+        );
+        is_clear(&host);
+        commit(Path::new(library), "next");
+        fixture_git(&host.join("sub"), &["fetch", "-q"]);
+        fixture_git(&host.join("sub"), &["checkout", "-q", "origin/lib"]);
+        let rep = repo_safety(&host);
+        assert_eq!(rep.dirty_files, 1, "{:?}", rep.warnings);
+        assert!(!rep.safe_to_delete_target);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn changes_git_was_told_not_to_report_are_not_safe() {
+        let Some((base, _)) = pushed_outer_repo("unreported") else {
+            return;
+        };
+        let repo = pushed_clone(&base, &base.join("k"), "k");
+        fs::write(repo.join("other.txt"), "one\n").unwrap();
+        fixture_git(&repo, &["add", "."]);
+        fixture_git(&repo, &["commit", "-q", "-m", "other"]);
+        fixture_git(&repo, &["push", "-q"]);
+        for mark in ["assume-unchanged", "skip-worktree"] {
+            let set = format!("--{mark}");
+            fixture_git(&repo, &["update-index", &set, "tracked.txt"]);
+            fs::write(repo.join("tracked.txt"), "changed\n").unwrap();
+            assert_eq!(fixture_git(&repo, &["status", "--porcelain"]), "");
+            is_blocked(&repo, "told not to report");
+            let unset = format!("--no-{mark}");
+            fixture_git(&repo, &["update-index", &unset, "tracked.txt"]);
+            fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+            is_clear(&repo);
+        }
+        // A sparse checkout marks the files it leaves out.
+        let sparse = ["sparse-checkout", "set", "--no-cone", "/tracked.txt"];
+        fixture_git(&repo, &sparse);
+        assert!(!repo.join("other.txt").exists());
+        is_clear(&repo);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
