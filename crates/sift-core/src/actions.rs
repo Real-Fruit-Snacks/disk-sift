@@ -1705,268 +1705,225 @@ pub fn reveal(path: &str) -> Outcome {
     }
 }
 
+fn refused(message: String) -> Outcome {
+    Outcome {
+        message,
+        ..Default::default()
+    }
+}
+
+fn is_cloud_only(attributes: u32) -> bool {
+    attributes & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0
+}
+
 /// Applies non-destructive Windows NTFS LZX transparent compression (`compact.exe /exe:lzx`)
 /// to a local non-protected file or folder on a fixed NTFS volume.
 pub fn compress_lzx(path: &str) -> Outcome {
     if let Some(why) = protected_reason(path) {
-        return Outcome {
-            message: format!("refused to compress {path}: {why}"),
-            ..Default::default()
-        };
+        return refused(format!("refused to compress {path}: {why}"));
     }
     let lex = match normalize_lexical(path) {
         Ok(v) => v,
-        Err(why) => {
-            return Outcome {
-                message: format!("refused to compress {path}: {why}"),
-                ..Default::default()
-            }
-        }
+        Err(why) => return refused(format!("refused to compress {path}: {why}")),
     };
     let drive_prefix = format!("{}\\", &lex[..2]);
     let is_ntfs_fixed = crate::drives::fixed_drives().iter().any(|d| {
         d.root.eq_ignore_ascii_case(&drive_prefix) && d.filesystem.eq_ignore_ascii_case("NTFS")
     });
     if !is_ntfs_fixed {
-        return Outcome {
-            message: format!("refused to compress {lex}: target is not on a fixed NTFS volume"),
-            ..Default::default()
-        };
+        return refused(format!(
+            "refused to compress {lex}: target is not on a fixed NTFS volume"
+        ));
     }
     let ext = format!(r"\\?\{lex}");
     let p = Path::new(&ext);
     let Ok(meta) = std::fs::symlink_metadata(p) else {
-        return Outcome {
-            message: format!("{lex} no longer exists"),
-            ..Default::default()
-        };
+        return refused(format!("{lex} no longer exists"));
     };
     if is_link_or_junction(&meta) {
-        return Outcome {
-            message: format!("refused to compress {lex}: target is a link or junction"),
-            ..Default::default()
-        };
+        return refused(format!(
+            "refused to compress {lex}: target is a link or junction"
+        ));
     }
-    let attrs = meta.file_attributes();
-    if attrs & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0 {
-        return Outcome {
-            message: format!("refused to compress {lex}: target is an online-only cloud file"),
-            ..Default::default()
-        };
+    if is_cloud_only(meta.file_attributes()) {
+        return refused(format!(
+            "refused to compress {lex}: target is an online-only cloud file"
+        ));
     }
 
     let before = tree_size(p);
-    let sysroot = env_or("SystemRoot", &env_or("windir", r"C:\Windows"));
-    let compact = format!(r"{sysroot}\System32\compact.exe");
     if meta.is_dir() {
-        // Refuse /s recursion if any nested symlink/junction or cloud placeholder exists
-        // so compact.exe can never cross a reparse point or hydrate OneDrive files.
-        let mut safe_dirs = Vec::new();
-        let mut has_reparse_or_cloud = false;
-        let mut stack = vec![std::path::PathBuf::from(&ext)];
-        let mut scanned = 0usize;
-        const MAX_SCAN: usize = 100_000;
-        while let Some(dir) = stack.pop() {
-            safe_dirs.push(dir.clone());
-            let Ok(rd) = std::fs::read_dir(&dir) else {
+        return compress_folder(&lex, p, before);
+    }
+    let Some(parent) = Path::new(&lex).parent() else {
+        return refused(format!("could not determine parent folder of {lex}"));
+    };
+    let Some(name) = Path::new(&lex).file_name() else {
+        return refused(format!("could not determine file name of {lex}"));
+    };
+    if name.to_string_lossy().starts_with('/') {
+        return refused(format!("refused invalid file name for compression: {lex}"));
+    }
+    let res = compact(parent, &["/c", "/q", "/exe:lzx"])
+        .arg(name)
+        .output();
+    finalize_compact_outcome(&lex, p, before, res)
+}
+
+/// Windows' own compact.exe, run in `dir`.
+fn compact(dir: &Path, options: &[&str]) -> std::process::Command {
+    let sysroot = env_or("SystemRoot", &env_or("windir", r"C:\Windows"));
+    let mut command = std::process::Command::new(format!(r"{sysroot}\System32\compact.exe"));
+    command
+        .current_dir(dir)
+        .args(options)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// Compresses the folder `lex`, whose extended path is `p` and which holds `before` bytes.
+fn compress_folder(lex: &str, p: &Path, before: u64) -> Outcome {
+    // Refuse /s recursion if any nested symlink/junction or cloud placeholder exists
+    // so compact.exe can never cross a reparse point or hydrate OneDrive files.
+    let Some((safe_dirs, has_reparse_or_cloud)) = folders_to_compress(p) else {
+        return refused(format!(
+            "refused to compress {lex}: directory exceeded safe reparse-check limit"
+        ));
+    };
+    if !has_reparse_or_cloud {
+        // Try fast recursive `/s` without `/i` first. If every file succeeds,
+        // return immediately; if any file is locked or inaccessible, fall
+        // through to the per-directory/per-file loop so unlocked siblings are
+        // still compressed and locked files are accurately counted as skipped.
+        let res = compact(Path::new(lex), &["/c", "/s", "/q", "/exe:lzx"]).output();
+        if res.as_ref().is_ok_and(|o| o.status.success()) {
+            return finalize_compact_outcome(lex, p, before, res);
+        }
+    }
+    let mut skipped = 0u64;
+    let mut succeeded = 0u64;
+    for dir in &safe_dirs {
+        let (ok, failed) = compress_files_in(dir);
+        succeeded += ok;
+        skipped += failed;
+    }
+    if skipped > 0 && succeeded == 0 {
+        return Outcome {
+            ok: false,
+            freed: 0,
+            skipped,
+            message: format!("could not compress any files in {lex} ({skipped} skipped)"),
+        };
+    }
+    let saved = before.saturating_sub(tree_size(p));
+    let skip_note = if skipped > 0 {
+        format!(" (skipped {skipped} locked or inaccessible files)")
+    } else if has_reparse_or_cloud {
+        " (skipped links/cloud placeholders)".into()
+    } else {
+        String::new()
+    };
+    Outcome {
+        ok: true,
+        freed: saved,
+        skipped,
+        message: if saved > 0 {
+            format!("compressed {lex} with NTFS LZX{skip_note}")
+        } else {
+            format!("compressed {lex} with NTFS LZX (already compact or incompressible){skip_note}")
+        },
+    }
+}
+
+/// `root` and the folders below it, without following links, and whether there is a link, an
+/// online-only file or something unreadable among them. `None` when there is too much to look at.
+fn folders_to_compress(root: &Path) -> Option<(Vec<std::path::PathBuf>, bool)> {
+    const MAX_SCAN: usize = 100_000;
+    let mut safe_dirs = Vec::new();
+    let mut has_reparse_or_cloud = false;
+    let mut stack = vec![root.to_path_buf()];
+    let mut scanned = 0usize;
+    while let Some(dir) = stack.pop() {
+        safe_dirs.push(dir.clone());
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            has_reparse_or_cloud = true;
+            continue;
+        };
+        for entry in rd {
+            let Ok(entry) = entry else {
                 has_reparse_or_cloud = true;
                 continue;
             };
-            for entry in rd {
-                let Ok(entry) = entry else {
-                    has_reparse_or_cloud = true;
-                    continue;
-                };
-                scanned += 1;
-                if scanned > MAX_SCAN {
-                    has_reparse_or_cloud = true;
-                    break;
-                }
-                let ep = entry.path();
-                let Ok(em) = std::fs::symlink_metadata(&ep) else {
-                    has_reparse_or_cloud = true;
-                    continue;
-                };
-                let ea = em.file_attributes();
-                if is_link_or_junction(&em)
-                    || ea & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0
-                {
-                    has_reparse_or_cloud = true;
-                    continue;
-                }
-                if em.is_dir() {
-                    stack.push(ep);
-                }
-            }
+            scanned += 1;
             if scanned > MAX_SCAN {
-                break;
+                return None;
             }
-        }
-        if !has_reparse_or_cloud {
-            // Try fast recursive `/s` without `/i` first. If every file succeeds,
-            // return immediately; if any file is locked or inaccessible, fall
-            // through to the per-directory/per-file loop so unlocked siblings are
-            // still compressed and locked files are accurately counted as skipped.
-            let res = std::process::Command::new(&compact)
-                .current_dir(&lex)
-                .args(["/c", "/s", "/q", "/exe:lzx"])
-                .stdin(std::process::Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
-            if res.as_ref().is_ok_and(|o| o.status.success()) {
-                return finalize_compact_outcome(&lex, p, before, res);
-            }
-        }
-        if scanned > MAX_SCAN {
-            return Outcome {
-                message: format!(
-                    "refused to compress {lex}: directory exceeded safe reparse-check limit"
-                ),
-                ..Default::default()
-            };
-        }
-        let mut skipped = 0u64;
-        let mut attempted = 0u64;
-        let mut succeeded = 0u64;
-        let compress_batch = |dir: &Path, batch: &[std::ffi::OsString]| -> (u64, u64) {
-            // Omit `/i` so `compact.exe` returns a non-zero exit code on locked or
-            // inaccessible files, allowing accurate per-file fallback and failure reporting.
-            let ok = std::process::Command::new(&compact)
-                .current_dir(dir)
-                .args(["/c", "/q", "/exe:lzx"])
-                .args(batch)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .is_ok_and(|s| s.success());
-            if ok {
-                return (batch.len() as u64, 0);
-            }
-            let mut ok_count = 0u64;
-            let mut fail_count = 0u64;
-            for item in batch {
-                let single_ok = std::process::Command::new(&compact)
-                    .current_dir(dir)
-                    .args(["/c", "/q", "/exe:lzx"])
-                    .arg(item)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .status()
-                    .is_ok_and(|s| s.success());
-                if single_ok {
-                    ok_count += 1;
-                } else {
-                    fail_count += 1;
-                }
-            }
-            (ok_count, fail_count)
-        };
-        for dir in &safe_dirs {
-            let Ok(rd) = std::fs::read_dir(dir) else {
-                skipped += 1;
+            let ep = entry.path();
+            let Ok(em) = std::fs::symlink_metadata(&ep) else {
+                has_reparse_or_cloud = true;
                 continue;
             };
-            let plain_dir = dir
-                .to_str()
-                .and_then(|s| s.strip_prefix(r"\\?\"))
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| dir.clone());
-            let mut batch: Vec<std::ffi::OsString> = Vec::new();
-            for entry in rd.flatten() {
-                let ep = entry.path();
-                let Ok(em) = std::fs::symlink_metadata(&ep) else {
-                    skipped += 1;
-                    continue;
-                };
-                let ea = em.file_attributes();
-                if em.is_dir()
-                    || is_link_or_junction(&em)
-                    || ea & (ATTR_OFFLINE | ATTR_RECALL_ON_DATA_ACCESS | ATTR_RECALL_ON_OPEN) != 0
-                {
-                    continue;
-                }
-                let fname = entry.file_name();
-                if fname.to_string_lossy().starts_with('/') {
-                    skipped += 1;
-                    continue;
-                }
-                batch.push(fname);
-                if batch.len() >= 32 {
-                    attempted += batch.len() as u64;
-                    let (ok_c, fail_c) = compress_batch(&plain_dir, &batch);
-                    succeeded += ok_c;
-                    skipped += fail_c;
-                    batch.clear();
-                }
+            if is_link_or_junction(&em) || is_cloud_only(em.file_attributes()) {
+                has_reparse_or_cloud = true;
+                continue;
             }
-            if !batch.is_empty() {
-                attempted += batch.len() as u64;
-                let (ok_c, fail_c) = compress_batch(&plain_dir, &batch);
-                succeeded += ok_c;
-                skipped += fail_c;
+            if em.is_dir() {
+                stack.push(ep);
             }
         }
-        if (attempted > 0 || skipped > 0) && succeeded == 0 {
-            return Outcome {
-                ok: false,
-                freed: 0,
-                skipped,
-                message: format!("could not compress any files in {lex} ({skipped} skipped)"),
-            };
-        }
-        let after = tree_size(p);
-        let saved = before.saturating_sub(after);
-        let skip_note = if skipped > 0 {
-            format!(" (skipped {skipped} locked or inaccessible files)")
-        } else if has_reparse_or_cloud {
-            " (skipped links/cloud placeholders)".into()
-        } else {
-            String::new()
-        };
-        return Outcome {
-            ok: true,
-            freed: saved,
-            skipped,
-            message: if saved > 0 {
-                format!("compressed {lex} with NTFS LZX{skip_note}")
-            } else {
-                format!(
-                    "compressed {lex} with NTFS LZX (already compact or incompressible){skip_note}"
-                )
-            },
-        };
     }
+    Some((safe_dirs, has_reparse_or_cloud))
+}
 
-    let Some(parent) = Path::new(&lex).parent() else {
-        return Outcome {
-            message: format!("could not determine parent folder of {lex}"),
-            ..Default::default()
-        };
+/// Compresses the files directly in `dir`. Gives how many were done and how many skipped.
+fn compress_files_in(dir: &Path) -> (u64, u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 1);
     };
-    let Some(name) = Path::new(&lex).file_name() else {
-        return Outcome {
-            message: format!("could not determine file name of {lex}"),
-            ..Default::default()
+    let plain_dir = dir
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dir.to_path_buf());
+    let mut skipped = 0u64;
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(em) = std::fs::symlink_metadata(entry.path()) else {
+            skipped += 1;
+            continue;
         };
-    };
-    if name.to_string_lossy().starts_with('/') {
-        return Outcome {
-            message: format!("refused invalid file name for compression: {lex}"),
-            ..Default::default()
-        };
+        if em.is_dir() || is_link_or_junction(&em) || is_cloud_only(em.file_attributes()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('/') {
+            skipped += 1;
+            continue;
+        }
+        names.push(name);
     }
-    let res = std::process::Command::new(&compact)
-        .current_dir(parent)
-        .args(["/c", "/q", "/exe:lzx"])
-        .arg(name)
-        .stdin(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    finalize_compact_outcome(&lex, p, before, res)
+    let run = |files: &[std::ffi::OsString]| {
+        // Omit `/i` so `compact.exe` returns a non-zero exit code on locked or
+        // inaccessible files, allowing accurate per-file fallback and failure reporting.
+        compact(&plain_dir, &["/c", "/q", "/exe:lzx"])
+            .args(files)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let mut succeeded = 0u64;
+    for batch in names.chunks(32) {
+        let done = if run(batch) {
+            batch.len()
+        } else {
+            batch.chunks(1).filter(|file| run(file)).count()
+        };
+        succeeded += done as u64;
+        skipped += (batch.len() - done) as u64;
+    }
+    (succeeded, skipped)
 }
 
 fn finalize_compact_outcome(
@@ -2498,6 +2455,56 @@ mod tests {
         let out = delete_permanent_at_lex(base.join("missing").to_str().unwrap());
         assert!(!out.ok && out.message.contains("no longer exists"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compressing_a_folder_leaves_out_links_and_files_in_use() {
+        let base = fixture("lzx-mixed");
+        let text = "disk-sift compressible test payload line\n".repeat(8192);
+        let outside = base.join("outside");
+        let folder = base.join("folder");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let files = [
+            outside.join("a.txt"),
+            folder.join("a.txt"),
+            folder.join("sub").join("b.txt"),
+            folder.join("sub").join("locked.txt"),
+        ];
+        for file in &files {
+            std::fs::write(file, &text).unwrap();
+        }
+        let sizes = || files.each_ref().map(|file| tree_size(file));
+        let full = sizes();
+        junction(&folder.join("link"), &outside);
+        let guard = lock(&files[3]);
+        let out = compress_lzx(folder.to_str().unwrap());
+        drop(guard);
+        let now = sizes();
+        assert!(out.ok && out.skipped == 1, "{out:?}");
+        assert!(out.message.contains("skipped 1 locked"), "{out:?}");
+        assert_eq!((now[0], now[3]), (full[0], full[3]));
+        assert!(now[1] < full[1] && now[2] < full[2], "{now:?} {full:?}");
+        assert_eq!(out.freed, full[1] + full[2] - now[1] - now[2]);
+
+        // With only the link in the way everything else is done.
+        let out = compress_lzx(folder.to_str().unwrap());
+        assert!(out.ok && out.skipped == 0, "{out:?}");
+        assert!(out.message.contains("skipped links"), "{out:?}");
+        assert_eq!(sizes()[0], full[0]);
+        assert!(sizes()[3] < full[3]);
+        for path in [folder.join("link"), base.join("missing")] {
+            assert!(!compress_lzx(path.to_str().unwrap()).ok);
+        }
+        assert_eq!(sizes()[0], full[0]);
+        // One file, with a name that looks like an option of compact.exe.
+        let file = outside.join("-u.txt");
+        std::fs::write(&file, &text).unwrap();
+        let out = compress_lzx(file.to_str().unwrap());
+        assert!(out.ok && out.freed > 0, "{out:?}");
+
+        std::fs::remove_dir(folder.join("link")).unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 
