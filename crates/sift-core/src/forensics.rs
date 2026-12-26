@@ -1336,22 +1336,95 @@ fn repo_storage(root: &Path, timeout: Duration) -> Result<PathBuf, (bool, String
     }
 }
 
+/// One spelling for each existing folder, whatever way its path is written.
+fn storage_key(path: &Path) -> Option<PathBuf> {
+    let path = fs::canonicalize(path).ok()?;
+    Some(PathBuf::from(path.to_string_lossy().to_lowercase()))
+}
+
 /// True when removing `target` also removes the history kept in `storage`, or
 /// when that cannot be ruled out.
 fn removal_takes_storage(target: &Path, storage: &Path) -> bool {
-    let key =
-        |p: &Path| fs::canonicalize(p).map(|p| PathBuf::from(p.to_string_lossy().to_lowercase()));
-    match (key(target), key(storage)) {
-        (Ok(target), Ok(storage)) => storage.starts_with(&target) || target.starts_with(&storage),
+    match (storage_key(target), storage_key(storage)) {
+        (Some(target), Some(storage)) => {
+            storage.starts_with(&target) || target.starts_with(&storage)
+        }
         _ => true,
     }
+}
+
+/// Makes Git read the submodule history it runs in. The settings kept there can name a
+/// checkout that is gone, and Git would stop at that.
+const IN_SUBMODULE_STORE: &[&str] = &["--git-dir=.", "--work-tree=."];
+
+/// Finds the history of the submodules that the repository in `storage` has or had. Git keeps
+/// it in `modules/<name>` after a submodule is removed, and the name can contain slashes. A
+/// submodule can have its own, and so can a linked worktree. The flag is true when something
+/// there could not be read.
+fn submodule_stores(storage: &Path) -> (Vec<PathBuf>, bool) {
+    const MAX_STORES: usize = 64;
+    let mut stores = Vec::new();
+    let mut incomplete = false;
+    let mut stack = vec![storage.join("modules")];
+    match fs::read_dir(storage.join("worktrees")) {
+        Ok(worktrees) => {
+            for worktree in worktrees {
+                match worktree {
+                    Ok(worktree) => stack.push(worktree.path().join("modules")),
+                    Err(_) => incomplete = true,
+                }
+            }
+        }
+        Err(e) => incomplete |= e.kind() != std::io::ErrorKind::NotFound,
+    }
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                incomplete |= e.kind() != std::io::ErrorKind::NotFound;
+                continue;
+            }
+        };
+        let (mut head, mut objects, mut files) = (false, false, false);
+        let mut folders = Vec::new();
+        for entry in entries {
+            let Some((name, meta)) = entry
+                .ok()
+                .and_then(|e| e.metadata().ok().map(|m| (e.file_name(), m)))
+            else {
+                incomplete = true;
+                continue;
+            };
+            head |= name.eq_ignore_ascii_case("HEAD");
+            objects |= name.eq_ignore_ascii_case("objects");
+            if meta.is_dir() && !is_link_or_junction(&meta) {
+                folders.push(dir.join(name));
+            } else {
+                files = true;
+            }
+        }
+        if head && objects {
+            if stores.len() >= MAX_STORES {
+                return (stores, true);
+            }
+            stack.push(dir.join("modules"));
+            stores.push(dir);
+        } else if files {
+            // Only folders lead to a history, so this is a damaged one.
+            incomplete = true;
+        } else {
+            stack.extend(folders);
+        }
+    }
+    (stores, incomplete)
 }
 
 /// True when a branch, stash or worktree holds commits that no remote-tracking
 /// branch has. Tags are left out, because fetched release tags often point at
 /// commits outside every branch. So is what `git maintenance` fetched ahead of time.
-fn repo_has_local_only_commits(repo_root: &Path, timeout: Duration) -> bool {
-    let args = [
+fn repo_has_local_only_commits(dir: &Path, git_options: &[&str], timeout: Duration) -> bool {
+    let mut args = git_options.to_vec();
+    args.extend([
         "rev-list",
         "--max-count=1",
         "--exclude=refs/tags/*",
@@ -1359,8 +1432,8 @@ fn repo_has_local_only_commits(repo_root: &Path, timeout: Duration) -> bool {
         "--all",
         "--not",
         "--remotes",
-    ];
-    match run_git_bounded(repo_root, &args, timeout) {
+    ]);
+    match run_git_bounded(dir, &args, timeout) {
         Ok((out, _)) => !out.trim().is_empty(),
         Err(_) => true,
     }
@@ -1650,6 +1723,8 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let mut ahead_commits = 0usize;
     let mut unpushed_no_upstream = false;
     let mut local_only_commits = false;
+    let mut checked_storage: HashSet<PathBuf> = HashSet::new();
+    let mut taken_storage: Vec<(&PathBuf, PathBuf)> = Vec::new();
     let mut primary_unreadable: Option<String> = None;
     let mut first_at_risk: Option<&PathBuf> = unreadable.as_ref();
 
@@ -1657,9 +1732,12 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         let storage = repo_storage(root, Duration::from_secs(3));
         match &storage {
             Ok(storage) => {
-                local_only_commits = local_only_commits
-                    || (removal_takes_storage(&target, storage)
-                        && repo_has_local_only_commits(root, Duration::from_secs(5)));
+                checked_storage.extend(storage_key(storage));
+                if removal_takes_storage(&target, storage) {
+                    taken_storage.push((root, storage.clone()));
+                    local_only_commits = local_only_commits
+                        || repo_has_local_only_commits(root, &[], Duration::from_secs(5));
+                }
             }
             Err((_, err)) if *root == primary_root => primary_unreadable = Some(err.clone()),
             Err(_) => {}
@@ -1694,11 +1772,34 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         }
     }
 
+    // The history of a submodule that is no longer checked out goes with its repository.
+    let mut submodule_at_risk: Option<PathBuf> = None;
+    let deadline = Instant::now() + Duration::from_secs(15) * PATIENCE;
+    'taken: for (root, storage) in &taken_storage {
+        let (stores, incomplete) = submodule_stores(storage);
+        nested_truncated |= incomplete;
+        for store in stores {
+            if storage_key(&store).is_some_and(|key| !checked_storage.insert(key)) {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                nested_truncated = true;
+                break 'taken;
+            }
+            if repo_has_local_only_commits(&store, IN_SUBMODULE_STORE, Duration::from_secs(5)) {
+                first_at_risk = first_at_risk.or(Some(root));
+                submodule_at_risk = Some(store);
+                break 'taken;
+            }
+        }
+    }
+
     let has_uncommitted_or_unpushed = dirty_files > 0
         || untracked_files > 0
         || ahead_commits > 0
         || unpushed_no_upstream
-        || local_only_commits;
+        || local_only_commits
+        || submodule_at_risk.is_some();
     let mut warnings = Vec::new();
     if nested_repos > 0 {
         warnings.push(format!(
@@ -1731,6 +1832,12 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
             "Git repository has commits on another branch or in a stash that are not on a remote"
                 .into(),
         );
+    }
+    if let Some(store) = submodule_at_risk {
+        warnings.push(format!(
+            "Git repository keeps the history of a submodule whose commits may not be on a remote: {}",
+            store.display()
+        ));
     }
     if let Some(ref err) = git_status_error {
         warnings.push(format!("Could not verify Git cleanliness: {err}"));
@@ -3207,6 +3314,97 @@ mod tests {
         for path in [&source, &outer.join("build")] {
             assert!(!repo_safety(path).safe_to_delete_target);
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_history_of_a_removed_submodule_is_checked() {
+        let Some((base, _)) = pushed_outer_repo("removed-submodule") else {
+            return;
+        };
+        let library = pushed_clone(&base, &base.join("library"), "library");
+        let host = pushed_clone(&base, &base.join("host"), "host");
+        let names = |rep: &RepoSafety, store: &Path| {
+            let end = format!("may not be on a remote: {}", store.display());
+            rep.warnings.iter().any(|w| w.ends_with(&end))
+        };
+        // Adds a submodule, runs `work` in it and removes it again. Its history stays.
+        let add_and_remove = |name: &str, work: &dyn Fn(&Path)| {
+            let library = library.to_str().unwrap();
+            fixture_git(&host, &["submodule", "--quiet", "add", library, name]);
+            fixture_git(&host, &["commit", "-q", "-m", "add"]);
+            work(&host.join(name));
+            fixture_git(&host, &["rm", "-q", "-f", name]);
+            fixture_git(&host, &["commit", "-q", "-m", "remove"]);
+            fixture_git(&host, &["push", "-q"]);
+            assert!(!host.join(name).exists());
+            let store = name
+                .split('/')
+                .fold(host.join(".git").join("modules"), |p, n| p.join(n));
+            assert!(store.join("HEAD").is_file());
+            store
+        };
+
+        // Everything in the first one is on its remote. Its settings still name the folder
+        // that is gone, which stops Git when it runs there.
+        let pushed = add_and_remove("libs/pushed", &|_| {});
+        let config = fs::read_to_string(pushed.join("config")).unwrap();
+        assert!(config.contains("worktree = ../../../../libs/pushed"));
+        let rep = repo_safety(&host);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+
+        let local = add_and_remove("libs/local", &|sub| {
+            fixture_git(sub, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        });
+        for path in [&host, &host.join(".git"), &local] {
+            let rep = repo_safety(path);
+            assert!(!rep.safe_to_delete_target, "{}", path.display());
+        }
+        let rep = repo_safety(&host);
+        assert!(
+            rep.has_uncommitted_or_unpushed && names(&rep, &local),
+            "{:?}",
+            rep.warnings
+        );
+        assert_eq!(
+            (rep.dirty_files, rep.untracked_files, rep.ahead_commits),
+            (0, 0, 0)
+        );
+        // A folder beside `.git` leaves the history alone.
+        fs::create_dir_all(host.join("folder")).unwrap();
+        let rep = repo_safety(&host.join("folder"));
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+
+        // The same for a submodule of a submodule, and for one of a linked worktree.
+        let modules = host.join(".git").join("modules");
+        for moved in [
+            pushed.join("modules").join("inner"),
+            host.join(".git").join(r"worktrees\gone\modules\inner"),
+        ] {
+            fs::create_dir_all(moved.parent().unwrap()).unwrap();
+            fs::rename(&local, &moved).unwrap();
+            let rep = repo_safety(&host);
+            assert!(
+                !rep.safe_to_delete_target && names(&rep, &moved),
+                "{:?}",
+                rep.warnings
+            );
+            fs::rename(&moved, &local).unwrap();
+            fs::remove_dir(moved.parent().unwrap()).unwrap();
+        }
+        fs::remove_dir_all(host.join(".git").join("worktrees")).unwrap();
+
+        // A history Git cannot read is not cleared, and neither is a damaged one.
+        fs::remove_dir_all(&local).unwrap();
+        assert!(repo_safety(&host).safe_to_delete_target);
+        fs::write(pushed.join("config"), "[damaged").unwrap();
+        assert!(!repo_safety(&host).safe_to_delete_target);
+        fs::remove_file(pushed.join("HEAD")).unwrap();
+        let rep = repo_safety(&host);
+        assert!(rep.scan_truncated && !rep.safe_to_delete_target);
+        fs::remove_dir_all(&modules).unwrap();
+        assert!(repo_safety(&host).safe_to_delete_target);
 
         let _ = fs::remove_dir_all(&base);
     }
