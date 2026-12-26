@@ -37,6 +37,7 @@ use crate::tree::Tree;
 
 const MAX_PLAN_ITEMS: usize = 200;
 const MAX_SAVED_PLANS: usize = 50;
+const NO_RECYCLE_BIN: &str = "Permanent delete: network and removable drives have no Windows Recycle Bin and cannot be undone locally.";
 static PLAN_SEQ: AtomicU64 = AtomicU64::new(0);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -272,6 +273,350 @@ fn estimate_path_bytes(lex: &str, tree: Option<&Tree>) -> u64 {
     measure_path_allocated(Path::new(&extended_path(lex)))
 }
 
+/// What every item of a plan is checked against.
+struct Checks<'a> {
+    tree: Option<&'a Tree>,
+    apps: &'a [App],
+    policy: &'a Policy,
+    env: &'a Env,
+    bin_bytes: u64,
+    /// The folders that suggestions clear right now, with their risk.
+    allowed_clear: HashMap<String, Risk>,
+    /// The targets that suggestions call safe to recycle right now.
+    safe_recycle: HashSet<String>,
+}
+
+impl<'a> Checks<'a> {
+    fn new(tree: Option<&'a Tree>, apps: &'a [App], policy: &'a Policy, env: &'a Env) -> Self {
+        let (bin_bytes, _) = recycle_bin_size();
+        let mut allowed_clear: HashMap<String, Risk> = HashMap::new();
+        let mut safe_recycle: HashSet<String> = HashSet::new();
+        for s in rules::suggest(tree, apps, bin_bytes, env) {
+            match &s.action {
+                Action::ClearContents { path } => {
+                    if let Ok(norm) = normalize_target_path(path) {
+                        allowed_clear.insert(lower_path(&norm), s.risk);
+                    }
+                }
+                Action::Recycle { path } if s.risk == Risk::Safe => {
+                    if let Ok(norm) = normalize_target_path(path) {
+                        safe_recycle.insert(lower_path(&norm));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self {
+            tree,
+            apps,
+            policy,
+            env,
+            bin_bytes,
+            allowed_clear,
+            safe_recycle,
+        }
+    }
+
+    /// The risk of clearing the folder, or `None` when it is not a verified cache or
+    /// temporary folder.
+    fn clear_risk(&self, lex: &str) -> Option<Risk> {
+        self.allowed_clear
+            .get(&lower_path(lex))
+            .copied()
+            .or_else(|| rules::is_verified_clear_contents_path(lex, self.env))
+            .map(|risk| match risk {
+                Risk::Safe => Risk::Safe,
+                _ => Risk::Review,
+            })
+    }
+}
+
+/// Why a proposed item is not in the plan.
+enum Refusal {
+    /// The same action on the same target is already in it, or was already refused.
+    Repeated,
+    Blocked {
+        target: String,
+        reason: String,
+    },
+}
+
+fn blocked(target: impl Into<String>, reason: impl Into<String>) -> Refusal {
+    Refusal::Blocked {
+        target: target.into(),
+        reason: reason.into(),
+    }
+}
+
+/// The parts of a [`PlanItem`] that only the checks decide.
+struct Vetted {
+    risk: Risk,
+    action: PlanAction,
+    estimated_bytes: u64,
+    warnings: Vec<String>,
+}
+
+/// The names of up to three programs that use the file or folder.
+fn in_use_by(lex: &str) -> Option<String> {
+    let locks = forensics::find_locking_processes(lex);
+    let names: Vec<&str> = locks.iter().take(3).map(|p| p.app_name.as_str()).collect();
+    (!names.is_empty()).then(|| names.join(", "))
+}
+
+/// Checks the items of one plan, one after the other.
+struct Stager<'a> {
+    checks: Checks<'a>,
+    ntfs_drives: HashSet<String>,
+    seen: HashSet<String>,
+    targets: Vec<String>,
+}
+
+impl Stager<'_> {
+    fn vet(&mut self, action: &PlanAction) -> Result<Vetted, Refusal> {
+        match action {
+            PlanAction::EmptyRecycleBin => self.vet_empty_bin(),
+            PlanAction::ClearContents { path } => self.vet_clear(path),
+            PlanAction::Recycle { path } | PlanAction::DeletePermanent { path } => {
+                self.vet_remove(path)
+            }
+            PlanAction::CompressLzx { path } => self.vet_compress(path),
+            PlanAction::Uninstall { app_id, app_name } => self.vet_uninstall(app_id, app_name),
+        }
+    }
+
+    /// The checks that every action on a path starts with. Gives the normalized path.
+    fn vet_target(
+        &mut self,
+        kind: &str,
+        path: &str,
+        normalized: Result<String, String>,
+        enforce_age: bool,
+    ) -> Result<String, Refusal> {
+        let lex = normalized.map_err(|why| blocked(path, why))?;
+        if !self.seen.insert(format!("{kind}:{}", lower_path(&lex))) {
+            return Err(Refusal::Repeated);
+        }
+        if let Some(other) = find_overlapping_target(&lex, &self.targets) {
+            let why = format!("overlaps with earlier staged target in this plan ({other})");
+            return Err(blocked(lex, why));
+        }
+        if let Some(why) = protected_reason(&lex) {
+            return Err(blocked(lex, format!("blocked by OS guard: {why}")));
+        }
+        let policy = self.checks.policy;
+        if let Some(why) = policy.policy_reason(&lex, self.checks.tree, enforce_age) {
+            return Err(blocked(lex, format!("blocked by user policy: {why}")));
+        }
+        Ok(lex)
+    }
+
+    fn vet_empty_bin(&mut self) -> Result<Vetted, Refusal> {
+        if let Some(ref err) = self.checks.policy.load_error {
+            return Err(blocked(
+                "Recycle Bin",
+                format!("blocked by user policy (fail-closed): {err}"),
+            ));
+        }
+        if !self.seen.insert("empty_recycle_bin".into()) {
+            return Err(Refusal::Repeated);
+        }
+        Ok(Vetted {
+            risk: Risk::Safe,
+            action: PlanAction::EmptyRecycleBin,
+            estimated_bytes: self.checks.bin_bytes,
+            warnings: Vec::new(),
+        })
+    }
+
+    fn vet_clear(&mut self, path: &str) -> Result<Vetted, Refusal> {
+        let lex = self.vet_target("clear", path, normalize_target_path(path), true)?;
+        let Some(risk) = self.checks.clear_risk(&lex) else {
+            return Err(blocked(
+                lex,
+                "ClearContents is restricted to verified cache/temp suggestions; use recycle instead",
+            ));
+        };
+        let Ok(meta) = fs::symlink_metadata(extended_path(&lex)) else {
+            return Err(blocked(lex, "target cache folder does not exist on disk"));
+        };
+        let (is_link, is_cloud) = is_link_or_cloud(&meta);
+        if !meta.is_dir() || is_link || is_cloud {
+            return Err(blocked(
+                lex,
+                "ClearContents target must be a real local directory (not a file, link, or cloud placeholder)",
+            ));
+        }
+        let warnings = in_use_by(&lex)
+            .map(|names| format!("Files in use by {names} (locked files will be skipped)"))
+            .into_iter()
+            .collect();
+        let estimated_bytes = estimate_path_bytes(&lex, self.checks.tree);
+        self.targets.push(lex.clone());
+        Ok(Vetted {
+            risk,
+            action: PlanAction::ClearContents { path: lex },
+            estimated_bytes,
+            warnings,
+        })
+    }
+
+    fn vet_remove(&mut self, path: &str) -> Result<Vetted, Refusal> {
+        let lex = self.vet_target("remove", path, normalize_target_path(path), true)?;
+        let Ok(meta) = fs::symlink_metadata(extended_path(&lex)) else {
+            return Err(blocked(lex, "target path does not exist on disk"));
+        };
+        let (is_link, is_cloud) = is_link_or_cloud(&meta);
+        let hard_links = if !meta.is_dir() && !is_link && !is_cloud {
+            forensics::file_hard_link_count(&lex)
+        } else {
+            1
+        };
+        let mut warnings = Vec::new();
+        let has_bin = supports_recycle_bin(&lex);
+        if !has_bin {
+            warnings.push(NO_RECYCLE_BIN.into());
+        }
+        if is_cloud {
+            warnings.push("Online-only cloud placeholder: freeing 0 bytes on disk".into());
+        }
+        if is_link {
+            warnings.push("Symbolic link or junction: only the link itself is removed".into());
+        }
+        if hard_links > 1 {
+            warnings.push(format!(
+                "NTFS hard link ({hard_links} links): removing this link frees 0 bytes until all links are deleted"
+            ));
+        }
+        if meta.is_dir() && !is_link {
+            if let Some(risk) = forensics::git_removal_risk(&lex) {
+                if self.checks.policy.protect_dirty_git_repos {
+                    let why = format!(
+                        "blocked by user policy (dirty/unverified Git repo: {})",
+                        risk.join("; ")
+                    );
+                    return Err(blocked(lex, why));
+                }
+                warnings.extend(risk);
+            }
+        }
+        if !is_link && !is_cloud {
+            warnings.extend(in_use_by(&lex).map(|names| format!("Currently in use by: {names}")));
+        }
+        let estimated_bytes = if is_link || is_cloud || hard_links > 1 {
+            0
+        } else {
+            estimate_path_bytes(&lex, self.checks.tree)
+        };
+        // Fixed local drives always use Recycle Bin (even if caller asked for
+        // delete_permanent); network/removable drives always use DeletePermanent
+        // and are clamped to Review risk.
+        let risk = if has_bin && self.checks.safe_recycle.contains(&lower_path(&lex)) {
+            Risk::Safe
+        } else {
+            Risk::Review
+        };
+        self.targets.push(lex.clone());
+        Ok(Vetted {
+            risk,
+            action: if has_bin {
+                PlanAction::Recycle { path: lex }
+            } else {
+                PlanAction::DeletePermanent { path: lex }
+            },
+            estimated_bytes,
+            warnings,
+        })
+    }
+
+    fn vet_compress(&mut self, path: &str) -> Result<Vetted, Refusal> {
+        let lex = self.vet_target("compress", path, normalize_local_path(path), false)?;
+        let drive_root = format!("{}\\", &lex[..2]).to_ascii_lowercase();
+        if !self.ntfs_drives.contains(&drive_root) {
+            return Err(blocked(lex, "target is not on a fixed NTFS volume"));
+        }
+        let Ok(meta) = fs::symlink_metadata(format!(r"\\?\{lex}")) else {
+            return Err(blocked(lex, "target path does not exist on disk"));
+        };
+        let (is_link, is_cloud) = is_link_or_cloud(&meta);
+        if is_link || is_cloud {
+            return Err(blocked(
+                lex,
+                "cannot compress symbolic links, junctions, or online-only cloud files",
+            ));
+        }
+        let warnings = in_use_by(&lex)
+            .map(|names| {
+                format!("Files in use by {names} (open files will be skipped by compact.exe)")
+            })
+            .into_iter()
+            .collect();
+        let estimated_bytes = crate::optimize::estimate_compact_savings(&lex)
+            .map(|r| r.estimated_savings_bytes)
+            .unwrap_or(0);
+        self.targets.push(lex.clone());
+        Ok(Vetted {
+            risk: Risk::Safe,
+            action: PlanAction::CompressLzx { path: lex },
+            estimated_bytes,
+            warnings,
+        })
+    }
+
+    fn vet_uninstall(&mut self, app_id: &str, app_name: &str) -> Result<Vetted, Refusal> {
+        let apps = self.checks.apps;
+        let by_id = apps.iter().find(|a| !app_id.is_empty() && a.id == app_id);
+        let wanted = app_name.trim().to_lowercase();
+        let by_name = || {
+            apps.iter()
+                .find(|a| !wanted.is_empty() && a.name.to_lowercase() == wanted)
+        };
+        let Some(app) = by_id.or_else(by_name) else {
+            return Err(blocked(
+                if app_name.is_empty() {
+                    app_id
+                } else {
+                    app_name
+                },
+                "installed app not found; call list_apps to verify app_id",
+            ));
+        };
+        if let Some(why) = self
+            .checks
+            .policy
+            .check_app_uninstall(app, self.checks.tree)
+        {
+            return Err(blocked(
+                app.name.clone(),
+                format!("blocked by user policy: {why}"),
+            ));
+        }
+        if !self.seen.insert(format!("uninstall:{}", app.id)) {
+            return Err(Refusal::Repeated);
+        }
+        Ok(Vetted {
+            risk: Risk::Review,
+            action: PlanAction::Uninstall {
+                app_id: app.id.clone(),
+                app_name: app.name.clone(),
+            },
+            estimated_bytes: app.size,
+            warnings: vec![
+                "Launches the app's own uninstaller (may prompt for confirmation/UAC)".into(),
+            ],
+        })
+    }
+}
+
+/// The text without surrounding spaces, cut to `max_chars`, or `default` when nothing is left.
+fn text_or(text: &str, max_chars: usize, default: impl FnOnce() -> String) -> String {
+    let text = truncate_chars(text, max_chars);
+    if text.is_empty() {
+        default()
+    } else {
+        text
+    }
+}
+
 /// Validates and stages a new pending [`CleanupPlan`] in `dir`.
 ///
 /// Guarantees:
@@ -304,413 +649,47 @@ pub fn stage_plan_in(
         return Err(format!("plan exceeds maximum of {MAX_PLAN_ITEMS} items"));
     }
 
-    let (bin_bytes, _) = recycle_bin_size();
-    let active_suggestions = rules::suggest(tree, apps, bin_bytes, env);
-    let mut allowed_clear: HashMap<String, Risk> = HashMap::new();
-    let mut safe_recycle: HashSet<String> = HashSet::new();
-    for s in &active_suggestions {
-        match &s.action {
-            Action::ClearContents { path } => {
-                if let Ok(norm) = normalize_target_path(path) {
-                    allowed_clear.insert(lower_path(&norm), s.risk);
-                }
-            }
-            Action::Recycle { path } if s.risk == Risk::Safe => {
-                if let Ok(norm) = normalize_target_path(path) {
-                    safe_recycle.insert(lower_path(&norm));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let ntfs_drives: HashSet<String> = crate::drives::fixed_drives()
-        .into_iter()
-        .filter(|d| d.filesystem.eq_ignore_ascii_case("NTFS"))
-        .map(|d| d.root.to_ascii_lowercase())
-        .collect();
-
+    let mut stager = Stager {
+        checks: Checks::new(tree, apps, policy, env),
+        ntfs_drives: crate::drives::fixed_drives()
+            .into_iter()
+            .filter(|d| d.filesystem.eq_ignore_ascii_case("NTFS"))
+            .map(|d| d.root.to_ascii_lowercase())
+            .collect(),
+        seen: HashSet::new(),
+        targets: Vec::new(),
+    };
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut staged_targets: Vec<String> = Vec::new();
-
     for raw in proposed {
-        let item_title = truncate_chars(&raw.title, 140);
-        let item_title = if item_title.is_empty() {
-            raw.action.target_display()
-        } else {
-            item_title
-        };
-        let item_cat = {
-            let c = truncate_chars(&raw.category, 64);
-            if c.is_empty() {
-                "Cleanup".into()
-            } else {
-                c
-            }
-        };
-        let item_reason = truncate_chars(&raw.reason, 400);
-        let item_reason = if item_reason.is_empty() {
-            "Proposed in staged cleanup plan".into()
-        } else {
-            item_reason
-        };
-
-        let mut push_reject = |target: String, reason: String| {
-            rejected.push(RejectedPlanItem {
-                title: item_title.clone(),
+        let title = text_or(&raw.title, 140, || raw.action.target_display());
+        let category = text_or(&raw.category, 64, || "Cleanup".into());
+        match stager.vet(&raw.action) {
+            Ok(vetted) => accepted.push(PlanItem {
+                item_id: format!("item-{}", accepted.len() + 1),
+                title,
+                category: match raw.action {
+                    PlanAction::Uninstall { .. } => "Installed apps".into(),
+                    PlanAction::CompressLzx { .. } if category == "Cleanup" => {
+                        "NTFS LZX compression".into()
+                    }
+                    _ => category,
+                },
+                reason: text_or(&raw.reason, 400, || {
+                    "Proposed in staged cleanup plan".into()
+                }),
+                risk: vetted.risk,
+                action: vetted.action,
+                estimated_bytes: vetted.estimated_bytes,
+                warnings: vetted.warnings,
+            }),
+            Err(Refusal::Blocked { target, reason }) => rejected.push(RejectedPlanItem {
+                title,
                 action_kind: raw.action.kind_name().to_string(),
                 target,
                 reason,
-            });
-        };
-
-        match raw.action {
-            PlanAction::EmptyRecycleBin => {
-                if let Some(ref err) = policy.load_error {
-                    push_reject(
-                        "Recycle Bin".into(),
-                        format!("blocked by user policy (fail-closed): {err}"),
-                    );
-                    continue;
-                }
-                if !seen_keys.insert("empty_recycle_bin".into()) {
-                    continue;
-                }
-                let id = format!("item-{}", accepted.len() + 1);
-                accepted.push(PlanItem {
-                    item_id: id,
-                    title: item_title,
-                    category: item_cat,
-                    reason: item_reason,
-                    risk: Risk::Safe,
-                    action: PlanAction::EmptyRecycleBin,
-                    estimated_bytes: bin_bytes,
-                    warnings: Vec::new(),
-                });
-            }
-            PlanAction::ClearContents { ref path } => {
-                let lex = match normalize_target_path(path) {
-                    Ok(v) => v,
-                    Err(why) => {
-                        push_reject(path.clone(), why);
-                        continue;
-                    }
-                };
-                let key = lower_path(&lex);
-                if !seen_keys.insert(format!("clear:{key}")) {
-                    continue;
-                }
-                if let Some(other) = find_overlapping_target(&lex, &staged_targets) {
-                    push_reject(
-                        lex,
-                        format!("overlaps with earlier staged target in this plan ({other})"),
-                    );
-                    continue;
-                }
-                if let Some(why) = protected_reason(&lex) {
-                    push_reject(lex, format!("blocked by OS guard: {why}"));
-                    continue;
-                }
-                if let Some(why) = policy.policy_reason(&lex, tree, true) {
-                    push_reject(lex, format!("blocked by user policy: {why}"));
-                    continue;
-                }
-                let Some(rule_risk) = allowed_clear
-                    .get(&key)
-                    .copied()
-                    .or_else(|| rules::is_verified_clear_contents_path(&lex, env))
-                else {
-                    push_reject(
-                        lex,
-                        "ClearContents is restricted to verified cache/temp suggestions; use recycle instead"
-                            .into(),
-                    );
-                    continue;
-                };
-                let ext = extended_path(&lex);
-                let Ok(meta) = fs::symlink_metadata(&ext) else {
-                    push_reject(lex, "target cache folder does not exist on disk".into());
-                    continue;
-                };
-                let (is_link, is_cloud) = is_link_or_cloud(&meta);
-                if !meta.is_dir() || is_link || is_cloud {
-                    push_reject(
-                        lex,
-                        "ClearContents target must be a real local directory (not a file, link, or cloud placeholder)"
-                            .into(),
-                    );
-                    continue;
-                }
-                let mut warnings = Vec::new();
-                let locks = forensics::find_locking_processes(&lex);
-                if !locks.is_empty() {
-                    let names: Vec<&str> =
-                        locks.iter().take(3).map(|p| p.app_name.as_str()).collect();
-                    warnings.push(format!(
-                        "Files in use by {} (locked files will be skipped)",
-                        names.join(", ")
-                    ));
-                }
-                let bytes = estimate_path_bytes(&lex, tree);
-                staged_targets.push(lex.clone());
-                let id = format!("item-{}", accepted.len() + 1);
-                accepted.push(PlanItem {
-                    item_id: id,
-                    title: item_title,
-                    category: item_cat,
-                    reason: item_reason,
-                    risk: if rule_risk == Risk::Safe {
-                        Risk::Safe
-                    } else {
-                        Risk::Review
-                    },
-                    action: PlanAction::ClearContents { path: lex },
-                    estimated_bytes: bytes,
-                    warnings,
-                });
-            }
-            PlanAction::Recycle { ref path } | PlanAction::DeletePermanent { ref path } => {
-                let lex = match normalize_target_path(path) {
-                    Ok(v) => v,
-                    Err(why) => {
-                        push_reject(path.clone(), why);
-                        continue;
-                    }
-                };
-                let key = lower_path(&lex);
-                if !seen_keys.insert(format!("remove:{key}")) {
-                    continue;
-                }
-                if let Some(other) = find_overlapping_target(&lex, &staged_targets) {
-                    push_reject(
-                        lex,
-                        format!("overlaps with earlier staged target in this plan ({other})"),
-                    );
-                    continue;
-                }
-                if let Some(why) = protected_reason(&lex) {
-                    push_reject(lex, format!("blocked by OS guard: {why}"));
-                    continue;
-                }
-                if let Some(why) = policy.policy_reason(&lex, tree, true) {
-                    push_reject(lex, format!("blocked by user policy: {why}"));
-                    continue;
-                }
-                let ext = extended_path(&lex);
-                let Ok(meta) = fs::symlink_metadata(&ext) else {
-                    push_reject(lex, "target path does not exist on disk".into());
-                    continue;
-                };
-                let (is_link, is_cloud) = is_link_or_cloud(&meta);
-                let hard_links = if !meta.is_dir() && !is_link && !is_cloud {
-                    forensics::file_hard_link_count(&lex)
-                } else {
-                    1
-                };
-                let mut warnings = Vec::new();
-                let has_bin = supports_recycle_bin(&lex);
-                if !has_bin {
-                    warnings.push(
-                        "Permanent delete: network and removable drives have no Windows Recycle Bin and cannot be undone locally."
-                            .into(),
-                    );
-                }
-                if is_cloud {
-                    warnings.push("Online-only cloud placeholder: freeing 0 bytes on disk".into());
-                }
-                if is_link {
-                    warnings
-                        .push("Symbolic link or junction: only the link itself is removed".into());
-                }
-                if hard_links > 1 {
-                    warnings.push(format!(
-                        "NTFS hard link ({hard_links} links): removing this link frees 0 bytes until all links are deleted"
-                    ));
-                }
-                if meta.is_dir() && !is_link {
-                    if let Some(risk) = forensics::git_removal_risk(&lex) {
-                        if policy.protect_dirty_git_repos {
-                            push_reject(
-                                lex,
-                                format!(
-                                    "blocked by user policy (dirty/unverified Git repo: {})",
-                                    risk.join("; ")
-                                ),
-                            );
-                            continue;
-                        }
-                        warnings.extend(risk);
-                    }
-                }
-                if !is_link && !is_cloud {
-                    let locks = forensics::find_locking_processes(&lex);
-                    if !locks.is_empty() {
-                        let names: Vec<&str> =
-                            locks.iter().take(3).map(|p| p.app_name.as_str()).collect();
-                        warnings.push(format!("Currently in use by: {}", names.join(", ")));
-                    }
-                }
-                let bytes = if is_link || is_cloud || hard_links > 1 {
-                    0
-                } else {
-                    estimate_path_bytes(&lex, tree)
-                };
-                // Fixed local drives always use Recycle Bin (even if caller asked for
-                // delete_permanent); network/removable drives always use DeletePermanent
-                // and are clamped to Review risk.
-                let (risk, action) = if has_bin {
-                    let r = if safe_recycle.contains(&key) {
-                        Risk::Safe
-                    } else {
-                        Risk::Review
-                    };
-                    (r, PlanAction::Recycle { path: lex.clone() })
-                } else {
-                    (
-                        Risk::Review,
-                        PlanAction::DeletePermanent { path: lex.clone() },
-                    )
-                };
-                staged_targets.push(lex);
-                let id = format!("item-{}", accepted.len() + 1);
-                accepted.push(PlanItem {
-                    item_id: id,
-                    title: item_title,
-                    category: item_cat,
-                    reason: item_reason,
-                    risk,
-                    action,
-                    estimated_bytes: bytes,
-                    warnings,
-                });
-            }
-            PlanAction::CompressLzx { ref path } => {
-                let lex = match normalize_local_path(path) {
-                    Ok(v) => v,
-                    Err(why) => {
-                        push_reject(path.clone(), why);
-                        continue;
-                    }
-                };
-                let key = lower_path(&lex);
-                if !seen_keys.insert(format!("compress:{key}")) {
-                    continue;
-                }
-                if let Some(other) = find_overlapping_target(&lex, &staged_targets) {
-                    push_reject(
-                        lex,
-                        format!("overlaps with earlier staged target in this plan ({other})"),
-                    );
-                    continue;
-                }
-                if let Some(why) = protected_reason(&lex) {
-                    push_reject(lex, format!("blocked by OS guard: {why}"));
-                    continue;
-                }
-                if let Some(why) = policy.policy_reason(&lex, tree, false) {
-                    push_reject(lex, format!("blocked by user policy: {why}"));
-                    continue;
-                }
-                let drive_root = format!("{}\\", &lex[..2]).to_ascii_lowercase();
-                if !ntfs_drives.contains(&drive_root) {
-                    push_reject(lex, "target is not on a fixed NTFS volume".into());
-                    continue;
-                }
-                let ext = format!(r"\\?\{lex}");
-                let Ok(meta) = fs::symlink_metadata(&ext) else {
-                    push_reject(lex, "target path does not exist on disk".into());
-                    continue;
-                };
-                let (is_link, is_cloud) = is_link_or_cloud(&meta);
-                if is_link || is_cloud {
-                    push_reject(
-                        lex,
-                        "cannot compress symbolic links, junctions, or online-only cloud files"
-                            .into(),
-                    );
-                    continue;
-                }
-                let mut warnings = Vec::new();
-                let locks = forensics::find_locking_processes(&lex);
-                if !locks.is_empty() {
-                    let names: Vec<&str> =
-                        locks.iter().take(3).map(|p| p.app_name.as_str()).collect();
-                    warnings.push(format!(
-                        "Files in use by {} (open files will be skipped by compact.exe)",
-                        names.join(", ")
-                    ));
-                }
-                let est = crate::optimize::estimate_compact_savings(&lex)
-                    .map(|r| r.estimated_savings_bytes)
-                    .unwrap_or(0);
-                staged_targets.push(lex.clone());
-                let id = format!("item-{}", accepted.len() + 1);
-                accepted.push(PlanItem {
-                    item_id: id,
-                    title: item_title,
-                    category: if item_cat == "Cleanup" {
-                        "NTFS LZX compression".into()
-                    } else {
-                        item_cat
-                    },
-                    reason: item_reason,
-                    risk: Risk::Safe,
-                    action: PlanAction::CompressLzx { path: lex },
-                    estimated_bytes: est,
-                    warnings,
-                });
-            }
-            PlanAction::Uninstall {
-                ref app_id,
-                ref app_name,
-            } => {
-                let matched = apps
-                    .iter()
-                    .find(|a| !app_id.is_empty() && a.id == *app_id)
-                    .or_else(|| {
-                        let q = app_name.trim().to_lowercase();
-                        (!q.is_empty())
-                            .then(|| apps.iter().find(|a| a.name.to_lowercase() == q))
-                            .flatten()
-                    });
-                let Some(app) = matched else {
-                    push_reject(
-                        if app_name.is_empty() {
-                            app_id.clone()
-                        } else {
-                            app_name.clone()
-                        },
-                        "installed app not found; call list_apps to verify app_id".into(),
-                    );
-                    continue;
-                };
-                if let Some(why) = policy.check_app_uninstall(app, tree) {
-                    push_reject(app.name.clone(), format!("blocked by user policy: {why}"));
-                    continue;
-                }
-                if !seen_keys.insert(format!("uninstall:{}", app.id)) {
-                    continue;
-                }
-                let id = format!("item-{}", accepted.len() + 1);
-                accepted.push(PlanItem {
-                    item_id: id,
-                    title: item_title,
-                    category: "Installed apps".into(),
-                    reason: item_reason,
-                    risk: Risk::Review,
-                    action: PlanAction::Uninstall {
-                        app_id: app.id.clone(),
-                        app_name: app.name.clone(),
-                    },
-                    estimated_bytes: app.size,
-                    warnings: vec![
-                        "Launches the app's own uninstaller (may prompt for confirmation/UAC)"
-                            .into(),
-                    ],
-                });
-            }
+            }),
+            Err(Refusal::Repeated) => {}
         }
     }
 
@@ -801,26 +780,7 @@ pub fn reverify_plan_for_display(
     policy: &Policy,
     env: &Env,
 ) {
-    let (bin_bytes, _) = recycle_bin_size();
-    let active_suggestions = rules::suggest(tree, apps, bin_bytes, env);
-    let mut allowed_clear: HashMap<String, Risk> = HashMap::new();
-    let mut safe_recycle: HashSet<String> = HashSet::new();
-    for s in &active_suggestions {
-        match &s.action {
-            Action::ClearContents { path } => {
-                if let Ok(norm) = normalize_target_path(path) {
-                    allowed_clear.insert(lower_path(&norm), s.risk);
-                }
-            }
-            Action::Recycle { path } if s.risk == Risk::Safe => {
-                if let Ok(norm) = normalize_target_path(path) {
-                    safe_recycle.insert(lower_path(&norm));
-                }
-            }
-            _ => {}
-        }
-    }
-
+    let checks = Checks::new(tree, apps, policy, env);
     let is_pending = plan.status == PlanStatus::Pending;
     for item in &mut plan.items {
         let is_perm_action = matches!(item.action, PlanAction::DeletePermanent { .. });
@@ -833,7 +793,7 @@ pub fn reverify_plan_for_display(
             PlanAction::EmptyRecycleBin => {
                 item.risk = Risk::Safe;
                 if is_pending {
-                    item.estimated_bytes = bin_bytes;
+                    item.estimated_bytes = checks.bin_bytes;
                     if let Some(ref err) = policy.load_error {
                         push_warn(format!("Blocked by fail-closed user policy: {err}"));
                     }
@@ -841,22 +801,12 @@ pub fn reverify_plan_for_display(
             }
             PlanAction::ClearContents { path } => match normalize_target_path(path) {
                 Ok(lex) => {
-                    let key = lower_path(&lex);
-                    let clear_risk = allowed_clear
-                        .get(&key)
-                        .copied()
-                        .or_else(|| rules::is_verified_clear_contents_path(&lex, env));
-                    item.risk = match clear_risk {
-                        Some(Risk::Safe) => Risk::Safe,
-                        Some(_) => Risk::Review,
-                        None => {
-                            push_warn(
-                                "Not a verified cache/temp folder; execution will be blocked"
-                                    .into(),
-                            );
-                            Risk::Review
-                        }
-                    };
+                    item.risk = checks.clear_risk(&lex).unwrap_or_else(|| {
+                        push_warn(
+                            "Not a verified cache/temp folder; execution will be blocked".into(),
+                        );
+                        Risk::Review
+                    });
                     if is_pending {
                         item.estimated_bytes = estimate_path_bytes(&lex, tree);
                         if let Some(why) = protected_reason(&lex) {
@@ -877,19 +827,16 @@ pub fn reverify_plan_for_display(
             PlanAction::Recycle { path } | PlanAction::DeletePermanent { path } => {
                 match normalize_target_path(path) {
                     Ok(lex) => {
-                        let key = lower_path(&lex);
                         let has_bin = supports_recycle_bin(&lex);
-                        item.risk = if !is_perm_action && has_bin && safe_recycle.contains(&key) {
+                        let safe = checks.safe_recycle.contains(&lower_path(&lex));
+                        item.risk = if !is_perm_action && has_bin && safe {
                             Risk::Safe
                         } else {
                             Risk::Review
                         };
                         if is_pending {
                             if !has_bin {
-                                push_warn(
-                                    "Permanent delete: network and removable drives have no Windows Recycle Bin and cannot be undone locally."
-                                        .into(),
-                                );
+                                push_warn(NO_RECYCLE_BIN.into());
                             }
                             if is_perm_action && has_bin {
                                 push_warn(
