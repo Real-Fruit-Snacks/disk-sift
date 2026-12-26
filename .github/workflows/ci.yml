@@ -10,9 +10,10 @@ on:
 permissions:
   contents: read
 
-# A newer push replaces the run before it.
+# A newer push to a pull request replaces the run before it. Runs on main all finish: each one
+# checks only its own push, so a guide-only push must not cancel the code push before it.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
