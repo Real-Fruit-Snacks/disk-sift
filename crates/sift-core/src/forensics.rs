@@ -4186,6 +4186,64 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_submodule_cannot_run_or_hide_anything() {
+        let Some((base, _)) = pushed_outer_repo("sub-hostile") else {
+            return;
+        };
+        let library = pushed_clone(&base, &base.join("lib"), "lib");
+        let host = pushed_clone(&base, &base.join("host"), "host");
+        let library = library.to_str().unwrap();
+        fixture_git(&host, &["submodule", "--quiet", "add", library, "sub"]);
+        fixture_git(&host, &["commit", "-q", "-m", "add"]);
+        fixture_git(&host, &["rm", "-q", "-f", "sub"]);
+        fixture_git(&host, &["commit", "-q", "-m", "remove"]);
+        fixture_git(&host, &["push", "-q"]);
+        let store = host.join(".git").join("modules").join("sub");
+        let git = |args: &[&str]| fixture_git(&store, &[IN_SUBMODULE_STORE, args].concat());
+
+        // Its settings name commands. None of them runs.
+        let marker = base.join("ran.txt");
+        let command = format!(
+            "echo ran > '{}'",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        fs::write(store.join("info").join("attributes"), "* filter=x diff=x\n").unwrap();
+        for key in [
+            "core.fsmonitor",
+            "core.pager",
+            "core.sshCommand",
+            "pager.rev-list",
+            "pager.config",
+            "filter.x.clean",
+            "filter.x.smudge",
+            "filter.x.process",
+            "diff.external",
+            "diff.x.textconv",
+        ] {
+            git(&["config", key, &command]);
+        }
+        is_clear(&host);
+        // Refs in one packed file count like others.
+        git(&["pack-refs", "--all"]);
+        assert!(store.join("packed-refs").is_file());
+        is_clear(&host);
+        let made = git(&["commit-tree", "HEAD^{tree}", "-m", "made"]);
+        git(&["update-ref", "refs/heads/mine", &made]);
+        git(&["pack-refs", "--all"]);
+        assert!(!store.join("refs").join("heads").join("mine").exists());
+        let reason = format!("may not be on a remote: {}", store.display());
+        is_blocked(&host, &reason);
+        // A commit that only its detached `HEAD` holds.
+        git(&["update-ref", "-d", "refs/heads/mine"]);
+        is_clear(&host);
+        git(&["update-ref", "--no-deref", "HEAD", &made]);
+        is_blocked(&host, &reason);
+        assert!(!marker.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn links_and_damage_in_a_repos_storage_are_named() {
         let Some((base, _)) = pushed_outer_repo("storage") else {
             return;
