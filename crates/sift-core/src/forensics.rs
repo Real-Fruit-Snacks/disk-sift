@@ -1345,12 +1345,13 @@ fn removal_takes_storage(target: &Path, storage: &Path) -> bool {
 
 /// True when a branch, stash or worktree holds commits that no remote-tracking
 /// branch has. Tags are left out, because fetched release tags often point at
-/// commits outside every branch.
+/// commits outside every branch. So is what `git maintenance` fetched ahead of time.
 fn repo_has_local_only_commits(repo_root: &Path, timeout: Duration) -> bool {
     let args = [
         "rev-list",
         "--max-count=1",
         "--exclude=refs/tags/*",
+        "--exclude=refs/prefetch/*",
         "--all",
         "--not",
         "--remotes",
@@ -1361,9 +1362,11 @@ fn repo_has_local_only_commits(repo_root: &Path, timeout: Duration) -> bool {
     }
 }
 
+/// True when no remote-tracking branch has the checked out commit.
 fn run_git_has_local_commits(repo_root: &Path, timeout: Duration) -> bool {
-    match run_git_bounded(repo_root, &["rev-list", "--count", "HEAD"], timeout) {
-        Ok((out, _)) => out.trim().parse::<usize>().is_ok_and(|n| n > 0),
+    let args = ["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"];
+    match run_git_bounded(repo_root, &args, timeout) {
+        Ok((out, _)) => !out.trim().is_empty(),
         Err((_, err)) => {
             // Unborn branch ("ambiguous argument 'HEAD'") has 0 commits;
             // any other error (timeout/corrupt repo) fails closed as potentially unpushed.
@@ -3095,6 +3098,47 @@ mod tests {
         fs::write(plain.join("Cargo.toml"), "[package]\n").unwrap();
         let rep = repo_safety(&plain);
         assert!(!rep.safe_to_delete_target && manifest_warning(&rep));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_checked_out_commit_that_is_on_a_remote_is_not_unpushed() {
+        let Some((base, outer)) = pushed_outer_repo("fetched-dependency") else {
+            return;
+        };
+        fs::write(outer.join("CMakeLists.txt"), "").unwrap();
+        fs::write(outer.join(".gitignore"), "build/\n").unwrap();
+        fs::remove_file(outer.join("Cargo.toml")).unwrap();
+        fixture_git(&outer, &["add", "."]);
+        fixture_git(&outer, &["commit", "-q", "-m", "cmake"]);
+        fixture_git(&outer, &["push", "-q"]);
+        // CMake's FetchContent clones a dependency and checks out a tag, without a branch.
+        let library = pushed_clone(&base, &base.join("library"), "library");
+        fixture_git(&library, &["tag", "v1"]);
+        fixture_git(&library, &["push", "-q", "origin", "v1"]);
+        let deps = outer.join("build").join("_deps");
+        fs::create_dir_all(&deps).unwrap();
+        let remote = base.join("remote.git");
+        let remote_arg = remote.to_str().unwrap();
+        fixture_git(&deps, &["clone", "-q", remote_arg, "library-src"]);
+        let source = deps.join("library-src");
+        fixture_git(&source, &["checkout", "-q", "v1"]);
+        for path in [&source, &outer.join("build")] {
+            let rep = repo_safety(path);
+            assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+        }
+        // What `git maintenance` fetched ahead of time is on the remote as well.
+        let ahead = fixture_git(&source, &["commit-tree", "HEAD^{tree}", "-m", "ahead"]);
+        let prefetched = "refs/prefetch/remotes/origin/library";
+        fixture_git(&source, &["update-ref", prefetched, &ahead]);
+        let rep = repo_safety(&source);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+        // A commit made there is nowhere else.
+        fixture_git(&source, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        for path in [&source, &outer.join("build")] {
+            assert!(!repo_safety(path).safe_to_delete_target);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
