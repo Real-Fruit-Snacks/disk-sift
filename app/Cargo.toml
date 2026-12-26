@@ -25,7 +25,7 @@ winreg.workspace = true
 windows-sys.workspace = true
 png = "0.18"
 base64 = "0.23"
-rfd = "0.15"
+rfd = "0.18"
 # custom-protocol embeds the staged frontend, so a plain `cargo build` gives a
 # standalone program with no dev server.
 tauri = { version = "2", features = ["custom-protocol"] }
