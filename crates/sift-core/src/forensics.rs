@@ -1051,14 +1051,9 @@ struct GitOutput {
     stderr: String,
 }
 
-/// Runs a read-only `git` command safely with `core.fsmonitor=false` and
-/// concurrent pipe draining so untrusted repos cannot execute commands or
-/// deadlock on large porcelain output.
-fn run_git_raw(
-    repo_root: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<GitOutput, (bool, String)> {
+/// A read-only `git` command that an untrusted repository cannot use to run
+/// commands of its own.
+fn git_command(repo_root: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     // Inherited variables such as `GIT_DIR` would point every check at one repository.
     for name in [
@@ -1071,7 +1066,13 @@ fn run_git_raw(
     ] {
         command.env_remove(name);
     }
-    let mut child = match command
+    // Git would fetch objects that a partial clone lacks, with the address and the
+    // commands from the repository's own configuration. The first variable stops that
+    // from Git 2.45 on, and in the security updates 2.39.4 to 2.44.1. An older Git still
+    // tries, but no protocol is allowed: this name fits no transport and no alias.
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "no_protocol")
         .arg("--no-optional-locks")
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "core.untrackedCache=false"])
@@ -1086,9 +1087,18 @@ fn run_git_raw(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    {
+        .creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// Runs a `git_command` with a time limit, and drains its pipes at the same time so
+/// large output cannot block it.
+fn run_git_raw(
+    repo_root: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<GitOutput, (bool, String)> {
+    let mut child = match git_command(repo_root, args).spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err((false, "git executable not found in PATH".into()));
@@ -2677,8 +2687,9 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// Runs Git in a fixture with a fixed identity and no global configuration.
-    fn fixture_git(dir: &Path, args: &[&str]) {
+    /// Runs Git in a fixture with a fixed identity and no global configuration, and
+    /// returns what it printed.
+    fn fixture_git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .args(["-c", "protocol.file.allow=always"])
             .args(["-c", "core.autocrlf=false"])
@@ -2700,6 +2711,7 @@ mod tests {
             dir.display(),
             String::from_utf8_lossy(&out.stderr)
         );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     /// A Rust project that is committed, pushed and clean, with `work/` and
@@ -2913,6 +2925,85 @@ mod tests {
         );
         fixture_git(&linked, &["push", "-q", "-u", "origin", "wt"]);
         let rep = repo_safety(&linked);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Makes the repository at `dir` a partial clone without the object `name`, which
+    /// Git would fetch through a command that creates `marker`.
+    fn lose_object_with_hostile_remote(dir: &Path, name: &str, marker: &Path) {
+        let id = fixture_git(dir, &["rev-parse", name]);
+        let marker = marker.to_string_lossy().replace('\\', "/");
+        let command = format!("echo ran > '{marker}'; git-upload-pack");
+        for (key, value) in [
+            ("core.repositoryFormatVersion", "1"),
+            ("extensions.partialClone", "origin"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.uploadpack", command.as_str()),
+        ] {
+            fixture_git(dir, &["config", key, value]);
+        }
+        let object = dir.join(".git/objects").join(&id[..2]).join(&id[2..]);
+        fs::rename(&object, object.with_extension("lost")).unwrap();
+    }
+
+    #[test]
+    fn checking_a_repo_never_fetches_its_missing_objects() {
+        let Some((base, outer)) = pushed_outer_repo("lazy-fetch") else {
+            return;
+        };
+        let marker = base.join("fetched.txt");
+        let work = outer.join("work");
+        for (branch, object) in [("no-tree", "HEAD^{tree}"), ("no-commit", "HEAD")] {
+            let inner = pushed_clone(&base, &work.join(branch), branch);
+            lose_object_with_hostile_remote(&inner, object, &marker);
+            for path in [&inner, &work, &outer] {
+                let rep = repo_safety(path);
+                assert!(!marker.exists(), "{object}: {}", path.display());
+                assert!(!rep.safe_to_delete_target, "{object}: {}", path.display());
+            }
+            // A Git too old to know `GIT_NO_LAZY_FETCH` tries the fetch. It may not
+            // get as far as the remote's command.
+            for args in [["status", "--porcelain"], ["rev-list", "HEAD"]] {
+                let _ = git_command(&inner, &args)
+                    .env_remove("GIT_NO_LAZY_FETCH")
+                    .output()
+                    .unwrap();
+                assert!(!marker.exists(), "{object}: old git {args:?}");
+            }
+            // The fixture does what it says: without either limit the command runs.
+            let _ = git_command(&inner, &["rev-list", "--objects", "HEAD"])
+                .env_remove("GIT_NO_LAZY_FETCH")
+                .env_remove("GIT_ALLOW_PROTOCOL")
+                .output()
+                .unwrap();
+            assert!(marker.exists(), "{object}");
+            fs::remove_file(&marker).unwrap();
+            fs::remove_dir_all(&inner).unwrap();
+        }
+
+        // The repository around the folder is asked too.
+        let folder = outer.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        lose_object_with_hostile_remote(&outer, "HEAD^{tree}", &marker);
+        assert!(!repo_safety(&folder).safe_to_delete_target);
+        assert!(!marker.exists());
+
+        // An honest partial clone lacks old file contents only, and stays clear.
+        let source = pushed_clone(&base, &base.join("source"), "partial");
+        fs::write(source.join("tracked.txt"), "two\n").unwrap();
+        fixture_git(&source, &["commit", "-q", "-a", "-m", "second"]);
+        fixture_git(&source, &["push", "-q"]);
+        let remote = base.join("remote.git");
+        fixture_git(&remote, &["config", "uploadpack.allowFilter", "true"]);
+        let url = format!("file:///{}", remote.to_string_lossy().replace('\\', "/"));
+        let clone = ["clone", "-q", "--filter=blob:none", "-b", "partial"];
+        fixture_git(&base, &[&clone[..], &[url.as_str(), "partial"]].concat());
+        let partial = base.join("partial");
+        let missing = ["rev-list", "--objects", "--missing=print", "HEAD"];
+        assert!(fixture_git(&partial, &missing).contains('?'));
+        let rep = repo_safety(&partial);
         assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
 
         let _ = fs::remove_dir_all(&base);
