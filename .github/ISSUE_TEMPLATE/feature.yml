@@ -1,18 +1,30 @@
 name: Feature request
-description: Suggest an improvement to Disk Sift
+description: Suggest an improvement to a task or workflow
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe one task per request. Anyone can read a public issue. Use fictional names and sample data.
+        Keep account details, passwords, keys and recovery phrases private.
   - type: textarea
     id: problem
     attributes:
       label: What are you trying to do?
-      description: Explain where you get stuck in the app, CLI or documentation. Use fictional filenames and folders.
+      description: Explain where you get stuck or which step you have to repeat. Say whether it is in the app, the command line or the documentation.
+      placeholder: I often need to export several files with the same settings.
     validations:
       required: true
   - type: textarea
-    id: outcome
+    id: proposal
     attributes:
-      label: What would help?
-      description: Describe the change and how you would check that it works.
+      label: What would a good result look like?
+      description: Give an example of the change you would like to see.
+      placeholder: I could select the files, choose the format once and save each copy locally.
     validations:
       required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: How do you handle this today?
+      description: Mention any workaround or constraint that would help us understand your use case.
