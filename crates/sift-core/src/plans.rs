@@ -19,10 +19,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::{
-    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
-    FILE_NOTIFY_CHANGE_FILE_NAME,
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FILE_NOTIFY_CHANGE_FILE_NAME,
 };
-use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use crate::actions::{
     extended_path, measure_path_allocated, normalize_local_path, normalize_target_path,
@@ -1085,31 +1084,31 @@ fn take_open_trigger(path: &Path) -> Option<String> {
 /// false. Blocks, and sleeps in Windows while nothing happens.
 pub fn watch_open_triggers(open: impl FnMut(String) -> bool) {
     if let Some(dir) = plans_dir() {
-        watch_open_triggers_in(&dir, open);
+        watch_open_triggers_in(&dir, Duration::from_secs(30), open);
     }
 }
 
-fn watch_open_triggers_in(dir: &Path, mut open: impl FnMut(String) -> bool) {
+/// `refresh` is how long to trust a watch. It stays on the folder it was opened for, so
+/// when that folder is moved, to the Recycle Bin for example, only a new watch sees the
+/// folder that takes its place.
+fn watch_open_triggers_in(dir: &Path, refresh: Duration, mut open: impl FnMut(String) -> bool) {
     // Pause between looks when the folder can't be watched or a trigger can't be read yet.
     const RETRY: Duration = Duration::from_millis(1500);
     let path = dir.join("trigger.txt");
-    // Without the folder there is nothing to watch, and most people never stage a plan.
-    let _ = fs::create_dir_all(dir);
     loop {
-        // Watch first, then look, so a trigger written in between still wakes the wait.
+        // Without the folder there is nothing to watch, and most people never stage a plan.
+        let _ = fs::create_dir_all(dir);
+        // Watch first, then look, so a trigger written in between still ends the wait.
         let watch = FolderWatch::new(dir);
-        loop {
-            if let Some(id) = take_open_trigger(&path) {
-                if !open(id) {
-                    return;
-                }
-            }
-            let limit = path.exists().then_some(RETRY);
-            if !watch.as_ref().is_some_and(|w| w.wait(limit)) {
-                break;
+        if let Some(id) = take_open_trigger(&path) {
+            if !open(id) {
+                return;
             }
         }
-        std::thread::sleep(RETRY);
+        let limit = if path.exists() { RETRY } else { refresh };
+        if !watch.is_some_and(|w| w.wait(limit)) {
+            std::thread::sleep(RETRY);
+        }
     }
 }
 
@@ -1125,17 +1124,11 @@ impl FolderWatch {
         (handle != INVALID_HANDLE_VALUE).then_some(Self(handle))
     }
 
-    /// Waits for a change or until `limit` has passed. False means the folder can no longer
-    /// be watched, for example because it was removed.
-    fn wait(&self, limit: Option<Duration>) -> bool {
-        let ms = limit.map_or(INFINITE, |d| d.as_millis() as u32);
+    /// Waits for the first change or until `limit` has passed. False means the wait failed.
+    fn wait(&self, limit: Duration) -> bool {
         // SAFETY: the handle is open until `self` is dropped.
-        match unsafe { WaitForSingleObject(self.0, ms) } {
-            // SAFETY: as above.
-            WAIT_OBJECT_0 => unsafe { FindNextChangeNotification(self.0) != 0 },
-            WAIT_TIMEOUT => true,
-            _ => false,
-        }
+        let end = unsafe { WaitForSingleObject(self.0, limit.as_millis() as u32) };
+        matches!(end, WAIT_OBJECT_0 | WAIT_TIMEOUT)
     }
 }
 
@@ -1149,6 +1142,7 @@ impl Drop for FolderWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn validates_plan_ids_and_rejects_traversal() {
@@ -1169,7 +1163,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let watched = dir.clone();
         let watcher = std::thread::spawn(move || {
-            watch_open_triggers_in(&watched, |id| {
+            watch_open_triggers_in(&watched, Duration::from_secs(3600), |id| {
                 let more = id != "plan-3";
                 tx.send(id).unwrap();
                 more
@@ -1177,8 +1171,17 @@ mod tests {
         });
         let next = || rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(next(), "plan-1");
-        atomic_write(&trigger, "plan-2").unwrap();
-        assert_eq!(next(), "plan-2");
+        // Looking every 1.5 s instead of watching would take that long each time. One
+        // quick wake is enough, because a busy machine can slow down any of them.
+        let quickest = (0..5)
+            .map(|_| {
+                let start = Instant::now();
+                atomic_write(&trigger, "plan-2").unwrap();
+                assert_eq!(next(), "plan-2");
+                start.elapsed()
+            })
+            .min();
+        assert!(quickest < Some(Duration::from_secs(1)), "{quickest:?}");
         // Other files in the folder, and a trigger that isn't a plan id, open nothing.
         atomic_write(&dir.join("plan-9.json"), "{}").unwrap();
         atomic_write(&trigger, "../escape").unwrap();
@@ -1190,6 +1193,33 @@ mod tests {
         watcher.join().unwrap();
         assert!(!trigger.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_plan_staged_after_the_plans_folder_was_moved_still_opens() {
+        let base = std::env::temp_dir().join(format!("sift-watch-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("plans");
+        fs::create_dir_all(&dir).unwrap();
+        let trigger = dir.join("trigger.txt");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let watched = dir.clone();
+        let watcher = std::thread::spawn(move || {
+            watch_open_triggers_in(&watched, Duration::from_millis(200), |id| {
+                let more = id != "plan-2";
+                tx.send(id).unwrap();
+                more
+            });
+        });
+        let next = || rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        atomic_write(&trigger, "plan-1").unwrap();
+        assert_eq!(next(), "plan-1");
+        fs::rename(&dir, base.join("moved")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        atomic_write(&trigger, "plan-2").unwrap();
+        assert_eq!(next(), "plan-2");
+        watcher.join().unwrap();
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
