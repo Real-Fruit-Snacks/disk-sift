@@ -1357,66 +1357,91 @@ fn removal_takes_storage(target: &Path, storage: &Path) -> bool {
 /// checkout that is gone, and Git would stop at that.
 const IN_SUBMODULE_STORE: &[&str] = &["--git-dir=.", "--work-tree=."];
 
-/// Finds the history of the submodules that the repository in `storage` has or had. Git keeps
-/// it in `modules/<name>` after a submodule is removed, and the name can contain slashes. A
-/// submodule can have its own, and so can a linked worktree. The flag is true when something
-/// there could not be read.
-fn submodule_stores(storage: &Path) -> (Vec<PathBuf>, bool) {
-    const MAX_STORES: usize = 64;
-    let mut stores = Vec::new();
-    let mut incomplete = false;
-    let mut stack = vec![storage.join("modules")];
-    match fs::read_dir(storage.join("worktrees")) {
-        Ok(worktrees) => {
-            for worktree in worktrees {
-                match worktree {
-                    Ok(worktree) => stack.push(worktree.path().join("modules")),
-                    Err(_) => incomplete = true,
-                }
-            }
-        }
-        Err(e) => incomplete |= e.kind() != std::io::ErrorKind::NotFound,
-    }
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(e) => {
-                incomplete |= e.kind() != std::io::ErrorKind::NotFound;
-                continue;
-            }
+/// What the folder with a repository's history holds besides that history.
+#[derive(Default)]
+struct StorageFindings {
+    /// The history of the submodules it has or had, at any depth.
+    submodules: Vec<PathBuf>,
+    /// A place where submodules or linked worktrees belong that is a link, is damaged or could
+    /// not be read.
+    unreadable: Option<PathBuf>,
+    /// There was too much to look through.
+    incomplete: bool,
+}
+
+impl StorageFindings {
+    /// The folders and whether there are files in `dir`. Links are not followed.
+    fn read_folders(&mut self, dir: &Path) -> (Vec<PathBuf>, bool) {
+        let (mut folders, mut files) = (Vec::new(), false);
+        let entries = match fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (folders, files),
+            Ok(meta) if !is_link_or_junction(&meta) => fs::read_dir(dir).ok(),
+            _ => None,
         };
-        let (mut head, mut objects, mut files) = (false, false, false);
-        let mut folders = Vec::new();
-        for entry in entries {
-            let Some((name, meta)) = entry
-                .ok()
-                .and_then(|e| e.metadata().ok().map(|m| (e.file_name(), m)))
-            else {
-                incomplete = true;
-                continue;
-            };
-            head |= name.eq_ignore_ascii_case("HEAD");
-            objects |= name.eq_ignore_ascii_case("objects");
-            if meta.is_dir() && !is_link_or_junction(&meta) {
-                folders.push(dir.join(name));
-            } else {
-                files = true;
+        let mut readable = entries.is_some();
+        for entry in entries.into_iter().flatten() {
+            match entry.and_then(|e| Ok((e.path(), e.metadata()?))) {
+                Ok((path, meta)) if meta.is_dir() && !is_link_or_junction(&meta) => {
+                    folders.push(path);
+                }
+                Ok(_) => files = true,
+                Err(_) => readable = false,
             }
         }
-        if head && objects {
-            if stores.len() >= MAX_STORES {
-                return (stores, true);
+        if !readable {
+            self.unreadable.get_or_insert_with(|| dir.to_path_buf());
+        }
+        (folders, files)
+    }
+}
+
+/// Looks through the folder that stores a repository's history. Git keeps the history of a
+/// submodule in `modules/<name>` after the submodule is removed, and the name can contain
+/// slashes. A submodule can have submodules and linked worktrees, and so can each of those.
+fn search_storage(storage: &Path) -> StorageFindings {
+    const MAX_SUBMODULES: usize = 64;
+    const MAX_FOLDERS: usize = 4096;
+    let mut found = StorageFindings::default();
+    let mut folders = 0;
+    let mut repos = vec![storage.to_path_buf()];
+    while let Some(repo) = repos.pop() {
+        let mut stack = vec![repo.join("modules")];
+        for worktree in read_worktrees(&repo, &mut found) {
+            stack.push(worktree.join("modules"));
+        }
+        while let Some(dir) = stack.pop() {
+            folders += 1;
+            let history = dir.join("HEAD").is_file() && dir.join("objects").is_dir();
+            if folders > MAX_FOLDERS || (history && found.submodules.len() >= MAX_SUBMODULES) {
+                found.incomplete = true;
+                return found;
             }
-            stack.push(dir.join("modules"));
-            stores.push(dir);
-        } else if files {
-            // Only folders lead to a history, so this is a damaged one.
-            incomplete = true;
-        } else {
-            stack.extend(folders);
+            if history {
+                repos.push(dir.clone());
+                found.submodules.push(dir);
+                continue;
+            }
+            let (below, files) = found.read_folders(&dir);
+            if files {
+                // Only folders lead to a history, so this is a damaged one or a link to one.
+                found.unreadable.get_or_insert(dir);
+            } else {
+                stack.extend(below);
+            }
         }
     }
-    (stores, incomplete)
+    found
+}
+
+/// Returns the folders with the state of the linked worktrees of the repository in `repo`.
+/// They stay when a worktree's own folder is deleted or moved.
+fn read_worktrees(repo: &Path, found: &mut StorageFindings) -> Vec<PathBuf> {
+    let worktrees = repo.join("worktrees");
+    let (states, files) = found.read_folders(&worktrees);
+    if files {
+        found.unreadable.get_or_insert(worktrees);
+    }
+    states
 }
 
 /// When the repository was cloned, if its log of checkouts says that nothing was committed in
@@ -1471,7 +1496,7 @@ fn fetched_commit(storage: &Path, timeout: Duration) -> Option<String> {
 fn repo_has_local_only_commits(
     dir: &Path,
     git_options: &[&str],
-    fetched: Option<&str>,
+    cloned: Option<&str>,
     timeout: Duration,
 ) -> bool {
     let mut args = git_options.to_vec();
@@ -1484,7 +1509,7 @@ fn repo_has_local_only_commits(
         "--not",
         "--remotes",
     ]);
-    args.extend(fetched);
+    args.extend(cloned);
     match run_git_bounded(dir, &args, timeout) {
         Ok((out, _)) => !out.trim().is_empty(),
         Err(_) => true,
@@ -1492,10 +1517,10 @@ fn repo_has_local_only_commits(
 }
 
 /// True when no remote-tracking branch has the checked out commit, and it was not
-/// `fetched` with a tag either.
-fn run_git_has_local_commits(repo_root: &Path, fetched: Option<&str>, timeout: Duration) -> bool {
+/// `cloned` with a tag either.
+fn run_git_has_local_commits(repo_root: &Path, cloned: Option<&str>, timeout: Duration) -> bool {
     let mut args = vec!["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"];
-    args.extend(fetched);
+    args.extend(cloned);
     match run_git_bounded(repo_root, &args, timeout) {
         Ok((out, _)) => !out.trim().is_empty(),
         Err((_, err)) => {
@@ -1638,8 +1663,10 @@ fn canonical_target(lex: &str) -> Result<PathBuf, String> {
 }
 
 /// What Git says about the repositories that a removal touches.
+#[derive(Default)]
 struct GitFindings {
-    available: bool,
+    /// Git was not found.
+    unavailable: bool,
     /// The first thing Git could not do.
     error: Option<String>,
     /// Why Git cannot say where the first repository keeps its history.
@@ -1654,6 +1681,8 @@ struct GitFindings {
     local_only_commits: bool,
     /// The history of a removed submodule that may have some.
     submodule_at_risk: Option<PathBuf>,
+    /// A place in a repository's storage where histories can be that could not be read.
+    unreadable_storage: Option<PathBuf>,
     /// The repository to look at first.
     first_at_risk: Option<PathBuf>,
     /// Some repositories were left out or could not be read.
@@ -1662,7 +1691,7 @@ struct GitFindings {
 
 impl GitFindings {
     fn note_error(&mut self, (available, error): (bool, String)) {
-        self.available = available;
+        self.unavailable = !available;
         self.error.get_or_insert(error);
     }
 
@@ -1702,6 +1731,12 @@ impl GitFindings {
                 store.display()
             ));
         }
+        if let Some(path) = &self.unreadable_storage {
+            warnings.push(format!(
+                "Could not read the history of a submodule or worktree, because it is damaged or a link: {}",
+                path.display()
+            ));
+        }
         if let Some(err) = &self.error {
             warnings.push(format!("Could not verify Git cleanliness: {err}"));
         }
@@ -1711,50 +1746,50 @@ impl GitFindings {
 
 /// Asks Git about each of `repo_roots`, and about their submodules, which it adds to them.
 fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
-    let mut git = GitFindings {
-        available: true,
-        error: None,
-        primary_unreadable: None,
-        branch: None,
-        dirty_files: 0,
-        untracked_files: 0,
-        ahead_commits: 0,
-        unpushed_no_upstream: false,
-        local_only_commits: false,
-        submodule_at_risk: None,
-        first_at_risk: None,
-        incomplete: false,
-    };
+    let mut git = GitFindings::default();
     add_submodules(repo_roots, &mut git);
-    let mut checked_storage: HashSet<PathBuf> = HashSet::new();
-    let mut taken_storage: Vec<(&PathBuf, PathBuf)> = Vec::new();
-    for root in &*repo_roots {
-        let storage = repo_storage(root, Duration::from_secs(3));
-        let fetched = storage
+    let mut checked: HashSet<PathBuf> = HashSet::new();
+    let mut submodules: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut next = 0;
+    while let Some(root) = repo_roots.get(next).cloned() {
+        next += 1;
+        let place = repo_storage(&root, Duration::from_secs(3));
+        let cloned = place
             .as_ref()
             .ok()
             .and_then(|storage| fetched_commit(storage, Duration::from_secs(3)));
-        let fetched = fetched.as_deref();
-        match &storage {
+        let cloned = cloned.as_deref();
+        match &place {
             Ok(storage) => {
-                checked_storage.extend(storage_key(storage));
+                let new = storage_key(storage).is_none_or(|key| checked.insert(key));
                 if removal_takes_storage(target, storage) {
-                    taken_storage.push((root, storage.clone()));
-                    git.local_only_commits = git.local_only_commits
-                        || repo_has_local_only_commits(root, &[], fetched, Duration::from_secs(5));
+                    // Each checkout has its own refs, so ask for every one of them.
+                    if repo_has_local_only_commits(&root, &[], cloned, Duration::from_secs(5)) {
+                        git.local_only_commits = true;
+                    }
+                    if new {
+                        let found = search_storage(storage);
+                        git.incomplete |= found.incomplete || found.unreadable.is_some();
+                        if found.incomplete || found.unreadable.is_some() {
+                            git.first_at_risk.get_or_insert_with(|| root.clone());
+                        }
+                        git.unreadable_storage = git.unreadable_storage.take().or(found.unreadable);
+                        submodules.extend(found.submodules.into_iter().map(|s| (root.clone(), s)));
+                    }
                 }
             }
-            Err((_, err)) if *root == repo_roots[0] => git.primary_unreadable = Some(err.clone()),
+            Err((_, err)) if next == 1 => git.primary_unreadable = Some(err.clone()),
             Err(_) => {}
         }
-        match storage.and_then(|_| run_git_status_timeout(root, Duration::from_secs(5))) {
+        let status = place.and_then(|_| run_git_status_timeout(&root, Duration::from_secs(5)));
+        match status {
             Ok(out) => {
                 let (branch, dirty, untracked, ahead, has_upstream) = parse_porcelain_v1(&out);
                 git.branch = git.branch.or(branch);
                 git.dirty_files += dirty;
                 git.untracked_files += untracked;
                 git.ahead_commits += ahead;
-                if !has_upstream && run_git_has_local_commits(root, fetched, Duration::from_secs(3))
+                if !has_upstream && run_git_has_local_commits(&root, cloned, Duration::from_secs(3))
                 {
                     git.unpushed_no_upstream = true;
                 }
@@ -1762,10 +1797,10 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
             Err(err) => git.note_error(err),
         }
         if git.first_at_risk.is_none() && (git.has_local_work() || git.error.is_some()) {
-            git.first_at_risk = Some(root.clone());
+            git.first_at_risk = Some(root);
         }
     }
-    check_removed_submodules(&taken_storage, checked_storage, &mut git);
+    check_removed_submodules(&submodules, checked, &mut git);
     git
 }
 
@@ -1807,36 +1842,32 @@ fn add_submodules(repo_roots: &mut Vec<PathBuf>, git: &mut GitFindings) {
 }
 
 /// The history of a submodule that is no longer checked out goes with its repository.
-/// `taken_storage` holds the repositories whose history the removal takes, `checked` the
+/// `submodules` holds the repositories and the histories in their storage, `checked` the
 /// histories that were looked at already.
 fn check_removed_submodules(
-    taken_storage: &[(&PathBuf, PathBuf)],
+    submodules: &[(PathBuf, PathBuf)],
     mut checked: HashSet<PathBuf>,
     git: &mut GitFindings,
 ) {
     let deadline = Instant::now() + Duration::from_secs(15) * PATIENCE;
-    for (root, storage) in taken_storage {
-        let (stores, incomplete) = submodule_stores(storage);
-        git.incomplete |= incomplete;
-        for store in stores {
-            if storage_key(&store).is_some_and(|key| !checked.insert(key)) {
-                continue;
-            }
-            if Instant::now() >= deadline {
-                git.incomplete = true;
-                return;
-            }
-            let fetched = fetched_commit(&store, Duration::from_secs(3));
-            if repo_has_local_only_commits(
-                &store,
-                IN_SUBMODULE_STORE,
-                fetched.as_deref(),
-                Duration::from_secs(5),
-            ) {
-                git.first_at_risk.get_or_insert_with(|| (*root).clone());
-                git.submodule_at_risk = Some(store);
-                return;
-            }
+    for (root, store) in submodules {
+        if storage_key(store).is_some_and(|key| !checked.insert(key)) {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            git.incomplete = true;
+            return;
+        }
+        let fetched = fetched_commit(store, Duration::from_secs(3));
+        if repo_has_local_only_commits(
+            store,
+            IN_SUBMODULE_STORE,
+            fetched.as_deref(),
+            Duration::from_secs(5),
+        ) {
+            git.first_at_risk.get_or_insert_with(|| root.clone());
+            git.submodule_at_risk = Some(store.clone());
+            return;
         }
     }
 }
@@ -2023,7 +2054,7 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         path: lex,
         is_git_repo: true,
         repo_root: Some(primary_root.to_string_lossy().into_owned()),
-        git_available: git.available,
+        git_available: !git.unavailable,
         has_uncommitted_or_unpushed: git.has_local_work(),
         git_status_error: git.error,
         branch: git.branch,
@@ -2967,6 +2998,9 @@ mod tests {
         let out = Command::new("git")
             .args(["-c", "protocol.file.allow=always"])
             .args(["-c", "core.autocrlf=false"])
+            // The temp folder's path can be long already.
+            .args(["-c", "core.longpaths=true"])
+            .args(["-c", "advice.detachedHead=false"])
             .args(["-c", "init.defaultBranch=main"])
             .args(args)
             .current_dir(dir)
@@ -3037,6 +3071,31 @@ mod tests {
 
     fn repo_safety(path: &Path) -> RepoSafety {
         inspect_repo_safety(path.to_str().unwrap()).unwrap()
+    }
+
+    fn is_clear(path: &Path) {
+        let rep = repo_safety(path);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+        assert_eq!(git_removal_risk(path.to_str().unwrap()), None);
+    }
+
+    /// Whoever asks gets the same answer, and a reason that contains `reason`.
+    fn is_blocked(path: &Path, reason: &str) {
+        let rep = repo_safety(path);
+        assert!(!rep.safe_to_delete_target, "{reason}: {}", path.display());
+        let risk = git_removal_risk(path.to_str().unwrap()).unwrap();
+        assert_eq!(risk, rep.warnings);
+        assert!(risk.iter().any(|w| w.contains(reason)), "{risk:?}");
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
     }
 
     /// The reasons not to remove `path` name `repo` as the one to look at.
@@ -3562,6 +3621,53 @@ mod tests {
     }
 
     #[test]
+    fn links_and_damage_in_a_repos_storage_are_named() {
+        let Some((base, _)) = pushed_outer_repo("storage") else {
+            return;
+        };
+        let repo = pushed_clone(&base, &base.join("k"), "k");
+        let git_dir = repo.join(".git");
+        let elsewhere = base.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        // A link is not followed, wherever it is.
+        for (link, named) in [
+            ("modules", "modules"),
+            ("worktrees", "worktrees"),
+            (r"modules\m", "modules"),
+            (r"worktrees\w", "worktrees"),
+        ] {
+            let path = git_dir.join(link);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            junction(&path, &elsewhere);
+            let named = git_dir.join(named);
+            is_blocked(&repo, &format!("damaged or a link: {}", named.display()));
+            fs::remove_dir(&path).unwrap();
+            is_clear(&repo);
+        }
+        let damaged = git_dir.join("modules").join("d");
+        fs::create_dir_all(damaged.join("objects")).unwrap();
+        fs::write(damaged.join("config"), "").unwrap();
+        is_blocked(&repo, &format!("damaged or a link: {}", damaged.display()));
+        let below = repo.join("folder");
+        fs::create_dir_all(&below).unwrap();
+        names_repo(&base.join("k").join(".git"), &repo);
+        is_clear(&below);
+
+        // There is an end to it, and that is not taken for an answer.
+        fs::remove_file(damaged.join("config")).unwrap();
+        assert!(search_storage(&git_dir).unreadable.is_none());
+        for i in 0..65 {
+            let history = git_dir.join("modules").join(i.to_string());
+            fs::create_dir_all(history.join("objects")).unwrap();
+            fs::write(history.join("HEAD"), "").unwrap();
+        }
+        let found = search_storage(&git_dir);
+        assert!(found.incomplete && found.submodules.len() == 64);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn the_history_of_a_removed_submodule_is_checked() {
         let Some((base, _)) = pushed_outer_repo("removed-submodule") else {
             return;
@@ -3619,11 +3725,13 @@ mod tests {
         let rep = repo_safety(&host.join("folder"));
         assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
 
-        // The same for a submodule of a submodule, and for one of a linked worktree.
+        // The same for a submodule of a submodule, for one of a linked worktree, and for one of
+        // a linked worktree of a submodule.
         let modules = host.join(".git").join("modules");
         for moved in [
             pushed.join("modules").join("inner"),
             host.join(".git").join(r"worktrees\gone\modules\inner"),
+            pushed.join(r"worktrees\w\modules\inner"),
         ] {
             fs::create_dir_all(moved.parent().unwrap()).unwrap();
             fs::rename(&local, &moved).unwrap();
@@ -3637,6 +3745,7 @@ mod tests {
             fs::remove_dir(moved.parent().unwrap()).unwrap();
         }
         fs::remove_dir_all(host.join(".git").join("worktrees")).unwrap();
+        fs::remove_dir_all(pushed.join("worktrees")).unwrap();
 
         // A history Git cannot read is not cleared, and neither is a damaged one.
         fs::remove_dir_all(&local).unwrap();
