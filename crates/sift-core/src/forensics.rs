@@ -1415,16 +1415,18 @@ fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String,
     Ok(out)
 }
 
-/// Returns the folder that stores the history of the repository at `root`, once
-/// Git has confirmed that it reads that repository. Git skips a `.git` it cannot
+/// Returns the folder that stores the history of the repository at `root`, and the one
+/// with the state of this checkout, which differs in a linked worktree, once Git has confirmed that it reads that repository. Git skips a `.git` it cannot
 /// use and answers for an enclosing repository instead, which would pass off that
 /// repository's clean status as this one's.
-fn repo_storage(root: &Path, timeout: Duration) -> Result<PathBuf, (bool, String)> {
-    let args = ["rev-parse", "--show-cdup", "--git-common-dir"];
+fn repo_storage(root: &Path, timeout: Duration) -> Result<(PathBuf, PathBuf), (bool, String)> {
+    let args = ["rev-parse", "--show-cdup", "--git-common-dir", "--git-dir"];
     let (out, _) = run_git_bounded(root, &args, timeout)?;
     let mut lines = out.lines();
-    match (lines.next(), lines.next()) {
-        (Some(""), Some(storage)) if !storage.is_empty() => Ok(root.join(storage)),
+    match (lines.next(), lines.next(), lines.next()) {
+        (Some(""), Some(storage), Some(state)) if !storage.is_empty() && !state.is_empty() => {
+            Ok((root.join(storage), root.join(state)))
+        }
         _ => Err((
             true,
             format!("{} has a .git that Git cannot use", root.display()),
@@ -1453,11 +1455,30 @@ fn removal_takes_storage(target: &Path, storage: &Path) -> bool {
 /// checkout that is gone, and Git would stop at that.
 const IN_SUBMODULE_STORE: &[&str] = &["--git-dir=.", "--work-tree=."];
 
+/// True when Git stopped in the middle of a rebase, merge, cherry-pick, revert or `git am` in
+/// the checkout whose state is in `dir`. Changes set aside for it, the patches still to come
+/// and the commit being merged can be on no branch, and `git status` can be clean.
+fn is_unfinished(dir: &Path) -> bool {
+    [
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+        "MERGE_HEAD",
+        "MERGE_AUTOSTASH",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ]
+    .iter()
+    .any(|name| !is_missing(&dir.join(name)))
+}
+
 /// What the folder with a repository's history holds besides that history.
 #[derive(Default)]
 struct StorageFindings {
     /// The history of the submodules it has or had, at any depth.
     submodules: Vec<PathBuf>,
+    /// The state of a linked worktree that has work of its own.
+    unfinished: Option<PathBuf>,
     /// A place where submodules or linked worktrees belong that is a link, is damaged or could
     /// not be read.
     unreadable: Option<PathBuf>,
@@ -1536,6 +1557,16 @@ fn read_worktrees(repo: &Path, found: &mut StorageFindings) -> Vec<PathBuf> {
     let (states, files) = found.read_folders(&worktrees);
     if files {
         found.unreadable.get_or_insert(worktrees);
+    }
+    for state in &states {
+        // Git lists these refs only for the worktree they belong to.
+        let own_refs = ["worktree", "rewritten"].iter().any(|name| {
+            let refs = state.join("refs").join(name);
+            !is_missing(&refs) && !is_empty_dir(&refs)
+        });
+        if own_refs || is_unfinished(state) {
+            found.unfinished.get_or_insert_with(|| state.clone());
+        }
     }
     states
 }
@@ -1785,6 +1816,8 @@ struct GitFindings {
     loose_submodule: Option<PathBuf>,
     /// Files whose changes Git was told not to report.
     unreported_files: usize,
+    /// The state of a rebase, merge or the like that is not finished.
+    unfinished: Option<PathBuf>,
     /// The repository to look at first.
     first_at_risk: Option<PathBuf>,
     /// Some repositories were left out or could not be read.
@@ -1806,6 +1839,7 @@ impl GitFindings {
             || self.submodule_at_risk.is_some()
             || self.loose_submodule.is_some()
             || self.unreported_files > 0
+            || self.unfinished.is_some()
     }
 
     fn warnings(&self) -> Vec<String> {
@@ -1858,6 +1892,12 @@ impl GitFindings {
                 self.unreported_files
             ));
         }
+        if let Some(state) = &self.unfinished {
+            warnings.push(format!(
+                "Git keeps work here that is on no branch, such as an unfinished rebase or merge: {}",
+                state.display()
+            ));
+        }
         if let Some(err) = &self.error {
             warnings.push(format!("Could not verify Git cleanliness: {err}"));
         }
@@ -1883,10 +1923,13 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
         let cloned = place
             .as_ref()
             .ok()
-            .and_then(|storage| cloned_tag(storage, &kept, Duration::from_secs(3)));
+            .and_then(|(storage, _)| cloned_tag(storage, &kept, Duration::from_secs(3)));
         let cloned = cloned.as_deref();
         match &place {
-            Ok(storage) => {
+            Ok((storage, state)) => {
+                if is_unfinished(state) {
+                    git.unfinished.get_or_insert_with(|| state.clone());
+                }
                 let new = storage_key(storage).is_none_or(|key| checked.insert(key));
                 if removal_takes_storage(target, storage) {
                     // Each checkout has its own refs, so ask for every one of them.
@@ -1909,6 +1952,7 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
                             git.first_at_risk.get_or_insert_with(|| root.clone());
                         }
                         git.unreadable_storage = git.unreadable_storage.take().or(found.unreadable);
+                        git.unfinished = git.unfinished.take().or(found.unfinished);
                         submodules.extend(found.submodules.into_iter().map(|s| (root.clone(), s)));
                     }
                 }
@@ -2009,6 +2053,7 @@ fn check_removed_submodules(
             .filter(|remote| is_lost_remote(target, store, remote))
             .collect();
         if remotes.is_err()
+            || is_unfinished(store)
             || repo_has_local_only_commits(
                 store,
                 IN_SUBMODULE_STORE,
@@ -3887,6 +3932,44 @@ mod tests {
         fixture_git(&repo, &sparse);
         assert!(!repo.join("other.txt").exists());
         is_clear(&repo);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_unfinished_rebase_or_merge_is_not_safe() {
+        let Some((base, _)) = pushed_outer_repo("unfinished") else {
+            return;
+        };
+        let repo = pushed_clone(&base, &base.join("k"), "k");
+        commit(&repo, "second");
+        fixture_git(&repo, &["push", "-q"]);
+        // The rebase puts the change aside and stops at once.
+        fs::write(repo.join("tracked.txt"), "changed\n").unwrap();
+        let editor = "sequence.editor=echo break >";
+        let rebase = ["-c", editor, "rebase", "-q", "-i", "--autostash", "HEAD~1"];
+        fixture_git(&repo, &rebase);
+        assert_eq!(fixture_git(&repo, &["status", "--porcelain"]), "");
+        is_blocked(&repo, "unfinished rebase");
+        fixture_git(&repo, &["rebase", "--abort"]);
+        fixture_git(&repo, &["checkout", "-q", "tracked.txt"]);
+        is_clear(&repo);
+
+        // The commit being merged is on no branch, and changes no file.
+        let made = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "made"];
+        let made = fixture_git(&repo, &made);
+        fixture_git(&repo, &["merge", "-q", "--no-ff", "--no-commit", &made]);
+        assert_eq!(fixture_git(&repo, &["status", "--porcelain"]), "");
+        is_blocked(&repo, "unfinished rebase");
+        fixture_git(&repo, &["merge", "--abort"]);
+        is_clear(&repo);
+
+        // Refs that only a linked worktree sees go with the repository it belongs to.
+        fixture_git(&repo, &["worktree", "add", "-q", "--detach", "../w"]);
+        is_clear(&repo);
+        let own = ["update-ref", "refs/worktree/mine", &made];
+        fixture_git(&base.join("w"), &own);
+        is_blocked(&repo, "on no branch");
 
         let _ = fs::remove_dir_all(&base);
     }
