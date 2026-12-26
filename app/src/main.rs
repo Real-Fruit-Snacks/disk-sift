@@ -1006,6 +1006,25 @@ fn apply_compress_to_tree(data: &mut ScanData, path: &str, saved: u64) {
     n.alloc = n.alloc.saturating_sub(delta);
 }
 
+/// Refuses a folder whose removal could lose Git work, and gives the reasons.
+fn check_git_work(path: &str) -> Result<(), String> {
+    use std::os::windows::fs::FileTypeExt;
+    let Ok(meta) = std::fs::symlink_metadata(actions::extended_path(path)) else {
+        return Ok(());
+    };
+    let is_link = meta.file_type().is_symlink_dir() || meta.file_type().is_symlink_file();
+    if !meta.is_dir() || is_link {
+        return Ok(());
+    }
+    match forensics::git_removal_risk(path) {
+        Some(risk) => Err(format!(
+            "blocked by user policy: dirty or unverified Git repo ({})",
+            risk.join("; ")
+        )),
+        None => Ok(()),
+    }
+}
+
 fn validate_action_with_policy(
     state: &AppState,
     action: &Action,
@@ -1067,14 +1086,7 @@ fn validate_action_with_policy(
                 return Err(format!("blocked by user policy: {why}"));
             }
             if pol.protect_dirty_git_repos {
-                if let Ok(meta) = std::fs::symlink_metadata(actions::extended_path(&lex)) {
-                    use std::os::windows::fs::FileTypeExt;
-                    let is_link =
-                        meta.file_type().is_symlink_dir() || meta.file_type().is_symlink_file();
-                    if meta.is_dir() && !is_link && forensics::git_removal_risk(&lex).is_some() {
-                        return Err("blocked by user policy: dirty or unverified Git repo".into());
-                    }
-                }
+                check_git_work(&lex)?;
             }
             let in_leftovers = state.allowed_leftovers.read().unwrap().contains(&key);
             if !in_scan && !in_leftovers {
@@ -1600,14 +1612,7 @@ fn validate_plan_item_execution(
                 return Err(format!("blocked by user policy: {why}"));
             }
             if policy.protect_dirty_git_repos {
-                if let Ok(meta) = std::fs::symlink_metadata(actions::extended_path(&lex)) {
-                    use std::os::windows::fs::FileTypeExt;
-                    let is_link =
-                        meta.file_type().is_symlink_dir() || meta.file_type().is_symlink_file();
-                    if meta.is_dir() && !is_link && forensics::git_removal_risk(&lex).is_some() {
-                        return Err("blocked by user policy: dirty or unverified Git repo".into());
-                    }
-                }
+                check_git_work(&lex)?;
             }
             Ok(())
         }
@@ -2986,7 +2991,7 @@ mod tests {
         for i in 0..2060 {
             std::fs::create_dir(trunc_dir.join(format!("d_{i:04}"))).unwrap();
         }
-        assert!(validate_plan_item_execution(
+        let err = validate_plan_item_execution(
             &PlanAction::Recycle {
                 path: trunc_dir.to_string_lossy().into_owned(),
             },
@@ -2996,7 +3001,8 @@ mod tests {
             &pol,
             &env,
         )
-        .is_err());
+        .unwrap_err();
+        assert!(err.contains("verify subfolders manually"), "{err}");
 
         // Direct desktop Action::Recycle must honor policy.protect_dirty_git_repos.
         let dirty_repo = base.join("DirtyRepo");
@@ -3008,7 +3014,7 @@ mod tests {
             .write()
             .unwrap()
             .insert(norm_key(&dirty_repo.to_string_lossy()));
-        assert!(validate_action_with_policy(
+        let err = validate_action_with_policy(
             &repo_state,
             &Action::Recycle {
                 path: dirty_repo.to_string_lossy().into_owned(),
@@ -3019,7 +3025,8 @@ mod tests {
                 ..Policy::default()
             },
         )
-        .is_err());
+        .unwrap_err();
+        assert!(err.contains("Could not verify Git cleanliness"), "{err}");
         assert!(validate_action_with_policy(
             &repo_state,
             &Action::Recycle {

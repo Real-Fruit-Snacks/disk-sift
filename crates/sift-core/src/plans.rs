@@ -916,15 +916,13 @@ pub fn reverify_plan_for_display(
                                 } else {
                                     estimate_path_bytes(&lex, tree)
                                 };
-                                if policy.protect_dirty_git_repos
-                                    && meta.is_dir()
-                                    && !is_link
-                                    && forensics::git_removal_risk(&lex).is_some()
-                                {
-                                    push_warn(
-                                        "Blocked by user policy: dirty or unverified Git repository"
-                                            .into(),
-                                    );
+                                if policy.protect_dirty_git_repos && meta.is_dir() && !is_link {
+                                    if let Some(risk) = forensics::git_removal_risk(&lex) {
+                                        push_warn(format!(
+                                            "Blocked by user policy: dirty or unverified Git repository ({})",
+                                            risk.join("; ")
+                                        ));
+                                    }
                                 }
                             } else {
                                 item.estimated_bytes = 0;

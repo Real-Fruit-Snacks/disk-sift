@@ -1645,6 +1645,7 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let mut unpushed_no_upstream = false;
     let mut local_only_commits = false;
     let mut primary_unreadable: Option<String> = None;
+    let mut first_at_risk: Option<&PathBuf> = None;
 
     for root in &repo_roots {
         let storage = repo_storage(root, Duration::from_secs(3));
@@ -1676,6 +1677,14 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
                     git_status_error = Some(err);
                 }
             }
+        }
+        if first_at_risk.is_none()
+            && (dirty_files + untracked_files + ahead_commits > 0
+                || unpushed_no_upstream
+                || local_only_commits
+                || git_status_error.is_some())
+        {
+            first_at_risk = Some(root);
         }
     }
 
@@ -1776,6 +1785,10 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
             && !nested_truncated
             && git_status_error.is_none()
     };
+    // A folder can hold many repositories, or be blocked by the one around it.
+    if let Some(root) = first_at_risk.filter(|root| !safe_to_delete_target && **root != target) {
+        warnings.push(format!("Check this repository first: {}", root.display()));
+    }
 
     Ok(RepoSafety {
         path: lex,
@@ -2820,7 +2833,10 @@ mod tests {
             assert!(!rep.is_rebuildable_artifact, "{parent}");
             assert!(!rep.safe_to_delete_target, "{parent}");
             assert_eq!(rep.repo_root.as_deref(), outer.to_str(), "{parent}");
-            assert!(git_removal_risk(outer.join(parent).to_str().unwrap()).is_some());
+            // The reasons name the repository to look at.
+            let risk = git_removal_risk(outer.join(parent).to_str().unwrap()).unwrap();
+            let inner = inner.to_str().unwrap();
+            assert!(risk.iter().any(|w| w.ends_with(inner)), "{risk:?}");
         }
         // The outer repo itself takes both nested repos with it.
         assert!(!repo_safety(&outer).safe_to_delete_target);
