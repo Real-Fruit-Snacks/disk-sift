@@ -1471,6 +1471,9 @@ fn resolve_network_repo_target(
     }
 }
 
+const UNTRACKED_PROJECT: &str =
+    "Folder contains a project manifest without Git tracking — verify backups before removing";
+
 /// Why removing the folder at `path` could lose Git work, or `None` when the
 /// check cleared it. A check that could not run is a reason too.
 pub fn git_removal_risk(path: &str) -> Option<Vec<String>> {
@@ -1567,10 +1570,7 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
             );
         }
         if !is_rebuildable_artifact && self_manifest.is_some() {
-            warnings.push(
-                "Folder contains a project manifest without Git tracking — verify backups before removing"
-                    .into(),
-            );
+            warnings.push(UNTRACKED_PROJECT.into());
         }
         return Ok(RepoSafety {
             path: lex,
@@ -1746,6 +1746,20 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         }
     }
 
+    // The repository around a project that it leaves out, for example through
+    // `.gitignore`, or a clone inside the project says nothing about the project.
+    let mut untracked_project = false;
+    if matched_artifact.is_none() && self_manifest.is_some() && !repo_roots.contains(&target) {
+        // Git lists the files below the folder it runs in.
+        let tracked = target.starts_with(&primary_root)
+            && run_git_bounded(&target, &["ls-files", "-z"], Duration::from_secs(3))
+                .is_ok_and(|(files, _)| !files.is_empty());
+        if !tracked {
+            untracked_project = true;
+            warnings.push(UNTRACKED_PROJECT.into());
+        }
+    }
+
     // A rebuildable artifact directory (node_modules / target / .venv) next to its
     // matching manifest with no Git-tracked files can be regenerated without losing
     // Git work. Any other folder inside/containing a dirty or unverifiable repo is
@@ -1754,6 +1768,7 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
         true
     } else {
         !tracked_in_artifact
+            && !untracked_project
             && !has_uncommitted_or_unpushed
             && !nested_truncated
             && git_status_error.is_none()
@@ -3028,6 +3043,58 @@ mod tests {
         let rep = repo_safety(&repo);
         assert_eq!(rep.untracked_files, 1);
         assert!(!rep.safe_to_delete_target);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_project_the_outer_repo_leaves_out_is_not_safe() {
+        let Some((base, outer)) = pushed_outer_repo("ignored-project") else {
+            return;
+        };
+        let manifest_warning = |rep: &RepoSafety| {
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("project manifest without Git tracking"))
+        };
+        let tool = outer.join("work").join("tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("Cargo.toml"), "[package]\n").unwrap();
+        let rep = repo_safety(&tool);
+        assert!(!rep.safe_to_delete_target && manifest_warning(&rep));
+        // Saved in a repository of its own, it is clear again.
+        let saved = pushed_clone(&base, &outer.join("work").join("saved"), "saved");
+        fs::write(saved.join("Cargo.toml"), "[package]\n").unwrap();
+        fixture_git(&saved, &["add", "."]);
+        fixture_git(&saved, &["commit", "-q", "-m", "manifest"]);
+        fixture_git(&saved, &["push", "-q"]);
+        let rep = repo_safety(&saved);
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+
+        // So is a project the outer repository tracks, and a folder a build brings back.
+        let member = outer.join("member");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(member.join("Cargo.toml"), "[package]\n").unwrap();
+        fs::write(outer.join("package.json"), "{}").unwrap();
+        fs::write(outer.join(".gitignore"), "work/\ntarget/\nnode_modules/\n").unwrap();
+        fixture_git(&outer, &["add", "."]);
+        fixture_git(&outer, &["commit", "-q", "-m", "member"]);
+        fixture_git(&outer, &["push", "-q"]);
+        let modules = outer.join("node_modules");
+        fs::create_dir_all(&modules).unwrap();
+        fs::write(modules.join("package.json"), "{}").unwrap();
+        for path in [&member, &modules] {
+            let rep = repo_safety(path);
+            assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
+        }
+
+        // A clean clone inside a project says nothing about the project.
+        let plain = base.join("plain");
+        pushed_clone(&base, &plain.join("vendor"), "vendor");
+        assert!(repo_safety(&plain).safe_to_delete_target);
+        fs::write(plain.join("Cargo.toml"), "[package]\n").unwrap();
+        let rep = repo_safety(&plain);
+        assert!(!rep.safe_to_delete_target && manifest_warning(&rep));
 
         let _ = fs::remove_dir_all(&base);
     }
