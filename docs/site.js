@@ -6,10 +6,11 @@ const themeButton = $('#theme');
 appearance(themeButton, name => {
   themeButton.ariaLabel = themeButton.title = name === 'light' ? 'Use dark theme' : 'Use light theme';
 });
-// The light sky waits until someone reaches for the button, so most visits never download it.
-for (const type of ['pointerenter', 'focus']) {
-  themeButton.addEventListener(type, () => { $('.sky .only-light').loading = 'eager'; }, { once: true });
-}
+// The light sky waits until someone reaches for the button here or in another tab, so most visits never download it.
+const loadLightSky = () => { $('.sky .only-light').loading = 'eager'; };
+themeButton.addEventListener('pointerenter', loadLightSky, { once: true });
+themeButton.addEventListener('focus', loadLightSky, { once: true });
+window.addEventListener('storage', loadLightSky, { once: true });
 
 function group(attribute, select) {
   const buttons = Array.from(document.querySelectorAll(`[data-${attribute}]`));

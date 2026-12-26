@@ -99,7 +99,8 @@ footer { border-top: 1px solid var(--rfs-line); padding-block: 1.75rem; font-siz
 .hero-inner { min-height:clamp(32rem,40vw,37rem); position:relative; display:flex; align-items:center; isolation:isolate }
 .sky { position:absolute; inset:0 auto 0 calc(50% - var(--hero-width) * .31); width:min(calc(50% + var(--hero-width) * .31),var(--hero-width)); z-index:-1; mask-image:linear-gradient(to right in oklab,transparent 18%, #000 48% 81%, transparent) }
 .sky img { width:100%; height:100%; object-fit:cover; object-position:60.2% 50% }
-.sky .only-light { object-position:63% 50% }
+/* A blur of the picture, until the picture is there. */
+.sky .only-light { object-position:63% 50%; background:url(data:image/webp;base64,UklGRpgAAABXRUJQVlA4IIwAAACwBQCdASogABIAPtFcpUyoJSOiMBgIAQAaCWUAvzgPRJH00NCKltImgsB9WCW5nqkTSnNa1wAA+I8XE4NjRwNc2XpeLO+S/ZKYpg4KL7BaT1oi8NoxO5ARFKpSACTMDVqmpGM8nfa51pU0HJ+gqg+zrwCBZVGFSJY8u497meO7w2oJVJmg4VEoogAAAA==) 63% 50%/cover }
 .sky .lift { position:absolute; inset:0 auto auto 58%; width:auto; max-width:56%; object-fit:contain; transform:translateX(-50%) }
 .intro { width:50%; max-width:31rem; padding-block:3.25rem }
 .intro .rfs-btn-outline { background:var(--rfs-surface) }
