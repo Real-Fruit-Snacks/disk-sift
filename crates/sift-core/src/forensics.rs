@@ -1226,38 +1226,62 @@ fn check_git_config_scope(
 /// `filter.*`, `diff.*.(command|textconv)`, or `diff.external` directives
 /// (including via `[include]` / `[includeIf]`). (`core.fsmonitor` is neutralized
 /// unconditionally via `-c core.fsmonitor=false` on every `git` command.)
-fn ensure_repo_config_safe(repo_root: &Path, timeout: Duration) -> Result<(), (bool, String)> {
+///
+/// Returns the repository's remotes, which are read along the way.
+fn ensure_repo_config_safe(
+    repo_root: &Path,
+    timeout: Duration,
+) -> Result<Vec<Remote>, (bool, String)> {
     check_git_config_scope(repo_root, &["--local"], timeout)?;
-    let wt = run_git_raw(
-        repo_root,
-        &[
-            "config",
-            "--local",
-            "--includes",
-            "--bool",
-            "--get",
-            "extensions.worktreeConfig",
-        ],
-        timeout,
-    )?;
-    if wt.success {
-        if wt.stdout.trim().eq_ignore_ascii_case("true") {
-            check_git_config_scope(repo_root, &["--worktree"], timeout)?;
-        }
-    } else if !(wt.status_code == Some(1) && wt.stderr.is_empty()) {
-        return Err((
-            true,
-            if wt.stderr.is_empty() {
-                format!(
-                    "could not inspect extensions.worktreeConfig (exit {:?})",
-                    wt.status_code
-                )
-            } else {
-                wt.stderr
-            },
-        ));
+    let (remotes, worktree_config) = read_remotes(repo_root, timeout)?;
+    if worktree_config {
+        check_git_config_scope(repo_root, &["--worktree"], timeout)?;
     }
-    Ok(())
+    Ok(remotes)
+}
+
+/// A remote in a repository's own settings.
+struct Remote {
+    url: String,
+}
+
+/// Reads the remotes, and whether linked worktrees have settings of their own.
+fn read_remotes(dir: &Path, timeout: Duration) -> Result<(Vec<Remote>, bool), (bool, String)> {
+    let keys = r"^(remote\..*\.url|extensions\.worktreeconfig)$";
+    let args = [
+        "config",
+        "--local",
+        "--includes",
+        "-z",
+        "--get-regexp",
+        keys,
+    ];
+    let out = run_git_raw(dir, &args, timeout)?;
+    // It exits with code 1 when there are none.
+    if out.stdout_truncated
+        || !(out.success || out.status_code == Some(1))
+        || !out.stderr.is_empty()
+    {
+        let status = out.status_code;
+        let err = format!(
+            "could not read the repository's remotes (exit {status:?}) {}",
+            out.stderr
+        );
+        return Err((true, err.trim_end().into()));
+    }
+    let mut remotes = Vec::new();
+    let mut worktree_config = false;
+    for entry in out.stdout.split('\0').filter(|entry| !entry.is_empty()) {
+        // A key without a value is a switch that is on.
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        if key != "extensions.worktreeconfig" {
+            remotes.push(Remote { url: value.into() });
+        } else {
+            let value = value.to_ascii_lowercase();
+            worktree_config |= !matches!(value.as_str(), "" | "false" | "no" | "off" | "0");
+        }
+    }
+    Ok((remotes, worktree_config))
 }
 
 /// Enumerates populated gitlink (`160000`) submodule worktrees directly from the
@@ -1299,8 +1323,8 @@ fn collect_gitlink_submodules(
     Ok((subs, overflow))
 }
 
+/// Runs `git status`. Only for a repository that `ensure_repo_config_safe` has passed.
 fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String, (bool, String)> {
-    ensure_repo_config_safe(repo_root, Duration::from_secs(2))?;
     // Always pass `--ignore-submodules=all` so parent `git status` never spawns
     // unvetted child `git` processes inside submodule worktrees; populated
     // submodules are enumerated and vetted individually via `collect_gitlink_submodules`.
@@ -1444,55 +1468,49 @@ fn read_worktrees(repo: &Path, found: &mut StorageFindings) -> Vec<PathBuf> {
     states
 }
 
-/// When the repository was cloned, if its log of checkouts says that nothing was committed in
-/// it since. `None` when it says otherwise or no longer goes back to the clone.
-fn untouched_since_clone(log: &str) -> Option<u64> {
-    let mut lines = log.lines();
-    // `<old commit> <new commit> <name> <address> <time> <zone>`, a tab and what was done.
-    let (who, action) = lines.next()?.split_once('\t')?;
-    let cloned = who.starts_with("0000000") && action.starts_with("clone: from ");
-    let only_checkouts = lines.all(|line| {
-        line.split_once('\t')
-            .is_some_and(|(_, action)| action.starts_with("checkout: moving from "))
-    });
-    let time = who.rsplit(' ').nth(1)?.parse().ok()?;
-    (cloned && only_checkouts).then_some(time)
-}
-
-/// The checked out commit of the repository in `storage`, if it was fetched although no
-/// remote-tracking branch has it. Some projects tag releases outside every branch, and tools
-/// such as CMake's FetchContent check such a tag out.
+/// The commit that `git clone --branch <tag>` checked out in the repository in `storage`,
+/// while that is still checked out. Some projects tag releases outside every branch, and such
+/// a clone has no remote-tracking branch for them.
 ///
-/// Git does not record where a tag came from. A shallow fetch lists the commits it stopped at,
-/// and a commit made here is never one of them. In a full clone the commit has to be older
-/// than the clone and tagged, and the log must show nothing but checkouts.
-fn fetched_commit(storage: &Path, timeout: Duration) -> Option<String> {
+/// A tag, a date or the list of commits where a shallow history ends proves nothing, because
+/// all of them can be made here. The log of checkouts does as long as the clone is its only
+/// entry: a clone checks out nothing but what the remote sent.
+fn cloned_tag(storage: &Path, remotes: &[Remote], timeout: Duration) -> Option<String> {
     let head = fs::read_to_string(storage.join("HEAD")).ok()?;
     let head = head.trim();
     // On a branch, `HEAD` holds the branch's name.
     if !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let shallow = fs::read_to_string(storage.join("shallow")).unwrap_or_default();
-    if shallow.lines().any(|commit| commit == head) {
-        return Some(head.to_string());
-    }
     let log = fs::read_to_string(storage.join("logs").join("HEAD")).ok()?;
-    let since = format!("--max-age={}", untouched_since_clone(&log)?);
-    let git = |args: &[&str]| {
-        let args = [IN_SUBMODULE_STORE, args].concat();
-        run_git_bounded(storage, &args, timeout).map(|(out, _)| out)
-    };
+    let url = clone_source(&log, head)?;
+    if !remotes.iter().any(|remote| remote.url == url) {
+        return None;
+    }
+    // Git removes or moves the tag when it learns that the remote did.
     let points_at = format!("--points-at={head}");
-    let tag = git(&["for-each-ref", "--count=1", &points_at, "refs/tags"]).ok()?;
-    let newer = git(&["rev-list", "--max-count=1", &since, head]).ok()?;
-    (!tag.trim().is_empty() && newer.trim().is_empty()).then(|| head.to_string())
+    let args = ["for-each-ref", "--count=1", &points_at, "refs/tags"];
+    let args = [IN_SUBMODULE_STORE, &args].concat();
+    let (tag, _) = run_git_bounded(storage, &args, timeout).ok()?;
+    (!tag.trim().is_empty()).then(|| head.to_string())
+}
+
+/// Where a repository was cloned from, if its log of checkouts has no entry but the clone
+/// that checked out `head`.
+fn clone_source<'a>(log: &'a str, head: &str) -> Option<&'a str> {
+    let mut lines = log.lines();
+    // `<old commit> <new commit> <name> <address> <time> <zone>`, a tab and what was done.
+    let (who, action) = lines.next()?.split_once('\t')?;
+    let mut commits = who.split(' ');
+    let from_nothing = commits.next()?.bytes().all(|b| b == b'0');
+    let url = action.strip_prefix("clone: from ")?;
+    (from_nothing && commits.next() == Some(head) && lines.next().is_none()).then_some(url)
 }
 
 /// True when a branch, stash or worktree holds commits that no remote-tracking
 /// branch has. Tags are left out, because fetched release tags often point at
 /// commits outside every branch. So is what `git maintenance` fetched ahead of time,
-/// and the commit that `fetched_commit` found.
+/// and the commit that `cloned_tag` found.
 fn repo_has_local_only_commits(
     dir: &Path,
     git_options: &[&str],
@@ -1753,11 +1771,13 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
     let mut next = 0;
     while let Some(root) = repo_roots.get(next).cloned() {
         next += 1;
+        let config = ensure_repo_config_safe(&root, Duration::from_secs(2));
+        let remotes = config.as_deref().unwrap_or_default();
         let place = repo_storage(&root, Duration::from_secs(3));
         let cloned = place
             .as_ref()
             .ok()
-            .and_then(|storage| fetched_commit(storage, Duration::from_secs(3)));
+            .and_then(|storage| cloned_tag(storage, remotes, Duration::from_secs(3)));
         let cloned = cloned.as_deref();
         match &place {
             Ok(storage) => {
@@ -1781,7 +1801,9 @@ fn inspect_repos(target: &Path, repo_roots: &mut Vec<PathBuf>) -> GitFindings {
             Err((_, err)) if next == 1 => git.primary_unreadable = Some(err.clone()),
             Err(_) => {}
         }
-        let status = place.and_then(|_| run_git_status_timeout(&root, Duration::from_secs(5)));
+        let status = place
+            .and(config.map(|_| ()))
+            .and_then(|()| run_git_status_timeout(&root, Duration::from_secs(5)));
         match status {
             Ok(out) => {
                 let (branch, dirty, untracked, ahead, has_upstream) = parse_porcelain_v1(&out);
@@ -1858,13 +1880,7 @@ fn check_removed_submodules(
             git.incomplete = true;
             return;
         }
-        let fetched = fetched_commit(store, Duration::from_secs(3));
-        if repo_has_local_only_commits(
-            store,
-            IN_SUBMODULE_STORE,
-            fetched.as_deref(),
-            Duration::from_secs(5),
-        ) {
+        if repo_has_local_only_commits(store, IN_SUBMODULE_STORE, None, Duration::from_secs(5)) {
             git.first_at_risk.get_or_insert_with(|| root.clone());
             git.submodule_at_risk = Some(store.clone());
             return;
@@ -3088,6 +3104,10 @@ mod tests {
         assert!(risk.iter().any(|w| w.contains(reason)), "{risk:?}");
     }
 
+    fn commit(dir: &Path, message: &str) {
+        fixture_git(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+    }
+
     fn junction(link: &Path, target: &Path) {
         let made = Command::new("cmd")
             .args(["/C", "mklink", "/J"])
@@ -3497,127 +3517,150 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn a_dependency_at_a_tag_outside_every_branch_is_not_local_work() {
-        let Some((base, outer)) = pushed_outer_repo("tagged-dependency") else {
-            return;
-        };
-        fs::write(outer.join("CMakeLists.txt"), "").unwrap();
-        fs::write(outer.join(".gitignore"), "build/\n").unwrap();
-        fs::remove_file(outer.join("Cargo.toml")).unwrap();
-        fixture_git(&outer, &["add", "."]);
-        fixture_git(&outer, &["commit", "-q", "-m", "cmake"]);
-        fixture_git(&outer, &["push", "-q"]);
-        // The library tags a release on a commit that is on no branch.
-        let library = pushed_clone(&base, &base.join("library"), "library");
+    /// `base/remote.git` with a release `v2` that is tagged, but on no branch.
+    fn tagged_release(base: &Path) -> String {
+        let library = pushed_clone(base, &base.join("lib"), "lib");
         fixture_git(&library, &["checkout", "-q", "--detach"]);
-        let release = ["commit", "-q", "--allow-empty", "-m", "release"];
-        fixture_git_at(&library, &release, Some("2024-05-01T12:00:00Z"));
+        commit(&library, "release");
         fixture_git(&library, &["tag", "-a", "v2", "-m", "v2"]);
         fixture_git(&library, &["push", "-q", "origin", "v2"]);
-        let deps = outer.join("build").join("_deps");
-        fs::create_dir_all(&deps).unwrap();
         let remote = base.join("remote.git").to_string_lossy().replace('\\', "/");
-        let url = format!("file:///{remote}");
-        let clear = |path: &Path| {
-            let rep = repo_safety(path);
-            assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
-        };
-        let blocked = |path: &Path, why: &str| {
-            let rep = repo_safety(path);
-            assert!(rep.has_uncommitted_or_unpushed, "{why}");
-            assert!(!rep.safe_to_delete_target, "{why}");
-        };
+        format!("file:///{remote}")
+    }
 
-        // As CMake does it, and with `GIT_SHALLOW`.
-        let full = deps.join("full-src");
-        fixture_git(&deps, &["clone", "-q", "--no-checkout", &url, "full-src"]);
-        fixture_git(&full, &["checkout", "-q", "v2", "--"]);
-        clear(&full);
-        let shallow = deps.join("shallow-src");
-        let depth = [
-            "clone",
-            "-q",
-            "--depth=1",
-            "--branch=v2",
-            &url,
-            "shallow-src",
-        ];
-        fixture_git(
-            &deps,
-            &[&["-c", "advice.detachedHead=false"], &depth[..]].concat(),
-        );
-        clear(&shallow);
-        clear(&outer.join("build"));
+    #[test]
+    fn a_dependency_cloned_at_a_tag_is_not_local_work() {
+        let Some((base, outer)) = pushed_outer_repo("tag-dep") else {
+            return;
+        };
+        fs::write(outer.join("package.json"), "{}").unwrap();
+        fs::write(outer.join(".gitignore"), "build/\n").unwrap();
+        fixture_git(&outer, &["add", "."]);
+        fixture_git(&outer, &["commit", "-q", "-m", "build"]);
+        fixture_git(&outer, &["push", "-q"]);
+        let url = tagged_release(&base);
+        let build = outer.join("build");
+        fs::create_dir_all(&build).unwrap();
+        let (full, shallow) = (build.join("f"), build.join("s"));
+        fixture_git(&build, &["clone", "-q", "--branch=v2", &url, "f"]);
+        let args = ["clone", "-q", "--depth=1", "--branch=v2", &url, "s"];
+        fixture_git(&build, &args);
+        is_clear(&build);
 
-        // Without the tag nothing shows where the commit came from.
+        // The tag is gone, or the remote is.
+        let unpushed = "no upstream tracking remote";
+        fixture_git(&full, &["tag", "v3", "v2^{}"]);
         fixture_git(&full, &["tag", "-d", "v2"]);
-        blocked(&full, "no tag");
+        is_clear(&full);
+        fixture_git(&full, &["tag", "-d", "v3"]);
+        is_blocked(&full, unpushed);
         fixture_git(&full, &["fetch", "-q", "origin", "tag", "v2"]);
-        clear(&full);
-        // A branch that starts at the tag holds nothing new until there is a commit on it.
-        fixture_git(&full, &["branch", "mine"]);
-        clear(&full);
+        is_clear(&full);
+        fixture_git(&full, &["remote", "remove", "origin"]);
+        is_blocked(&full, unpushed);
 
-        // A commit made without `HEAD` moving through it, then tagged and checked out.
-        let tree = fixture_git(&full, &["rev-parse", "HEAD^{tree}"]);
-        let made = ["commit-tree", &tree, "-p", "HEAD", "-m", "made here"];
-        let made = fixture_git(&full, &made);
-        fixture_git(&full, &["tag", "local", &made]);
-        fixture_git(&full, &["checkout", "-q", "local"]);
-        blocked(&full, "newer than the clone");
-        fixture_git(&full, &["checkout", "-q", "v2"]);
-        fixture_git(&full, &["update-ref", "refs/heads/mine", &made]);
-        blocked(&full, "another branch");
-        fixture_git(&full, &["branch", "-q", "-D", "mine"]);
-
-        // An ordinary commit, even one that claims to be old, shows in the log.
-        for (repo, date) in [
-            (&full, "2024-05-02T12:00:00Z"),
-            (&shallow, "2024-05-02T12:00:00Z"),
-        ] {
-            let work = ["commit", "-q", "--allow-empty", "-m", "work"];
-            fixture_git_at(repo, &work, Some(date));
-            blocked(repo, "commit on top");
-            fixture_git(repo, &["tag", "work"]);
-            blocked(repo, "tagged commit on top");
-        }
-        blocked(&outer.join("build"), "around both");
+        // A commit on top, tagged or not, and one on another branch.
+        commit(&shallow, "work");
+        is_blocked(&shallow, unpushed);
+        fixture_git(&shallow, &["tag", "work"]);
+        is_blocked(&shallow, unpushed);
+        is_blocked(&build, unpushed);
+        fs::remove_dir_all(&shallow).unwrap();
+        fixture_git(&build, &args);
+        let made = fixture_git(&shallow, &["commit-tree", "HEAD^{tree}", "-m", "made"]);
+        fixture_git(&shallow, &["branch", "mine", &made]);
+        is_blocked(&shallow, "another branch");
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn reads_when_a_repo_was_cloned_and_whether_it_changed_since() {
-        let clone = "0000000000000000000000000000000000000000 1f06532bd7c55d9acc8368ea2ab7c336302c7b32 \
-                     A Name <a@example.com> 1798253624 -0500\tclone: from https://example.com/r.git\n";
-        let moved = clone
-            .replace(
-                "0000000000000000000000000000000000000000",
-                "1f06532bd7c55d9acc8368ea2ab7c336302c7b32",
-            )
-            .replace(
-                "clone: from https://example.com/r.git",
-                "checkout: moving from main to v1",
-            );
-        let committed = moved.replace(
-            "checkout: moving from main to v1",
-            "commit: checkout: moving from",
-        );
-        assert_eq!(untouched_since_clone(clone), Some(1798253624));
-        assert_eq!(
-            untouched_since_clone(&format!("{clone}{moved}{moved}")),
-            Some(1798253624)
-        );
-        assert_eq!(
-            untouched_since_clone(&format!("{clone}{committed}{moved}")),
-            None
-        );
-        // The clone's own line has expired, or there never was one.
-        for log in ["", "\n", "damaged", &moved, &committed] {
-            assert_eq!(untouched_since_clone(log), None, "{log:?}");
+    fn a_tag_does_not_prove_that_a_commit_was_fetched() {
+        let Some((base, _)) = pushed_outer_repo("tag-local") else {
+            return;
+        };
+        let url = tagged_release(&base);
+        let clone = |name: &str| {
+            fixture_git(&base, &["clone", "-q", "--branch=lib", &url, name]);
+            base.join(name)
+        };
+        let blocked = |path: &Path| is_blocked(path, "no upstream tracking remote");
+        // Another copy on this PC has a commit that was never pushed. It is dated before every
+        // clone.
+        let old = clone("old");
+        let work = ["commit", "-q", "--allow-empty", "-m", "work"];
+        fixture_git_at(&old, &work, Some("2020-01-01T12:00:00Z"));
+        fixture_git(&old, &["tag", "wip"]);
+        fixture_git(&old, &["bundle", "create", "-q", "../wip.b", "wip"]);
+        let old_url = url.replace("remote.git", "old");
+
+        // Fetched from there under a remote that is gone, by address, and from a bundle.
+        let repo = clone("a");
+        fixture_git(&repo, &["remote", "add", "old", "../old"]);
+        fixture_git(&repo, &["fetch", "-q", "old"]);
+        fixture_git(&repo, &["remote", "remove", "old"]);
+        fixture_git(&repo, &["checkout", "-q", "wip"]);
+        blocked(&repo);
+        for (name, args) in [
+            ("b", &["fetch", "-q", "../wip.b", "tag", "wip"][..]),
+            ("c", &["fetch", "-q", "--depth=1", &old_url, "wip"]),
+        ] {
+            let repo = clone(name);
+            fixture_git(&repo, args);
+            fixture_git(&repo, &["checkout", "-q", "FETCH_HEAD"]);
+            blocked(&repo);
         }
-        assert_eq!(untouched_since_clone(&format!("{clone}damaged\n")), None);
+
+        // Made in a linked worktree that is gone, so this checkout's log never saw it.
+        let repo = clone("e");
+        fixture_git(&repo, &["worktree", "add", "-q", "--detach", "../w"]);
+        let linked = base.join("w");
+        fixture_git_at(&linked, &work, Some("2020-01-01T12:00:00Z"));
+        fixture_git(&linked, &["tag", "wip"]);
+        fixture_git(&repo, &["worktree", "remove", "../w"]);
+        fixture_git(&repo, &["checkout", "-q", "wip"]);
+        blocked(&repo);
+        // Cutting the history off here by hand makes it look like the end of a shallow clone.
+        let head = fixture_git(&repo, &["rev-parse", "HEAD"]);
+        fs::write(repo.join(".git").join("shallow"), format!("{head}\n")).unwrap();
+        blocked(&repo);
+
+        // The commit that was cloned, after the remote dropped it from its branch.
+        let repo = clone("f");
+        fixture_git(&repo, &["checkout", "-q", "--detach"]);
+        fixture_git(&repo, &["tag", "kept"]);
+        fixture_git(&repo, &["branch", "-q", "-D", "lib"]);
+        is_clear(&repo);
+        let other = fixture_git(&repo, &["rev-parse", "origin/main"]);
+        fixture_git(&repo, &["update-ref", "refs/remotes/origin/lib", &other]);
+        blocked(&repo);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reads_where_a_repo_was_cloned_from() {
+        let head = "1f06532bd7c55d9acc8368ea2ab7c336302c7b32";
+        let nothing = "0".repeat(40);
+        let who = "A Name <a@example.com> 1798253624 -0500";
+        let url = "https://example.com/r.git";
+        let clone = format!("{nothing} {head} {who}\tclone: from {url}\n");
+        assert_eq!(clone_source(&clone, head), Some(url));
+        // Another commit is checked out, or was.
+        assert_eq!(clone_source(&clone, &nothing), None);
+        let moved = format!("{head} {head} {who}\tcheckout: moving from main to v1\n");
+        for log in [
+            format!("{clone}{moved}"),
+            clone.replace(&nothing, head),
+            clone.replace("clone: from", "commit (initial):"),
+            moved,
+            format!("{clone}damaged\n"),
+            "damaged".into(),
+            "\n".into(),
+            String::new(),
+        ] {
+            assert_eq!(clone_source(&log, head), None, "{log:?}");
+        }
     }
 
     #[test]
