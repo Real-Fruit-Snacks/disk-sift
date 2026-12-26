@@ -1079,7 +1079,15 @@ fn git_command(repo_root: &Path, args: &[&str]) -> Command {
     command
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "no_protocol")
+        // Replaced objects and grafts can make a commit that exists only here look like
+        // part of a remote branch.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_GRAFT_FILE", "NUL")
+        // `run_git_status_timeout` looks for a warning in English.
+        .env("LC_ALL", "C")
         .arg("--no-optional-locks")
+        // Without this, Git leaves files below a long path out and still succeeds.
+        .args(["-c", "core.longpaths=true"])
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "core.untrackedCache=false"])
         .args(["-c", "safe.bareRepository=explicit"])
@@ -1164,6 +1172,16 @@ fn run_git_bounded(
     args: &[&str],
     timeout: Duration,
 ) -> Result<(String, bool), (bool, String)> {
+    let out = run_git_checked(repo_root, args, timeout)?;
+    Ok((out.stdout, out.stdout_truncated))
+}
+
+/// Runs a `git_command` that has to succeed.
+fn run_git_checked(
+    repo_root: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<GitOutput, (bool, String)> {
     let out = run_git_raw(repo_root, args, timeout)?;
     if !out.success {
         return Err((
@@ -1175,7 +1193,7 @@ fn run_git_bounded(
             },
         ));
     }
-    Ok((out.stdout, out.stdout_truncated))
+    Ok(out)
 }
 
 const UNSAFE_GIT_CONFIG_REGEX: &str = r"^(filter\.|diff\..*\.(command|textconv)|diff\.external)";
@@ -1400,7 +1418,7 @@ fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String,
     // unvetted child `git` processes inside submodule worktrees. It still says when
     // another commit is checked out there. Populated submodules are enumerated via
     // `read_index` and vetted individually.
-    let (out, _) = run_git_bounded(
+    let out = run_git_checked(
         repo_root,
         &[
             "status",
@@ -1412,7 +1430,12 @@ fn run_git_status_timeout(repo_root: &Path, timeout: Duration) -> Result<String,
         ],
         timeout,
     )?;
-    Ok(out)
+    // Git only warns about a folder it could not look into, for example because its path is
+    // too long, and leaves out what is in there.
+    if out.stderr.contains("could not open directory") {
+        return Err((true, out.stderr));
+    }
+    Ok(out.stdout)
 }
 
 /// Returns the folder that stores the history of the repository at `root`, and the one
@@ -3972,6 +3995,14 @@ mod tests {
         assert!(!repo.join("other.txt").exists());
         is_clear(&repo);
 
+        // Git does not mention files below a long path unless it is asked to.
+        fixture_git(&repo, &["config", "core.longpaths", "false"]);
+        let deep = (0..5).fold(repo.clone(), |dir, _| dir.join("d".repeat(60)));
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("notes.txt"), "mine").unwrap();
+        // From some length on it only warns that it could not look there.
+        is_blocked(&repo, "Git");
+
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -4081,6 +4112,27 @@ mod tests {
         ] {
             assert_eq!(local(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn grafts_and_replaced_commits_hide_nothing() {
+        let Some((base, _)) = pushed_outer_repo("grafts") else {
+            return;
+        };
+        let repo = pushed_clone(&base, &base.join("k"), "k");
+        let made = fixture_git(&repo, &["commit-tree", "HEAD^{tree}", "-m", "made"]);
+        fixture_git(&repo, &["branch", "mine", &made]);
+        is_blocked(&repo, "another branch");
+        // The pushed commit now claims to come after the one that was not pushed.
+        let head = fixture_git(&repo, &["rev-parse", "HEAD"]);
+        let grafts = repo.join(".git").join("info").join("grafts");
+        fs::write(&grafts, format!("{head} {made}\n")).unwrap();
+        is_blocked(&repo, "another branch");
+        fs::remove_file(&grafts).unwrap();
+        fixture_git(&repo, &["replace", "--graft", "HEAD", &made]);
+        is_blocked(&repo, "another branch");
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
