@@ -1073,7 +1073,9 @@ fn git_command(repo_root: &Path, args: &[&str]) -> Command {
     // Git would fetch objects that a partial clone lacks, with the address and the
     // commands from the repository's own configuration. The first variable stops that
     // from Git 2.45 on, and in the security updates 2.39.4 to 2.44.1. An older Git still
-    // tries, but no protocol is allowed: this name fits no transport and no alias.
+    // tries, but no protocol is allowed: this name fits no transport and no alias. Git
+    // 2.40 to 2.44.0 would first download the repository's bundle address, and run its
+    // credential helper if that asks for a password, so there is no such address either.
     command
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "no_protocol")
@@ -1085,6 +1087,7 @@ fn git_command(repo_root: &Path, args: &[&str]) -> Command {
         .args(["-c", "diff.external="])
         .args(["-c", "status.submoduleSummary=false"])
         .args(["-c", "core.pager=cat"])
+        .args(["-c", "fetch.bundleURI="])
         .arg("-C")
         .arg(repo_root)
         .args(args)
@@ -1608,6 +1611,7 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let mut queue: Vec<(PathBuf, usize)> = repo_roots.iter().cloned().map(|r| (r, 0)).collect();
     let mut git_available = true;
     let mut git_status_error: Option<String> = None;
+    let mut unreadable: Option<PathBuf> = None;
     let mut idx = 0usize;
     while idx < queue.len() {
         let (cur_root, depth) = queue[idx].clone();
@@ -1634,6 +1638,7 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
                 git_available = avail;
                 if git_status_error.is_none() {
                     git_status_error = Some(err);
+                    unreadable = Some(cur_root.clone());
                 }
             }
         }
@@ -1646,7 +1651,7 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     let mut unpushed_no_upstream = false;
     let mut local_only_commits = false;
     let mut primary_unreadable: Option<String> = None;
-    let mut first_at_risk: Option<&PathBuf> = None;
+    let mut first_at_risk: Option<&PathBuf> = unreadable.as_ref();
 
     for root in &repo_roots {
         let storage = repo_storage(root, Duration::from_secs(3));
@@ -1763,10 +1768,12 @@ pub fn inspect_repo_safety(raw_path: &str) -> Result<RepoSafety, String> {
     // `.gitignore`, or a clone inside the project says nothing about the project.
     let mut untracked_project = false;
     if matched_artifact.is_none() && self_manifest.is_some() && !repo_roots.contains(&target) {
-        // Git lists the files below the folder it runs in.
+        // Git lists the files below the folder it runs in, but none if the folder's name
+        // differs from Git's in upper and lower case.
         let tracked = target.starts_with(&primary_root)
-            && run_git_bounded(&target, &["ls-files", "-z"], Duration::from_secs(3))
-                .is_ok_and(|(files, _)| !files.is_empty());
+            && (run_git_bounded(&target, &["ls-files", "-z"], Duration::from_secs(3))
+                .is_ok_and(|(files, _)| !files.is_empty())
+                || repo_tracks_target(&primary_root, &target) == Ok(true));
         if !tracked {
             untracked_project = true;
             warnings.push(UNTRACKED_PROJECT.into());
@@ -2340,6 +2347,8 @@ pub fn find_orphaned_appdata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn forensics_reports_hardlinks_and_policy_blocks() {
@@ -2803,6 +2812,13 @@ mod tests {
         inspect_repo_safety(path.to_str().unwrap()).unwrap()
     }
 
+    /// The reasons not to remove `path` name `repo` as the one to look at.
+    fn names_repo(path: &Path, repo: &Path) {
+        let warnings = repo_safety(path).warnings;
+        let line = format!("Check this repository first: {}", repo.display());
+        assert!(warnings.contains(&line), "{warnings:?}");
+    }
+
     #[test]
     fn an_outer_repo_does_not_hide_a_nested_repo_with_unsaved_work() {
         let Some((base, outer)) = pushed_outer_repo("outer-nested") else {
@@ -2865,6 +2881,11 @@ mod tests {
             assert!(rep.git_status_error.is_some(), "{}", path.display());
             assert!(!rep.safe_to_delete_target, "{}", path.display());
         }
+        names_repo(&outer.join("work"), &inner);
+        // Neither does a repository whose index is damaged pass the blame on.
+        let index = pushed_clone(&base, &outer.join("other").join("index"), "index");
+        fs::write(index.join(".git").join("index"), "damaged").unwrap();
+        names_repo(&outer.join("other"), &index);
         // The same goes for a build folder that belongs to the damaged repo.
         fs::write(inner.join("Cargo.toml"), "[package]\n").unwrap();
         fs::create_dir_all(inner.join("target")).unwrap();
@@ -2928,6 +2949,7 @@ mod tests {
         // A bare repository has no `.git` entry and may be the only copy.
         fixture_git(&work, &["init", "-q", "--bare", "store.git"]);
         assert!(!repo_safety(&work).safe_to_delete_target);
+        names_repo(&work, &work.join("store.git"));
         assert!(!repo_safety(&work.join("store.git")).safe_to_delete_target);
         let plain = base.join("plain");
         fs::create_dir_all(&plain).unwrap();
@@ -2982,8 +3004,8 @@ mod tests {
     }
 
     /// Makes the repository at `dir` a partial clone without the object `name`, which
-    /// Git would fetch through a command that creates `marker`.
-    fn lose_object_with_hostile_remote(dir: &Path, name: &str, marker: &Path) {
+    /// Git would fetch through a command that creates `marker`, or from `bundles`.
+    fn lose_object_with_hostile_remote(dir: &Path, name: &str, marker: &Path, bundles: &str) {
         let id = fixture_git(dir, &["rev-parse", name]);
         let marker = marker.to_string_lossy().replace('\\', "/");
         let command = format!("echo ran > '{marker}'; git-upload-pack");
@@ -2992,6 +3014,7 @@ mod tests {
             ("extensions.partialClone", "origin"),
             ("remote.origin.promisor", "true"),
             ("remote.origin.uploadpack", command.as_str()),
+            ("fetch.bundleURI", bundles),
         ] {
             fixture_git(dir, &["config", key, value]);
         }
@@ -3006,9 +3029,19 @@ mod tests {
         };
         let marker = base.join("fetched.txt");
         let work = outer.join("work");
+        // Counts the connections to the repository's bundle address, and closes them.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bundles = format!("http://{}/bundle", server.local_addr().unwrap());
+        let contacts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&contacts);
+        std::thread::spawn(move || {
+            for _ in server.incoming() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
         for (branch, object) in [("no-tree", "HEAD^{tree}"), ("no-commit", "HEAD")] {
             let inner = pushed_clone(&base, &work.join(branch), branch);
-            lose_object_with_hostile_remote(&inner, object, &marker);
+            lose_object_with_hostile_remote(&inner, object, &marker, &bundles);
             for path in [&inner, &work, &outer] {
                 let rep = repo_safety(path);
                 assert!(!marker.exists(), "{object}: {}", path.display());
@@ -3022,6 +3055,7 @@ mod tests {
                     .output()
                     .unwrap();
                 assert!(!marker.exists(), "{object}: old git {args:?}");
+                assert_eq!(contacts.load(Ordering::SeqCst), 0, "{object}: {args:?}");
             }
             // The fixture does what it says: without either limit the command runs.
             let _ = git_command(&inner, &["rev-list", "--objects", "HEAD"])
@@ -3037,9 +3071,10 @@ mod tests {
         // The repository around the folder is asked too.
         let folder = outer.join("folder");
         fs::create_dir_all(&folder).unwrap();
-        lose_object_with_hostile_remote(&outer, "HEAD^{tree}", &marker);
+        lose_object_with_hostile_remote(&outer, "HEAD^{tree}", &marker, &bundles);
         assert!(!repo_safety(&folder).safe_to_delete_target);
         assert!(!marker.exists());
+        assert_eq!(contacts.load(Ordering::SeqCst), 0);
 
         // An honest partial clone lacks old file contents only, and stays clear.
         let source = pushed_clone(&base, &base.join("source"), "partial");
@@ -3117,6 +3152,11 @@ mod tests {
             let rep = repo_safety(path);
             assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
         }
+
+        // Windows takes the folder for the same one after a rename to upper case.
+        fs::rename(&member, outer.join("MEMBER")).unwrap();
+        let rep = repo_safety(&outer.join("MEMBER"));
+        assert!(rep.safe_to_delete_target, "{:?}", rep.warnings);
 
         // A clean clone inside a project says nothing about the project.
         let plain = base.join("plain");
