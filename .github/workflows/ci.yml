@@ -96,7 +96,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Real-Fruit-Snacks/rfs-brand
-          ref: a33b4b7862eb52ff3a6c88f0c0e42a31d8debe6b # v3.3.2
+          ref: 1990603c1be293eb74d6d256f26f0b3a9c70eaaa # v3.3.2
           path: rfs-brand
       - name: Check the page script
         run: node --check disk-sift/docs/site.js
